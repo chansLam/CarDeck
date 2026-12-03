@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  CarDeck design system, P7. One source of truth for the SystemUI surface palette, type scale and
+  rhythm. Values land here only; components reference them by name so the night variant in
+  values-night/design_tokens.xml can swap the whole look without touching code.
+-->
+<resources>
+    <!-- Brand (Classic factory default; runtime views switch dynamically via CarDeckTheme) -->
+    <color name="cardeck_accent">#FF4A86B9</color>
+    <color name="cardeck_accent_dim">#804A86B9</color>
+
+    <!-- Surfaces: unified 18% black glass (#2E000000) + 2 px cardStroke (#8C4A86B9) -->
+    <color name="cardeck_surface">#2E000000</color>
+    <color name="cardeck_surface_raised">#2E000000</color>
+    <color name="cardeck_surface_sunken">#2E000000</color>
+    <color name="cardeck_stroke">#8C4A86B9</color>
+    <color name="cardeck_scrim">#6B000000</color>
+
+    <!-- Content (3-tier light text tokens) -->
+    <color name="cardeck_text_primary">#FFF4F7FC</color>
+    <color name="cardeck_text_secondary">#CCE6EDF5</color>
+    <color name="cardeck_text_disabled">#A6DCE6F2</color>
+
+    <!-- Status (style-ref semantic tokens) -->
+    <color name="cardeck_ok">#FF3DD68C</color>
+    <color name="cardeck_warn">#FFF2B33D</color>
+    <color name="cardeck_danger">#FFF25555</color>
+    <color name="cardeck_charging">#FF4A86B9</color>
+
+    <!-- Rhythm -->
+    <dimen name="cardeck_radius_s">4px</dimen>
+    <dimen name="cardeck_radius_m">8px</dimen>
+    <dimen name="cardeck_radius_l">12px</dimen>
+    <dimen name="cardeck_space_xs">4px</dimen>
+    <dimen name="cardeck_space_s">8px</dimen>
+    <dimen name="cardeck_space_m">12px</dimen>
+    <dimen name="cardeck_space_l">16px</dimen>
+
+    <!-- Type -->
+    <dimen name="cardeck_text_caption">11px</dimen>
+    <dimen name="cardeck_text_body">13px</dimen>
+    <dimen name="cardeck_text_title">15px</dimen>
+    <dimen name="cardeck_text_display">20px</dimen>
+
+    <!-- Component metrics (keep the factory footprint: 30px bar, 48dp nav) -->
+    <dimen name="cardeck_status_bar_height">30px</dimen>
+    <dimen name="cardeck_nav_bar_height">48px</dimen>
+    <dimen name="cardeck_panel_elevation_stroke">2px</dimen>
+
+    <!-- ================================ v2 "Cockpit Glass" ================================ -->
+    <!-- Deeper, cooler glass than the first pass; every SystemUI surface (bar, shade, HUDs)
+         reads from these so the whole shell looks like one product. -->
+    <!-- v2.4 "frosted glass": unified 18% black glass (#2E000000), 2 px cardStroke, 24 px radius, zero shadow. -->
+    <color name="cardeck_v2_glass_top">#2E000000</color>
+    <color name="cardeck_v2_glass_bottom">#2E000000</color>
+    <color name="cardeck_v2_glass_soft">#2E000000</color>
+    <color name="cardeck_v2_hairline">#8C4A86B9</color>
+    <color name="cardeck_v2_hairline_strong">#8C4A86B9</color>
+    <color name="cardeck_v2_glow">#384A86B9</color>
+    <color name="cardeck_v2_scrim_top">#61000000</color>
+    <color name="cardeck_v2_scrim_bottom">#47000000</color>
+    <!-- Controls & brand/active states share the active theme accent (Classic default). -->
+    <color name="cardeck_v2_control">#FF4A86B9</color>
+    <color name="cardeck_v2_control_dim">#804A86B9</color>
+    <color name="cardeck_v2_text_dim">#A6DCE6F2</color>
+
+    <dimen name="cardeck_v2_radius_panel">24px</dimen>
+    <dimen name="cardeck_v2_radius_card">24px</dimen>
+    <dimen name="cardeck_v2_radius_row">24px</dimen>
+    <dimen name="cardeck_v2_radius_pill">44px</dimen>
+    <dimen name="cardeck_v2_stroke">2px</dimen>
+
+    <!-- v2.2 geometry: the design canvas is the panel's 1920x720 physical pixels (240 dpi),
+         and every token below is an explicit px value. HudMetrics mirrors them for code-built windows. -->
+    <!-- Floating plate (volume / A/C / light / ventilate HUD), one width and one baseline. -->
+    <dimen name="cardeck_v2_hud_width">720px</dimen>
+    <dimen name="cardeck_v2_hud_height">128px</dimen>
+    <dimen name="cardeck_v2_hud_top">502px</dimen>
+    <dimen name="cardeck_v2_hud_bottom">630px</dimen>
+    <dimen name="cardeck_v2_hud_pad_x">24px</dimen>
+    <!-- Card rhythm: block inset and row height shared by shade rows and HUD blocks. -->
+    <dimen name="cardeck_v2_block_pad_x">24px</dimen>
+    <dimen name="cardeck_v2_row_h">88px</dimen>
+    <!-- Type hierarchy: primary value / title / caption, and the dimmed copy weight. -->
+    <dimen name="cardeck_v2_text_value">44px</dimen>
+    <dimen name="cardeck_v2_text_title">28px</dimen>
+    <dimen name="cardeck_v2_text_caption">20px</dimen>
+
+    <!-- v2.3 Recents (task switcher): the same glass plate as the shade, one row of 16:9 cards
+         on the shared rhythm — 88 px info row (cardeck_v2_row_h) under the snapshot, 24 px gap
+         (cardeck_v2_block_pad_x), card radius cardeck_v2_radius_card. HudMetrics mirrors these for
+         the code-built switcher. -->
+    <color name="cardeck_v2_scrim_soft">#1A000000</color>
+    <dimen name="cardeck_v2_recents_card_w">560px</dimen>
+    <dimen name="cardeck_v2_recents_card_thumb_h">315px</dimen>
+    <dimen name="cardeck_v2_recents_card_gap">24px</dimen>
+    <dimen name="cardeck_v2_recents_icon">56px</dimen>
+    <dimen name="cardeck_v2_recents_disc">44px</dimen>
+    <dimen name="cardeck_v2_recents_accent_h">2px</dimen>
+    <dimen name="cardeck_v2_recents_pill_w">180px</dimen>
+    <dimen name="cardeck_v2_recents_pill_h">52px</dimen>
+</resources>

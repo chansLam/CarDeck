@@ -1,0 +1,225 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  CarDeck v2 shade layout.
+
+  Two glass cards rewritten on the same axis the factory used: the control column on the left,
+  the notification column on the right. Ids are unchanged so DropDownMenuView,
+  BrightnessController and DropDownAirCard keep binding without code changes.
+-->
+<LinearLayout android:orientation="horizontal" android:id="@id/quicksetting_wt"
+    android:layout_width="fill_parent" android:layout_height="fill_parent"
+    android:gravity="center" android:paddingTop="10.0px" android:paddingBottom="10.0px"
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:systemui="http://schemas.android.com/apk/res-auto"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <!-- ============================ control card ============================ -->
+    <LinearLayout android:orientation="vertical" android:tag="frost_shade"
+        android:layout_width="848.0px" android:layout_height="fill_parent"
+        android:paddingTop="8.0px" android:paddingBottom="8.0px">
+
+        <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+            android:layout_width="fill_parent" android:layout_height="56.0px"
+            android:paddingStart="28.0px" android:paddingEnd="20.0px">
+            <TextView android:id="@id/cardeck_shade_title" android:text="@string/cardeck_v2_shade_title" android:tag="fg_primary"
+                android:textSize="32.0px" android:textColor="@color/cardeck_text_primary"
+                android:letterSpacing="0.06" android:singleLine="true"
+                android:layout_width="0.0px" android:layout_height="wrap_content"
+                android:layout_weight="1.0" />
+            <TextView android:id="@id/cardeck_shade_mode" android:tag="fg_secondary" android:textSize="19.0px"
+                android:textColor="@color/cardeck_text_disabled" android:singleLine="true"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_marginEnd="16.0px" />
+            <ImageView android:id="@id/collapse_drop_down"
+                android:background="@drawable/cardeck_v2_disc_off"
+                android:layout_width="52.0px" android:layout_height="52.0px"
+                android:src="@drawable/close_drop_down_menu" android:scaleType="center" />
+        </LinearLayout>
+
+        <LinearLayout android:orientation="horizontal" android:gravity="center"
+            android:layout_width="fill_parent" android:layout_height="112.0px"
+            android:paddingStart="16.0px" android:paddingEnd="16.0px">
+
+            <LinearLayout android:orientation="vertical" android:gravity="center_horizontal"
+                android:layout_width="0.0px" android:layout_height="fill_parent"
+                android:layout_weight="1.0">
+                <ImageView android:id="@id/wifi_wt" android:background="@drawable/cardeck_v2_disc_off"
+                    android:layout_width="76.0px" android:layout_height="76.0px"
+                    android:src="@drawable/wifi_wt" android:scaleType="center" />
+                <TextView android:text="@string/cardeck_v2_toggle_wifi" android:tag="fg_secondary" android:textSize="19.0px"
+                    android:textColor="@color/cardeck_v2_text_dim" android:singleLine="true"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="8.0px" />
+            </LinearLayout>
+
+            <LinearLayout android:orientation="vertical" android:gravity="center_horizontal"
+                android:layout_width="0.0px" android:layout_height="fill_parent"
+                android:layout_weight="1.0">
+                <ImageView android:id="@id/bluetooth_wt" android:background="@drawable/cardeck_v2_disc_off"
+                    android:layout_width="76.0px" android:layout_height="76.0px"
+                    android:src="@drawable/bluetooth_wt" android:scaleType="center" />
+                <TextView android:text="@string/cardeck_v2_toggle_bt" android:tag="fg_secondary" android:textSize="19.0px"
+                    android:textColor="@color/cardeck_v2_text_dim" android:singleLine="true"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="8.0px" />
+            </LinearLayout>
+
+            <LinearLayout android:orientation="vertical" android:gravity="center_horizontal"
+                android:layout_width="0.0px" android:layout_height="fill_parent"
+                android:layout_weight="1.0">
+                <ImageView android:id="@id/mute_wt" android:background="@drawable/cardeck_v2_disc_off"
+                    android:layout_width="76.0px" android:layout_height="76.0px"
+                    android:src="@drawable/mute_wt" android:scaleType="center" />
+                <TextView android:text="@string/cardeck_v2_toggle_mute" android:tag="fg_secondary" android:textSize="19.0px"
+                    android:textColor="@color/cardeck_v2_text_dim" android:singleLine="true"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="8.0px" />
+            </LinearLayout>
+
+            <LinearLayout android:orientation="vertical" android:gravity="center_horizontal"
+                android:layout_width="0.0px" android:layout_height="fill_parent"
+                android:layout_weight="1.0">
+                <ImageView android:id="@id/close_screen_wt" android:background="@drawable/cardeck_v2_disc_off"
+                    android:layout_width="76.0px" android:layout_height="76.0px"
+                    android:src="@drawable/close_screen_wt" android:scaleType="center" />
+                <TextView android:text="@string/cardeck_v2_toggle_screen" android:tag="fg_secondary" android:textSize="19.0px"
+                    android:textColor="@color/cardeck_v2_text_dim" android:singleLine="true"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="8.0px" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <FrameLayout android:tag="frost_pill" android:background="@drawable/cardeck_v2_pill"
+            android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px"
+            android:paddingStart="12.0px"
+            android:paddingEnd="12.0px">
+            <ImageView android:id="@id/duomeiti_jian"
+                android:background="@drawable/cardeck_v2_disc_off"
+                android:layout_gravity="center_vertical" android:layout_width="56.0px"
+                android:layout_height="56.0px"
+                android:src="@drawable/selector_volume_reduce" android:scaleType="center" />
+            <ImageView android:layout_gravity="end|center_vertical" android:id="@id/duomeiti_jia"
+                android:background="@drawable/cardeck_v2_disc_off"
+                android:layout_width="56.0px" android:layout_height="56.0px"
+                android:src="@drawable/selector_volume_plus"
+                android:scaleType="center" />
+            <com.android.systemui.statusbar.phone.WTSeekBar android:layout_gravity="center"
+                android:id="@id/sbar_mediavol" android:layout_width="fill_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="68.0px"
+                android:layout_marginEnd="68.0px"
+                android:maxHeight="8.0px"
+                android:progressDrawable="@drawable/seekbar_progress_motion"
+                android:minHeight="8.0px" android:thumb="@drawable/selector_thumb_motion"
+                android:paddingStart="20.0px" android:paddingEnd="20.0px"
+                app:textSize="24.0px" app:textColor="@color/digit_color"
+                app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+        </FrameLayout>
+
+        <ViewStub android:id="@id/high_match_brightness" android:layout="@layout/high_match_brightness"
+            android:layout_width="fill_parent" android:layout_height="0.0px" />
+        <ViewStub android:id="@id/normal_brightness" android:layout="@layout/normal_brightness"
+            android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px" />
+
+        <ViewStub android:id="@id/drop_down_air_high" android:layout="@layout/drop_down_air_high"
+            android:layout_width="fill_parent" android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px" />
+        <ViewStub android:id="@id/drop_down_air_medium" android:layout="@layout/drop_down_air_medium"
+            android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px" />
+        <ViewStub android:id="@id/drop_down_air_low" android:layout="@layout/drop_down_air_low"
+            android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px" />
+
+        <LinearLayout android:id="@id/cardeck_media_strip" android:orientation="horizontal" android:tag="frost_pill"
+            android:layout_width="fill_parent" android:layout_height="76.0px"
+            android:layout_marginStart="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginEnd="@dimen/cardeck_v2_block_pad_x"
+            android:layout_marginTop="8.0px" android:paddingStart="16.0px"
+            android:paddingEnd="16.0px" android:gravity="center_vertical"
+            android:background="@drawable/cardeck_v2_pill">
+            <LinearLayout android:orientation="vertical" android:layout_width="0.0px"
+                android:layout_height="wrap_content" android:layout_weight="1.0">
+                <TextView android:id="@id/cardeck_media_title" android:singleLine="true"
+                    android:ellipsize="end" android:text="暂无播放" android:textSize="20.0px"
+                    android:textColor="@color/cardeck_text_primary"
+                    android:layout_width="fill_parent" android:layout_height="wrap_content" />
+                <TextView android:id="@id/cardeck_media_artist" android:singleLine="true"
+                    android:ellipsize="end" android:text="未在播放" android:textSize="14.0px"
+                    android:textColor="@color/cardeck_v2_text_dim"
+                    android:layout_width="fill_parent" android:layout_height="wrap_content" />
+                <SeekBar android:id="@id/cardeck_media_progress" android:max="1000"
+                    android:layout_width="fill_parent" android:layout_height="10.0px"
+                    android:paddingStart="0.0px" android:paddingEnd="0.0px" />
+            </LinearLayout>
+            <TextView android:id="@id/cardeck_media_prev" android:text="‹" android:textSize="30.0px"
+                android:gravity="center" android:textColor="@color/cardeck_text_primary"
+                android:layout_width="44.0px" android:layout_height="56.0px" />
+            <TextView android:id="@id/cardeck_media_play" android:text="▶" android:textSize="24.0px"
+                android:gravity="center" android:textColor="@color/cardeck_text_primary"
+                android:layout_width="48.0px" android:layout_height="56.0px" />
+            <TextView android:id="@id/cardeck_media_next" android:text="›" android:textSize="30.0px"
+                android:gravity="center" android:textColor="@color/cardeck_text_primary"
+                android:layout_width="44.0px" android:layout_height="56.0px" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ============================ notification card ============================ -->
+    <LinearLayout android:orientation="vertical" android:tag="frost_shade"
+        android:layout_width="600.0px" android:layout_height="fill_parent"
+        android:layout_marginStart="32.0px" android:paddingTop="8.0px" android:paddingBottom="8.0px">
+
+        <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+            android:layout_width="fill_parent" android:layout_height="56.0px"
+            android:paddingStart="24.0px" android:paddingEnd="24.0px">
+            <TextView android:text="@string/cardeck_v2_shade_notify_title" android:tag="fg_primary" android:textSize="28.0px"
+                android:textColor="@color/cardeck_text_primary" android:letterSpacing="0.04"
+                android:singleLine="true" android:layout_width="0.0px"
+                android:layout_height="wrap_content" android:layout_weight="1.0" />
+            <TextView android:id="@id/cardeck_shade_notify_count" android:tag="fg_accent" android:textSize="20.0px"
+                android:textColor="@color/cardeck_accent" android:singleLine="true"
+                android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <RelativeLayout android:layout_width="fill_parent" android:layout_height="0.0px"
+            android:layout_weight="1.0">
+
+            <TextView android:id="@id/no_notifications_text" android:textSize="24.0px"
+                android:textColor="@color/cardeck_v2_text_dim" android:gravity="center"
+                android:visibility="gone" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:text="@string/cardeck_v2_notify_empty" android:tag="fg_secondary"
+                android:drawableTop="@drawable/no_notifications_image"
+                android:drawablePadding="16.0px" android:layout_centerInParent="true" />
+
+            <ScrollView android:id="@id/scroll" android:fadingEdge="none"
+                android:layout_width="fill_parent" android:layout_height="fill_parent"
+                android:paddingStart="12.0px" android:paddingEnd="12.0px"
+                android:paddingTop="4.0px" android:overScrollMode="ifContentScrolls">
+                <com.android.systemui.statusbar.policy.NotificationRowLayout
+                    android:id="@id/latestItems" android:layout_width="fill_parent"
+                    android:layout_height="wrap_content"
+                    systemui:rowHeight="@dimen/notification_row_min_height" />
+            </ScrollView>
+        </RelativeLayout>
+
+        <TextView android:id="@id/wt_clear_all_button"
+            android:background="@drawable/cardeck_v2_pill"
+            android:text="@string/cardeck_v2_clear_all" android:tag="fg_primary" android:textSize="22.0px"
+            android:textColor="@color/cardeck_text_primary" android:gravity="center"
+            android:layout_width="180.0px" android:layout_height="52.0px"
+            android:layout_gravity="center_horizontal" android:layout_marginBottom="8.0px" />
+    </LinearLayout>
+</LinearLayout>
+

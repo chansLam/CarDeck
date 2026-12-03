@@ -1,0 +1,12 @@
+{
+  "version": 2026110501,
+  "source": "curl/Mozilla CA bundle (https://curl.se/ca/cacert.pem, extracted from Mozilla NSS certdata.txt)",
+  "sourceDate": "2026-11-05T04:12:01Z",
+  "fetchedDate": "2026-11-28",
+  "certCount": 118,
+  "sha256": "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285",
+  "bundleFile": "ca-bundle.pem",
+  "algorithm": "SHA256withECDSA",
+  "keyId": "cardeck-ca-v1",
+  "signature": "MEUCICoMrFPzktAOgf07e8TljIWTVPBBrnIagfSEDWojAq+oAiEAlJeE4IvyvElP12WzpGmEiPrnVlEzZFGJjxgAB9Yx5Do="
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shade backdrop: keeps the desktop readable but pushes it back. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="@color/cardeck_v2_scrim_top"
+        android:endColor="@color/cardeck_v2_scrim_bottom" />
+</shape>

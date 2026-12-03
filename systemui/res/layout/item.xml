@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RelativeLayout android:background="@drawable/rectangle" android:layout_width="fill_parent" android:layout_height="wrap_content"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <ImageButton android:id="@id/iv_image" android:layout_width="30.0px" android:layout_height="30.0px" android:layout_marginLeft="10.0px" android:layout_marginTop="20.0px" android:src="@drawable/ic_fm_normal" />
+    <TextView android:textSize="10.0px" android:id="@id/tv_message" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="10.0px" android:text="@string/message" android:layout_toRightOf="@id/iv_image" android:layout_alignTop="@id/iv_image" />
+    <TextView android:textSize="10.0px" android:id="@id/tv_appname" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="100.0px" android:layout_marginRight="10.0px" android:text="@string/appName" android:layout_alignTop="@id/iv_image" android:layout_alignParentRight="true" />
+    <ImageButton android:id="@id/iv_join" android:layout_width="20.0px" android:layout_height="20.0px" android:layout_marginTop="20.0px" android:layout_marginBottom="20.0px" android:src="@drawable/ic_fm_normal" android:layout_below="@id/iv_image" android:layout_alignLeft="@id/iv_image" />
+    <ImageButton android:layout_width="20.0px" android:layout_height="20.0px" android:layout_marginLeft="30.0px" android:src="@drawable/ic_fm_normal" android:layout_toRightOf="@id/iv_join" android:layout_alignTop="@id/iv_join" />
+</RelativeLayout>

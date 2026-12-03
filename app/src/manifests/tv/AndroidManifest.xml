@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- Isolated IPTV live player process: zero boot impact; spawns lazily when tapped. -->
+        <activity
+            android:name="com.android.systemui.tv.TvActivity"
+            android:process=":tv"
+            android:label="电视直播"
+            android:screenOrientation="landscape"
+            android:hardwareAccelerated="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:theme="@style/CarDeckTvTheme"
+            android:taskAffinity="cardeck.desktop.tv"
+            android:launchMode="singleTask"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

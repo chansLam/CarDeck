@@ -1,0 +1,180 @@
+package com.android.systemui.carplay
+
+import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
+import com.android.systemui.carplay.airplay.AirPlayConfig
+import com.android.systemui.carplay.airplay.AirPlayDisplayConfig
+import com.android.systemui.carplay.airplay.AirPlayIdentity
+import com.android.systemui.carplay.airplay.AirPlayMediaHandler
+import com.android.systemui.carplay.airplay.AirPlaySessionListener
+import com.android.systemui.carplay.airplay.PairingStore
+import com.android.systemui.carplay.network.CarHotspotSettings
+import com.android.systemui.carplay.network.CarHotspotStatus
+import com.android.systemui.carplay.network.ManualHotspotManager
+import com.android.systemui.carplay.network.ExistingWifiManager
+import com.android.systemui.carplay.network.WirelessHotspotBackend
+import com.android.systemui.carplay.network.WirelessHotspotInfo
+import com.android.systemui.carplay.orchestration.CarPlayController
+import com.android.systemui.carplay.orchestration.CarPlayRuntimeConfig
+import com.android.systemui.carplay.orchestration.CarPlayTransport
+import com.android.systemui.carplay.orchestration.MfiTarget
+import com.android.systemui.carplay.orchestration.ManualHotspotSecurity
+import com.android.systemui.carplay.orchestration.WirelessHotspotMode
+import com.android.systemui.carplay.transport.Iap2IdentificationConfig
+import com.android.systemui.carplay.transport.Iap2WirelessSecurity
+import java.io.IOException
+import java.lang.reflect.InvocationTargetException
+import java.net.InetAddress
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], manifest = Config.NONE, shadows = [CarHotspotFallbackTest.ApState::class,
+    CarHotspotFallbackTest.ManualAttachment::class, CarHotspotFallbackTest.ExistingAttachment::class,
+    CarHotspotAdbGrantTest.WritePermission::class])
+class CarHotspotFallbackTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+
+    @Before fun setUp() {
+        app.getSharedPreferences("diplay_byd_outputs", 0).edit().clear().commit()
+        CarHotspotSettings.setEnabled(app, true)
+        CarHotspotAdbGrantTest.WritePermission.allowed = true
+        ApState.enabled = null
+        ManualAttachment.starts = 0
+    }
+
+    @Test fun unreadableApStateAllowsManualAttachmentWithOrWithoutAutoStartup() {
+        assertNull(CarHotspotStatus.isEnabled(app))
+        for (optIn in listOf(false, true)) {
+            CarHotspotSettings.setEnabled(app, optIn)
+            controller().use { assertEquals(WirelessHotspotBackend.MANUAL_HOTSPOT, start(it).backend) }
+        }
+        assertEquals(2, ManualAttachment.starts)
+    }
+
+    @Test fun enabledHotspotStillAttachesWithoutControlPermission() {
+        ApState.enabled = true
+        CarHotspotAdbGrantTest.WritePermission.allowed = false
+        controller().use { assertEquals(WirelessHotspotBackend.MANUAL_HOTSPOT, start(it).backend) }
+        assertEquals(1, ManualAttachment.starts)
+    }
+
+    @Test fun knownOffHotspotWithUnsupportedControlDoesNotFallBack() {
+        ApState.enabled = false
+        ConnectivityManager::class.java.getDeclaredField("mService").apply {
+            isAccessible = true
+        }.set(app.getSystemService(ConnectivityManager::class.java), null)
+        assertStartupFailure("This firmware does not support automatic hotspot startup")
+    }
+
+    @Test fun missingControlPermissionIsStillReported() {
+        ApState.enabled = false
+        CarHotspotAdbGrantTest.WritePermission.allowed = false
+        assertStartupFailure("Hotspot control permission is missing")
+    }
+
+    @Test fun cancelledStartupDoesNotFallBackEvenWhenApStateIsUnreadable() {
+        assertStartupFailure("Hotspot startup was cancelled", generation = 1)
+    }
+
+    @Test fun existingWifiBypassesHotspotControlEvenWithAutoStartupSavedAndApOff() {
+        ApState.enabled = false
+        CarHotspotAdbGrantTest.WritePermission.allowed = false
+        controller(WirelessHotspotMode.EXISTING_WIFI).use {
+            assertEquals(WirelessHotspotBackend.EXISTING_WIFI, start(it).backend)
+        }
+        assertEquals(0, ManualAttachment.starts)
+    }
+
+    private fun assertStartupFailure(message: String, generation: Int = 0) {
+        controller().use { controller ->
+            val error = assertThrows(IOException::class.java) { start(controller, generation) }
+            assertTrue(error.message, error.message!!.startsWith(message))
+            assertEquals(0, ManualAttachment.starts)
+        }
+    }
+
+    private fun start(controller: CarPlayController, generation: Int = 0): WirelessHotspotInfo {
+        val bringUp = Class.forName("com.android.systemui.carplay.orchestration.WirelessHotspotBringUp")
+        val instance = bringUp.getField("INSTANCE").get(null)
+        val method = bringUp.declaredMethods.first { candidate ->
+            candidate.name.substringBefore('$') == "start" &&
+                candidate.parameterCount == 10 &&
+                candidate.parameterTypes.none { it.name.contains("DefaultConstructorMarker") }
+        }.apply { isAccessible = true }
+        val config = controller.javaClass.getDeclaredField("config").apply { isAccessible = true }.get(controller)
+        var hotspot: com.android.systemui.carplay.network.WirelessHotspotManager? = null
+        return try {
+            method.invoke(
+                instance,
+                app,
+                config,
+                generation,
+                { requested: Int -> requested != 0 },
+                { _: String -> },
+                Any(),
+                { hotspot },
+                { next: com.android.systemui.carplay.network.WirelessHotspotManager? -> hotspot = next },
+                {},
+                { _: String, block: () -> Unit -> block() },
+            ) as WirelessHotspotInfo
+        } catch (error: InvocationTargetException) {
+            throw error.targetException
+        }
+    }
+
+    private fun controller(mode: WirelessHotspotMode = WirelessHotspotMode.MANUAL): CarPlayController = CarPlayController(app,
+        CarPlayRuntimeConfig(mfiTarget = MfiTarget.LOCAL, transport = CarPlayTransport.WIRELESS,
+            wirelessHotspotMode = mode, manualHotspotSsid = "Car hotspot",
+            existingWifiSsid = "Pocket", existingWifiPassphrase = "pocket-password",
+            manualHotspotPassphrase = "12345678",
+            manualHotspotSecurity = ManualHotspotSecurity.WPA2,
+            identification = Iap2IdentificationConfig(
+                name = "test", modelIdentifier = "test", manufacturer = "test", serialNumber = "test",
+                firmwareVersion = "1", hardwareVersion = "1", carPlayUsbInterfaceNumber = 3)),
+        AirPlayConfig(deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:01",
+            sourceVersion = "1", main = AirPlayDisplayConfig(widthPixels = 1536, heightPixels = 792)),
+        AirPlayIdentity.generate(), PairingStore(), object : AirPlaySessionListener {},
+        object : AirPlayMediaHandler {}, {}).also { controller ->
+        val phase = controller.javaClass.getDeclaredField("phase").apply { isAccessible = true }
+        phase.set(controller, phase.type.enumConstants!!.first { it.toString() == "WIRELESS" })
+    }
+
+    @Implements(WifiManager::class)
+    class ApState {
+        @Implementation fun getWifiApState(): Int = when (enabled) {
+            true -> 13
+            false -> 11
+            null -> throw UnsupportedOperationException("Firmware hides AP state")
+        }
+        @Implementation fun isWifiApEnabled(): Boolean = enabled
+            ?: throw UnsupportedOperationException("Firmware hides AP state")
+
+        companion object { var enabled: Boolean? = null }
+    }
+
+    @Implements(ManualHotspotManager::class, isInAndroidSdk = false)
+    class ManualAttachment {
+        @Implementation fun start(timeoutMillis: Long): WirelessHotspotInfo {
+            starts++
+            return WirelessHotspotInfo("Car hotspot", "12345678", Iap2WirelessSecurity.WPA_WPA2, 0,
+                null, null, "wlan1", InetAddress.getByName("192.0.2.1"), "auto", WirelessHotspotBackend.MANUAL_HOTSPOT)
+        }
+
+        companion object { var starts = 0 }
+    }
+
+    @Implements(ExistingWifiManager::class, isInAndroidSdk = false)
+    class ExistingAttachment {
+        @Implementation fun start(timeoutMillis: Long): WirelessHotspotInfo =
+            WirelessHotspotInfo("Pocket", "pocket-password", Iap2WirelessSecurity.WPA_WPA2, 36,
+                5180, null, "wlan0", InetAddress.getByName("192.0.2.10"), "5 GHz", WirelessHotspotBackend.EXISTING_WIFI)
+    }
+}

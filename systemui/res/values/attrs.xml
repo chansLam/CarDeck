@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="keyCode" format="integer" />
+    <attr name="keyRepeat" format="boolean" />
+    <attr name="glowBackground" format="reference" />
+    <attr name="text" format="string" />
+    <attr name="insetLeft" format="dimension" />
+    <attr name="rowHeight" format="dimension" />
+    <attr name="recentItemLayout" format="reference" />
+    <attr name="minSize" format="dimension" />
+    <attr name="maxSize" format="dimension" />
+    <attr name="holdTime" format="integer" />
+    <attr name="decayTime" format="integer" />
+    <attr name="orientation">
+        <enum name="horizontal" value="0" />
+        <enum name="vertical" value="1" />
+    </attr>
+    <attr name="textSize" format="dimension" />
+    <attr name="textColor" format="color" />
+    <attr name="textBackground" format="color" />
+    <attr name="textOrientation">
+        <enum name="top" value="1" />
+        <enum name="bottom" value="2" />
+    </attr>
+    <attr name="vol_textcolor_attr" format="color" />
+    <attr name="vol_bar_progress_attr" format="reference" />
+    <attr name="vol_bar_bg_attr" format="reference" />
+    <attr name="vol_ico_attr" format="reference" />
+    <attr name="vol_bg_attr" format="reference" />
+    <attr name="WtBarLevelIndicatorStyleAttr" format="reference" />
+    <attr name="wtBarLevelIndicatorRadius" format="integer" />
+    <attr name="wtBarLevelIndicatorBgColor" format="color" />
+    <attr name="wtBarLevelIndicatorIsGridWidth" format="boolean" />
+    <attr name="wtBarLevelIndicatorGridNum" format="integer" />
+    <attr name="wtBarLevelIndicatorSegmentNum" format="integer" />
+    <attr name="wtBarLevelIndicatorProgressColorNormal" format="color" />
+    <attr name="wtBarLevelIndicatorProgressColorWarning" format="color" />
+    <attr name="wtBarLevelIndicatorProgressColorCritical" format="color" />
+    <attr name="wtBarLevelIndicatorLevel">
+        <enum name="normal" value="1" />
+        <enum name="warning" value="2" />
+        <enum name="critical" value="3" />
+    </attr>
+    <attr name="wtBarLevelIndicatorDisplayStyle">
+        <enum name="continuous" value="1" />
+        <enum name="discrete" value="2" />
+    </attr>
+</resources>

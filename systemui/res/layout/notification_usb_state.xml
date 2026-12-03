@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout android:orientation="vertical" android:layout_width="fill_parent" android:layout_height="fill_parent"
+  xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:systemui="http://schemas.android.com/apk/res-auto">
+    <LinearLayout android:orientation="vertical" android:id="@id/usb_selector_group" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="fill_parent" android:layout_marginLeft="40.0px" android:layout_marginTop="5.0px">
+        <TextView android:textSize="42.0px" android:textColor="@color/ui_common_text" android:id="@id/usb_cnn" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/usb_connected" />
+        <LinearLayout android:orientation="horizontal" android:id="@id/usb_radio_group" android:background="@drawable/usb_charge_bg" android:layout_width="414.0px" android:layout_height="53.329987px" android:layout_marginTop="26.669983px">
+            <LinearLayout android:id="@id/charge_layout" android:layout_width="207.0px" android:layout_height="fill_parent">
+                <RadioButton android:textSize="28.0px" android:textColor="@color/ui_text_usb_selector" android:ellipsize="end" android:gravity="center" android:id="@id/usb_charge" android:background="@drawable/usb_radio_btn" android:layout_width="fill_parent" android:layout_height="fill_parent" android:button="@null" android:text="@string/usb_charge" android:maxLines="1" android:layout_weight="1.0" />
+            </LinearLayout>
+            <LinearLayout android:id="@id/data_layout" android:layout_width="207.0px" android:layout_height="fill_parent">
+                <RadioButton android:textSize="28.0px" android:textColor="@color/ui_text_usb_selector" android:ellipsize="end" android:gravity="center" android:id="@id/usb_data" android:background="@drawable/usb_radio_btn" android:layout_width="fill_parent" android:layout_height="fill_parent" android:button="@null" android:text="@string/usb_data" android:maxLines="1" android:layout_weight="1.0" />
+            </LinearLayout>
+        </LinearLayout>
+        <View android:layout_gravity="bottom|center" android:background="@drawable/show_fengexian" android:layout_width="fill_parent" android:layout_height="1.0px" android:layout_marginTop="62.0px" />
+    </LinearLayout>
+    <com.android.systemui.statusbar.policy.NotificationRowLayout android:id="@id/latestItems" android:paddingLeft="30.0px" android:layout_width="fill_parent" android:layout_height="wrap_content" systemui:rowHeight="@dimen/notification_row_min_height" />
+</LinearLayout>

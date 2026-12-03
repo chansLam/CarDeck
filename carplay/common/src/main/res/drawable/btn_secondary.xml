@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true"><shape><solid android:color="#C949425D" /><stroke android:width="1px" android:color="#B7C4FF" /><corners android:radius="12px" /></shape></item>
+    <item><shape><solid android:color="#9E243244" /><stroke android:width="1px" android:color="#52FFFFFF" /><corners android:radius="12px" /></shape></item>
+</selector>

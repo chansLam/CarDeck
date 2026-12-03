@@ -1,0 +1,648 @@
+package com.android.systemui.tv;
+
+import android.content.Context;
+import android.os.Build;
+import android.text.TextUtils;
+import android.util.Log;
+
+import com.android.systemui.net.LegacyTls;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import okhttp3.ConnectionPool;
+import okhttp3.ConnectionSpec;
+import okhttp3.Dns;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import okhttp3.TlsVersion;
+
+/**
+ * Tiny localhost HTTP streaming proxy that lets Android 4.4 (API 19) {@code MediaPlayer} play
+ * modern HTTPS HLS ({@code .m3u8}), HTTP→HTTPS 302 redirects, and MPEG-TS streams seamlessly.
+ *
+ * <p>Why this matters on API 19 (and Android 5.x/6.x with expired system CA roots):
+ * <ul>
+ *   <li>Stagefright's native {@code MediaPlayer} links against 2013 OpenSSL + system CA store, so
+ *       modern HTTPS live streams fail TLS 1.2/1.3 negotiation or reject ISRG / DigiCert G2/G3 /
+ *       GlobalSign R46 / Sectigo R46 / GTS / Certum / CFCA / TrustAsia certificates.</li>
+ *   <li>Even {@code http://} IPTV URLs frequently 301/302-redirect to {@code https://} CDN nodes
+ *       or serve {@code .m3u8} playlists whose sub-playlists, {@code .ts} segments, or
+ *       {@code #EXT-X-KEY} URIs use {@code https://}. Routing ALL HTTP/HTTPS streams through the
+ *       loopback proxy on API &lt; 24 eliminates every direct Stagefright OpenSSL code path.</li>
+ *   <li>Many IPTV streams also send {@code HEAD} probes from Stagefright, require custom
+ *       {@code User-Agent} / {@code Referer} headers, or use chunked/unknown-length TS responses.</li>
+ *   <li>This proxy binds strictly to {@code 127.0.0.1} on an ephemeral port, fetches upstream via
+ *       OkHttp + Conscrypt TLS 1.3/1.2 + our updated bundled Mozilla CA roots ({@code 158} roots
+ *       valid through 2049), rewrites every sub-URI inside {@code .m3u8} manifests (including
+ *       {@code #EXT-X-KEY}, {@code #EXT-X-MAP}, {@code #EXT-X-MEDIA}, {@code #EXT-X-I-FRAME-STREAM-INF},
+ *       and variant/segment URLs) back through the loopback proxy, and streams binary segments with
+ *       zero RAM buffering.</li>
+ * </ul>
+ */
+public final class TvStreamProxy {
+
+    private static final String TAG = "CarDeck.TvProxy";
+    private static final String DEFAULT_UA = "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36";
+
+    private final Context mContext;
+    private volatile boolean mRunning;
+    private ServerSocket mServer;
+    private int mPort;
+    private ExecutorService mPool;
+    private OkHttpClient mClient;
+    private volatile String mTlsProvider = "";
+    private volatile int mBundledRoots = 0;
+
+    public TvStreamProxy(Context context) {
+        mContext = context.getApplicationContext();
+    }
+
+    public String getTlsSummary() {
+        if (!TextUtils.isEmpty(mTlsProvider)) {
+            return mTlsProvider + " / " + mBundledRoots + " 根证书";
+        }
+        return "TLS 1.3/1.2 代理就绪";
+    }
+
+    /** Eagerly warms up LegacyTls (Conscrypt + 158 bundled CA roots) on a background thread. */
+    public void warmupTls() {
+        try {
+            getClient();
+        } catch (Throwable t) {
+            Log.w(TAG, "TLS warmup failed: " + t.getMessage());
+        }
+    }
+
+    public synchronized void start() throws IOException {
+        if (mRunning) return;
+        mServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        mPort = mServer.getLocalPort();
+        mRunning = true;
+        final AtomicInteger seq = new AtomicInteger(1);
+        // corePoolSize must be > 0: with core 0 the executor queues the first tasks and does not
+        // start a worker until the queue (16) is full, so MediaPlayer's single playlist request
+        // would sit idle until the prepare timeout. Keep 2 warm workers.
+        mPool = new ThreadPoolExecutor(
+                2, 6, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(16),
+                new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "cardeck-tv-worker-" + seq.getAndIncrement());
+                        t.setDaemon(true);
+                        return t;
+                    }
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        Thread acceptThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (mRunning) {
+                    try {
+                        final Socket client = mServer.accept();
+                        ExecutorService pool = mPool;
+                        if (pool == null) {
+                            try { client.close(); } catch (Throwable ignored) {}
+                            continue;
+                        }
+                        try {
+                            pool.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handleClient(client);
+                                }
+                            });
+                        } catch (RejectedExecutionException rej) {
+                            Log.w(TAG, "PERF.tv.proxy.reject queue full, closing client");
+                            try { client.close(); } catch (Throwable ignored) {}
+                        }
+                    } catch (IOException e) {
+                        if (mRunning) {
+                            Log.w(TAG, "accept error: " + e.getMessage());
+                        }
+                    }
+                }
+            }
+        }, "cardeck-tv-proxy");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        Log.i(TAG, "PERF.tv.proxy.start port=" + mPort + " maxWorkers=6");
+    }
+
+    public synchronized void stop() {
+        mRunning = false;
+        if (mServer != null) {
+            try {
+                mServer.close();
+            } catch (Throwable ignored) {
+            }
+            mServer = null;
+        }
+        if (mPool != null) {
+            mPool.shutdownNow();
+            mPool = null;
+        }
+    }
+
+    /**
+     * Returns a playable URL for {@code MediaPlayer}. Routes through the local Conscrypt TLS 1.3/1.2
+     * &amp; bundled-CA proxy whenever:
+     * <ul>
+     *   <li>Running on Android &lt; 7.0 (API &lt; 24) for ANY {@code http://} or {@code https://}
+     *       stream — this catches both direct {@code https://} streams AND {@code http://} URLs
+     *       that 301/302-redirect to {@code https://} or return {@code .m3u8} playlists containing
+     *       {@code https://} segments/keys, AND ensures our IPv4-first DNS + Conscrypt TLS 1.3/1.2
+     *       + 158 bundled CA roots handle every hop; OR</li>
+     *   <li>Running on any Android version for an {@code https://} stream (protects older Android
+     *       7–10 devices whose system CA store lacks newer roots like Sectigo R46 / GlobalSign R46
+     *       / ISRG X2), OR</li>
+     *   <li>The stream specifies a custom {@code User-Agent} or {@code Referer} header.</li>
+     * </ul>
+     */
+    public String wrapUrl(String rawUrl, String userAgent, String referer) {
+        if (TextUtils.isEmpty(rawUrl)) return rawUrl;
+        boolean needProxy = needsProxy(rawUrl, userAgent, referer, Build.VERSION.SDK_INT);
+        if (!needProxy) {
+            return rawUrl;
+        }
+        if (!mRunning) {
+            try {
+                start();
+            } catch (IOException e) {
+                Log.w(TAG, "proxy start failed, falling back to direct URL", e);
+                return rawUrl;
+            }
+        }
+        return buildProxyUrl(mPort, rawUrl, userAgent, referer);
+    }
+
+    public static boolean needsProxy(String url, String ua, String ref, int sdkInt) {
+        if (TextUtils.isEmpty(url)) return false;
+        String lower = url.trim().toLowerCase(Locale.US);
+        boolean isHttp = lower.startsWith("http://");
+        boolean isHttps = lower.startsWith("https://");
+        if (!isHttp && !isHttps) return false;
+        // Avoid double-wrapping already-proxied loopback URLs
+        if (lower.startsWith("http://127.0.0.1:") || lower.startsWith("http://localhost:")) {
+            return false;
+        }
+        boolean hasHeaders = !TextUtils.isEmpty(ua) || !TextUtils.isEmpty(ref);
+        // On API < 24 (Android 4.4 / 5.x / 6.x): proxy ALL http & https streams so Stagefright
+        // never hits 2013 OpenSSL on 302 HTTP->HTTPS redirects or HTTPS segments inside HTTP m3u8.
+        // On API >= 24: still proxy all https:// streams (and custom-header streams) so devices
+        // with aging system CA stores (e.g. Android 7-10 missing Sectigo R46 / GlobalSign R46 /
+        // ISRG X2) also benefit from our Conscrypt TLS 1.3/1.2 + 158 bundled Mozilla CA roots.
+        return sdkInt < 24 || isHttps || hasHeaders;
+    }
+
+    public static String buildProxyUrl(int port, String rawUrl, String ua, String ref) {
+        try {
+            // Preserve .m3u8 hint in path when applicable: Stagefright on API 19 inspects the
+            // URL path extension in addition to Content-Type to select NuPlayer / HLS demuxer.
+            String path = looksLikePlaylistUrl(rawUrl) ? "/stream.m3u8" : "/stream";
+            StringBuilder sb = new StringBuilder();
+            sb.append("http://127.0.0.1:").append(port)
+                    .append(path).append("?u=").append(URLEncoder.encode(rawUrl, "UTF-8"));
+            if (!TextUtils.isEmpty(ua)) {
+                sb.append("&ua=").append(URLEncoder.encode(ua, "UTF-8"));
+            }
+            if (!TextUtils.isEmpty(ref)) {
+                sb.append("&rf=").append(URLEncoder.encode(ref, "UTF-8"));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return rawUrl;
+        }
+    }
+
+    private static boolean looksLikePlaylistUrl(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        String u = url.trim().toLowerCase(Locale.US);
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        return u.endsWith(".m3u8") || u.endsWith(".m3u");
+    }
+
+    /** Lowest-BANDWIDTH variant of a master playlist, or null when [manifest] is already media. */
+    public static String pickLowestVariant(String manifest, String baseUrl) {
+        if (TextUtils.isEmpty(manifest) || !manifest.contains("#EXT-X-STREAM-INF")) return null;
+        String[] lines = manifest.split("\\r?\\n");
+        String best = null;
+        int bestBw = Integer.MAX_VALUE;
+        Integer pending = null;
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pending = Integer.valueOf(parseBandwidth(line));
+            } else if (pending != null && !line.isEmpty() && !line.startsWith("#")) {
+                int bw = pending.intValue();
+                pending = null;
+                if (bw <= bestBw) {
+                    bestBw = bw;
+                    best = resolveUri(baseUrl, line);
+                }
+            }
+        }
+        return best;
+    }
+
+    public static List<String> mediaSegmentUrls(String manifest, String baseUrl) {
+        List<String> out = new ArrayList<String>();
+        if (TextUtils.isEmpty(manifest)) return out;
+        String[] lines = manifest.split("\\r?\\n");
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            out.add(resolveUri(baseUrl, line));
+        }
+        return out;
+    }
+
+    private static int parseBandwidth(String inf) {
+        int idx = inf.indexOf("BANDWIDTH=");
+        if (idx < 0) return Integer.MAX_VALUE - 1;
+        int start = idx + "BANDWIDTH=".length();
+        int end = start;
+        while (end < inf.length() && inf.charAt(end) >= '0' && inf.charAt(end) <= '9') end++;
+        if (end == start) return Integer.MAX_VALUE - 1;
+        try {
+            return Integer.parseInt(inf.substring(start, end));
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE - 1;
+        }
+    }
+
+    /**
+     * Rewrites all segment, sub-playlist, key, and map URIs inside an HLS {@code .m3u8} manifest
+     * to route via the loopback proxy so Stagefright never opens a direct TLS connection even when
+     * an {@code http://} entry redirects to {@code https://} or serves {@code https://} segments.
+     */
+    public static String rewriteM3u8Manifest(String manifest, String baseUrl, int proxyPort,
+                                             String ua, String ref) {
+        return rewriteM3u8Manifest(manifest, baseUrl, proxyPort, ua, ref, false);
+    }
+
+    /**
+     * When {@code lowestVariantOnly} is set (API 19), a master playlist collapses to the single
+     * lowest-BANDWIDTH media playlist instead of being forwarded with every variant. KitKat's
+     * NuPlayer HLS decoder feeds one whole decoded frame per codec input buffer and aborts
+     * mediaserver ({@code ACodec CHECK_LE buffer->size() <= capacity}, 64 KB) whenever an IDR/P
+     * frame is larger. Low-bitrate variants keep access units under that cap far more often than
+     * 1080p sources, and the proxy still fetches everything server-side so the device never picks
+     * a heavy rendition itself.
+     */
+    public static String rewriteM3u8Manifest(String manifest, String baseUrl, int proxyPort,
+                                             String ua, String ref, boolean lowestVariantOnly) {
+        if (TextUtils.isEmpty(manifest)) return "";
+        if (lowestVariantOnly && manifest.contains("#EXT-X-STREAM-INF")) {
+            String variant = pickLowestVariant(manifest, baseUrl);
+            if (!TextUtils.isEmpty(variant)) {
+                // No #EXT-X-STREAM-INF tag in the output: MediaPlayer can no longer pick a
+                // higher rendition even if it wanted to.
+                StringBuilder master = new StringBuilder(128);
+                master.append("#EXTM3U\n");
+                master.append("# generated: lowest variant only\n");
+                master.append(buildProxyUrl(proxyPort, variant, ua, ref)).append('\n');
+                return master.toString();
+            }
+        }
+        String[] lines = manifest.split("\\r?\\n");
+        StringBuilder out = new StringBuilder(manifest.length() + 512);
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty()) {
+                out.append('\n');
+                continue;
+            }
+            if (trimmed.startsWith("#")) {
+                // Rewrite all URI="..." attributes inside #EXT-X-KEY / #EXT-X-MEDIA /
+                // #EXT-X-MAP / #EXT-X-I-FRAME-STREAM-INF / #EXT-X-SESSION-KEY tags.
+                if (trimmed.contains("URI=\"")) {
+                    out.append(rewriteUriAttribute(trimmed, baseUrl, proxyPort, ua, ref)).append('\n');
+                } else {
+                    out.append(trimmed).append('\n');
+                }
+            } else {
+                String resolved = resolveUri(baseUrl, trimmed);
+                // Always keep sub-playlists and segments inside the proxy when proxy is active so
+                // HTTP->HTTPS redirects, IPv4-first DNS, and custom headers remain intact.
+                String lower = resolved.toLowerCase(Locale.US);
+                if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                    out.append(buildProxyUrl(proxyPort, resolved, ua, ref)).append('\n');
+                } else {
+                    out.append(resolved).append('\n');
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private static String rewriteUriAttribute(String line, String baseUrl, int port,
+                                              String ua, String ref) {
+        int searchFrom = 0;
+        StringBuilder sb = new StringBuilder(line.length() + 96);
+        while (true) {
+            int idx = line.indexOf("URI=\"", searchFrom);
+            if (idx < 0) {
+                sb.append(line.substring(searchFrom));
+                break;
+            }
+            int start = idx + 5;
+            int end = line.indexOf('"', start);
+            if (end < 0) {
+                sb.append(line.substring(searchFrom));
+                break;
+            }
+            sb.append(line.substring(searchFrom, start));
+            String orig = line.substring(start, end);
+            String resolved = resolveUri(baseUrl, orig);
+            String lower = resolved.toLowerCase(Locale.US);
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                sb.append(buildProxyUrl(port, resolved, ua, ref));
+            } else {
+                sb.append(orig);
+            }
+            searchFrom = end;
+        }
+        return sb.toString();
+    }
+
+    static String resolveUri(String baseUrl, String relative) {
+        if (TextUtils.isEmpty(relative)) return baseUrl;
+        String lower = relative.toLowerCase(Locale.US);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return relative;
+        }
+        try {
+            return URI.create(baseUrl).resolve(relative).toString();
+        } catch (Throwable ignored) {
+            return relative;
+        }
+    }
+
+    private void handleClient(Socket socket) {
+        try {
+            socket.setSoTimeout(15_000);
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), "US-ASCII"));
+            String requestLine = reader.readLine();
+            if (requestLine == null) return;
+            String rangeHeader = null;
+            String hdr;
+            while ((hdr = reader.readLine()) != null && !hdr.isEmpty()) {
+                if (hdr.toLowerCase(Locale.US).startsWith("range:")) {
+                    rangeHeader = hdr.substring(6).trim();
+                }
+            }
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) return;
+            String method = parts[0].toUpperCase(Locale.US);
+            boolean isHead = "HEAD".equals(method);
+            String pathAndQuery = parts[1];
+            int qIdx = pathAndQuery.indexOf('?');
+            if (qIdx < 0) return;
+
+            String targetUrl = "";
+            String ua = "";
+            String rf = "";
+            for (String kv : pathAndQuery.substring(qIdx + 1).split("&")) {
+                int eq = kv.indexOf('=');
+                if (eq <= 0) continue;
+                String k = kv.substring(0, eq);
+                String v = URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
+                if ("u".equals(k)) targetUrl = v;
+                else if ("ua".equals(k)) ua = v;
+                else if ("rf".equals(k)) rf = v;
+            }
+            if (TextUtils.isEmpty(targetUrl)) {
+                sendError(socket.getOutputStream(), 400, "Bad Request");
+                return;
+            }
+
+            OkHttpClient client = getClient();
+            Request.Builder req = new Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", !TextUtils.isEmpty(ua) ? ua : DEFAULT_UA)
+                    .header("Accept", "*/*");
+            if (isHead) {
+                req.head();
+            }
+            if (!TextUtils.isEmpty(rf)) {
+                req.header("Referer", rf);
+            }
+            if (!TextUtils.isEmpty(rangeHeader)) {
+                req.header("Range", rangeHeader);
+            }
+
+            Response resp = client.newCall(req.build()).execute();
+            try {
+                OutputStream out = socket.getOutputStream();
+                ResponseBody body = resp.body();
+                if (!resp.isSuccessful() || (!isHead && body == null)) {
+                    sendError(out, resp.code(), resp.message());
+                    return;
+                }
+                String ct = resp.header("Content-Type", "application/octet-stream");
+                String finalUrl = resp.request().url().toString();
+                boolean isM3u8 = isPlaylistResponse(ct, finalUrl);
+
+                if (isHead) {
+                    StringBuilder h = new StringBuilder();
+                    h.append("HTTP/1.1 ").append(resp.code()).append(" OK\r\n");
+                    h.append("Content-Type: ")
+                            .append(isM3u8 ? "application/vnd.apple.mpegurl" : ct).append("\r\n");
+                    if (!isM3u8 && body != null && body.contentLength() >= 0) {
+                        h.append("Content-Length: ").append(body.contentLength()).append("\r\n");
+                    }
+                    h.append("Accept-Ranges: bytes\r\n");
+                    h.append("Connection: close\r\n\r\n");
+                    out.write(h.toString().getBytes("US-ASCII"));
+                    out.flush();
+                    return;
+                }
+
+                // Some IPTV servers return playlists with Content-Type: application/octet-stream
+                // and extension-less URLs (e.g. /live/play?id=cctv1). Sniff the first 64 bytes for
+                // #EXTM3U so we never miss rewriting HTTPS segments inside extension-less playlists.
+                if (isM3u8) {
+                    String text = body.string();
+                    writeRewrittenPlaylist(out, text, finalUrl, ua, rf);
+                } else {
+                    InputStream in = body.byteStream();
+                    byte[] firstBuf = new byte[16 * 1024];
+                    int firstRead = in.read(firstBuf);
+                    if (firstRead > 0 && looksLikeM3u8Prefix(firstBuf, firstRead)) {
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(8192);
+                        baos.write(firstBuf, 0, firstRead);
+                        byte[] tmp = new byte[8192];
+                        int r;
+                        while (mRunning && baos.size() < 2 * 1024 * 1024 && (r = in.read(tmp)) >= 0) {
+                            baos.write(tmp, 0, r);
+                        }
+                        String text = new String(baos.toByteArray(), "UTF-8");
+                        writeRewrittenPlaylist(out, text, finalUrl, ua, rf);
+                    } else {
+                        StringBuilder h = new StringBuilder();
+                        h.append("HTTP/1.1 ").append(resp.code()).append(" ")
+                                .append(resp.code() == 206 ? "Partial Content" : "OK").append("\r\n");
+                        h.append("Content-Type: ").append(ct).append("\r\n");
+                        long len = body.contentLength();
+                        if (len >= 0) {
+                            h.append("Content-Length: ").append(len).append("\r\n");
+                        }
+                        String cr = resp.header("Content-Range");
+                        if (!TextUtils.isEmpty(cr)) {
+                            h.append("Content-Range: ").append(cr).append("\r\n");
+                        }
+                        h.append("Connection: close\r\n\r\n");
+                        out.write(h.toString().getBytes("US-ASCII"));
+                        if (firstRead > 0) {
+                            out.write(firstBuf, 0, firstRead);
+                        }
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        while (mRunning && (n = in.read(buf)) >= 0) {
+                            out.write(buf, 0, n);
+                        }
+                        out.flush();
+                    }
+                }
+            } finally {
+                resp.close();
+            }
+        } catch (Throwable t) {
+            if (mRunning) {
+                Log.w(TAG, "proxy stream error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+            try {
+                sendError(socket.getOutputStream(), 502, "Upstream TLS/IO Error");
+            } catch (Throwable ignored) {
+            }
+        } finally {
+            try {
+                socket.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void writeRewrittenPlaylist(OutputStream out, String text, String finalUrl,
+                                        String ua, String rf) throws IOException {
+        // API < 24 (the shipping head unit) gets the lowest rendition only; see
+        // rewriteM3u8Manifest(...) for the 64 KB access-unit limit this works around.
+        boolean lowestVariantOnly = Build.VERSION.SDK_INT < 24;
+        String rewritten = rewriteM3u8Manifest(text, finalUrl, mPort, ua, rf, lowestVariantOnly);
+        byte[] bytes = rewritten.getBytes("UTF-8");
+        String header = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                + "Content-Length: " + bytes.length + "\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(header.getBytes("US-ASCII"));
+        out.write(bytes);
+        out.flush();
+    }
+
+    public static boolean looksLikeM3u8Prefix(byte[] buf, int len) {
+        if (buf == null || len < 7) return false;
+        int i = 0;
+        // Skip optional UTF-8 BOM (EF BB BF) and leading whitespace
+        if (len >= 3 && (buf[0] & 0xFF) == 0xEF && (buf[1] & 0xFF) == 0xBB && (buf[2] & 0xFF) == 0xBF) {
+            i = 3;
+        }
+        while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+            i++;
+        }
+        if (i + 7 > len) return false;
+        return buf[i] == '#' && buf[i + 1] == 'E' && buf[i + 2] == 'X' && buf[i + 3] == 'T'
+                && buf[i + 4] == 'M' && buf[i + 5] == '3' && buf[i + 6] == 'U';
+    }
+
+    private static boolean isPlaylistResponse(String contentType, String url) {
+        String ct = contentType == null ? "" : contentType.toLowerCase(Locale.US);
+        if (ct.contains("mpegurl") || ct.contains("m3u")) return true;
+        String u = url == null ? "" : url.toLowerCase(Locale.US);
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        return u.endsWith(".m3u8") || u.endsWith(".m3u");
+    }
+
+    private static void sendError(OutputStream out, int code, String msg) {
+        try {
+            String resp = "HTTP/1.1 " + code + " " + (msg == null ? "Error" : msg)
+                    + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes("US-ASCII"));
+            out.flush();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized OkHttpClient getClient() throws Exception {
+        if (mClient != null) return mClient;
+        System.setProperty("java.net.preferIPv4Stack", "true");
+        System.setProperty("java.net.preferIPv6Addresses", "false");
+        LegacyTls tls = LegacyTls.get(mContext);
+        mTlsProvider = tls.provider;
+        mBundledRoots = tls.bundledRoots;
+        ConnectionSpec modernTls = new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+                .build();
+        mClient = new OkHttpClient.Builder()
+                .connectionSpecs(Arrays.asList(modernTls, ConnectionSpec.CLEARTEXT))
+                .protocols(Arrays.asList(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .connectionPool(new ConnectionPool(6, 2, TimeUnit.MINUTES))
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .sslSocketFactory(tls.factory, tls.trust)
+                .dns(new Dns() {
+                    @Override
+                    public List<InetAddress> lookup(String hostname) throws UnknownHostException {
+                        List<InetAddress> addrs = new ArrayList<InetAddress>(Dns.SYSTEM.lookup(hostname));
+                        Collections.sort(addrs, new Comparator<InetAddress>() {
+                            @Override
+                            public int compare(InetAddress a, InetAddress b) {
+                                int ra = a instanceof Inet4Address ? 0 : 1;
+                                int rb = b instanceof Inet4Address ? 0 : 1;
+                                return ra - rb;
+                            }
+                        });
+                        return addrs;
+                    }
+                })
+                .build();
+        Log.i(TAG, "TvStreamProxy TLS client ready: provider=" + tls.provider
+                + " bundledRoots=" + tls.bundledRoots);
+        return mClient;
+    }
+}

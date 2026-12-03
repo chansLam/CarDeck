@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_surface_raised" />
+        </shape>
+    </item>
+    <item android:height="8.0px" android:width="268.0px" android:drawable="@drawable/status_bar_close_new" android:left="754.0px" android:top="16.0px" android:right="754.0px" android:bottom="16.0px" />
+</layer-list>

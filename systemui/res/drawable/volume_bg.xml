@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape>
+            <solid android:color="@color/cardeck_surface_raised" />
+        </shape>
+    </item>
+    <item android:top="1.0px">
+        <shape android:shape="rectangle">
+            <size android:height="90.0px" android:width="1920.0px" />
+            <solid android:color="@color/cardeck_surface" />
+        </shape>
+    </item>
+</layer-list>

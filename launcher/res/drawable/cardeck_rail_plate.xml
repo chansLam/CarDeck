@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Floating sidebar plate: the desktop card glass (v2 card radius, 1 px hairline). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/cardeck_v2_glass_soft" />
+    <corners android:radius="@dimen/cardeck_v2_radius_panel" />
+    <stroke android:width="@dimen/cardeck_v2_stroke" android:color="@color/cardeck_v2_hairline" />
+</shape>

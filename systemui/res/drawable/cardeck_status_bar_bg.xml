@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status bar wash: a soft top-down scrim so white glyphs stay legible over any app, plus a
+     faint bottom hairline instead of a hard 30px band. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#66000000"
+                android:centerColor="#38000000"
+                android:endColor="#1F000000" />
+        </shape>
+    </item>
+    <item android:gravity="bottom" android:height="1px">
+        <shape android:shape="rectangle">
+            <solid android:color="#40FFFFFF" />
+        </shape>
+    </item>
+</layer-list>

@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="RecentsStyle" parent="@android:style/Theme.Holo.Wallpaper.NoTitleBar">
+        <item name="android:windowAnimationStyle">@style/Animation.RecentsActivity</item>
+    </style>
+    <style name="Animation.RecentsActivity" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/recents_launch_from_launcher_enter</item>
+        <item name="android:activityOpenExitAnimation">@anim/recents_launch_from_launcher_exit</item>
+        <item name="android:taskOpenEnterAnimation">@anim/recents_launch_from_launcher_enter</item>
+        <item name="android:taskOpenExitAnimation">@anim/recents_launch_from_launcher_exit</item>
+        <item name="android:taskToFrontEnterAnimation">@anim/recents_launch_from_launcher_enter</item>
+        <item name="android:taskToFrontExitAnimation">@anim/recents_launch_from_launcher_exit</item>
+        <item name="android:wallpaperOpenEnterAnimation">@anim/recents_launch_from_launcher_enter</item>
+        <item name="android:wallpaperOpenExitAnimation">@anim/recents_launch_from_launcher_exit</item>
+        <item name="android:wallpaperIntraOpenEnterAnimation">@anim/wallpaper_recents_launch_from_launcher_enter</item>
+        <item name="android:wallpaperIntraOpenExitAnimation">@anim/wallpaper_recents_launch_from_launcher_exit</item>
+    </style>
+    <style name="TextAppearance.StatusBar.HeadsUp" parent="@android:style/TextAppearance.Large.Inverse" />
+    <style name="TextAppearance.StatusBar.SystemPanel" parent="@android:style/TextAppearance.Large.Inverse">
+        <item name="android:textAppearance">?android:textAppearance</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">#ff808080</item>
+    </style>
+    <style name="TextAppearance.StatusBar.TextButton" parent="@android:style/TextAppearance.Large.Inverse">
+        <item name="android:textAppearance">?android:textAppearance</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">#ffffffff</item>
+    </style>
+    <style name="TextAppearance.StatusBar.Clock" parent="@android:style/TextAppearance.StatusBar.Icon">
+        <item name="android:textSize">20.0px</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">@color/status_bar_clock_color</item>
+    </style>
+    <style name="TextAppearance.StatusBar.Expanded" parent="@android:style/TextAppearance.Large.Inverse" />
+    <style name="TextAppearance.StatusBar.Expanded.Clock" parent="@style/TextAppearance.StatusBar.Expanded">
+        <item name="android:textSize">32.0px</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">#ffffffff</item>
+        <item name="android:fontFamily">sans-serif-light</item>
+    </style>
+    <style name="TextAppearance.StatusBar.Expanded.Date" parent="@style/TextAppearance.StatusBar.Expanded">
+        <item name="android:textSize">12.0px</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">#ffcccccc</item>
+        <item name="android:textAllCaps">true</item>
+    </style>
+    <style name="TextAppearance.StatusBar.Expanded.Network" parent="@style/TextAppearance.StatusBar.Expanded.Date">
+        <item name="android:textColor">#ff999999</item>
+    </style>
+    <style name="TextAppearance.StatusBar.Expanded.Network.EmergencyOnly" parent="@style/TextAppearance.StatusBar.Expanded.Network" />
+    <style name="TextAppearance" />
+    <style name="TextAppearance.QuickSettings" parent="@style/TextAppearance" />
+    <style name="TextAppearance.QuickSettings.TileView" parent="@style/TextAppearance.QuickSettings">
+        <item name="android:textSize">12.0px</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:textColor">#ffcccccc</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:paddingStart">6.0px</item>
+        <item name="android:paddingEnd">6.0px</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.TileView.AllInOne" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:gravity">top</item>
+        <item name="android:paddingTop">16.0px</item>
+        <item name="android:paddingBottom">2.0px</item>
+        <item name="android:lines">2</item>
+        <item name="android:drawablePadding">8.0px</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.Clock" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:textSize">20.0px</item>
+        <item name="android:textColor">@android:color/holo_blue_light</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.Date" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:textSize">14.0px</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.Alarm" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:textSize">14.0px</item>
+        <item name="android:textColor">#ff3a3b39</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.CaCertWarning" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:textAllCaps">false</item>
+    </style>
+    <style name="TextAppearance.QuickSettings.TileView.User" parent="@style/TextAppearance.QuickSettings.TileView">
+        <item name="android:background">#cc000000</item>
+        <item name="android:padding">4.0px</item>
+        <item name="android:fadingEdge">horizontal</item>
+        <item name="android:singleLine">true</item>
+    </style>
+    <style name="BaseBrightnessDialogContainer">
+        <item name="android:padding">16.0px</item>
+        <item name="android:layout_width">fill_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginLeft">8.0px</item>
+        <item name="android:layout_marginRight">8.0px</item>
+    </style>
+    <style name="BrightnessDialogContainer" parent="@style/BaseBrightnessDialogContainer" />
+    <style name="Animation" />
+    <style name="Animation.ShirtPocketPanel" parent="@style/Animation">
+        <item name="android:windowEnterAnimation">@android:anim/fade_in</item>
+        <item name="android:windowExitAnimation">@android:anim/fade_out</item>
+    </style>
+    <style name="Animation.RecentPanel" parent="@style/Animation">
+        <item name="android:windowEnterAnimation">@android:anim/fade_in</item>
+        <item name="android:windowExitAnimation">@android:anim/fade_out</item>
+    </style>
+    <style name="Animation.StatusBar" parent="@style/Animation" />
+    <style name="Animation.StatusBar.HeadsUp" parent="@style/Animation.StatusBar">
+        <item name="android:windowEnterAnimation">@anim/heads_up_enter</item>
+        <item name="android:windowExitAnimation">@anim/heads_up_exit</item>
+    </style>
+    <style name="TextAppearance.StatusBar.PhoneTicker" parent="@android:style/TextAppearance.Medium">
+        <item name="android:textSize">14.0px</item>
+    </style>
+    <style name="progressText">
+        <item name="android:textSize">24.0px</item>
+        <item name="android:textColor">@color/ui_disenable_text</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:maxLines">1</item>
+    </style>
+    <style name="SeekBar_all" parent="@android:style/Widget.ProgressBar.Horizontal">
+        <item name="android:paddingLeft">0.0px</item>
+        <item name="android:paddingTop">7.0px</item>
+        <item name="android:paddingRight">0.0px</item>
+        <item name="android:paddingBottom">7.0px</item>
+        <item name="android:maxWidth">177.32999px</item>
+        <item name="android:maxHeight">10.0px</item>
+        <item name="android:indeterminateOnly">false</item>
+        <item name="android:indeterminateDrawable">@drawable/progressbar_mini_while</item>
+        <item name="android:progressDrawable">@drawable/progressbar_mini_while</item>
+        <item name="android:minWidth">177.32999px</item>
+        <item name="android:minHeight">10.0px</item>
+        <item name="android:thumb">@null</item>
+        <item name="android:thumbOffset">0.0px</item>
+    </style>
+    <style name="vol_DaytimeTheme">
+        <item name="vol_textcolor_attr">@android:color/black</item>
+        <item name="vol_bar_progress_attr">@drawable/vol_bar_progress</item>
+        <item name="vol_bar_bg_attr">@drawable/vol_bar_bg</item>
+        <item name="vol_ico_attr">@drawable/vol_ico</item>
+        <item name="vol_bg_attr">@drawable/vol_background</item>
+    </style>
+    <style name="vol_NighttimeTheme">
+        <item name="vol_textcolor_attr">@android:color/white</item>
+        <item name="vol_bar_progress_attr">@drawable/vol_bar_progress_night</item>
+        <item name="vol_bar_bg_attr">@drawable/vol_bar_bg_night</item>
+        <item name="vol_ico_attr">@drawable/vol_ico_night</item>
+        <item name="vol_bg_attr">@drawable/vol_background_night</item>
+    </style>
+    <style name="VolumeTheme" parent="@android:style/Theme.Holo.Light.NoActionBar.Fullscreen">
+        <item name="android:width">1280.0px</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+    <style name="WTBarLevelIndicatorStyleDefault">
+        <item name="wtBarLevelIndicatorRadius">@dimen/wt_bar_level_indicator_radius</item>
+        <item name="wtBarLevelIndicatorBgColor">@color/wt_bar_level_indicator_bg_color</item>
+        <item name="wtBarLevelIndicatorIsGridWidth">false</item>
+        <item name="wtBarLevelIndicatorGridNum">8</item>
+        <item name="wtBarLevelIndicatorProgressColorNormal">@color/wt_bar_level_indicator_progress_color_normal</item>
+    </style>
+    <style name="wt_seek_bar" parent="@android:style/Widget.SeekBar">
+        <item name="android:paddingStart">0.0px</item>
+        <item name="android:paddingEnd">0.0px</item>
+    </style>
+
+</resources>

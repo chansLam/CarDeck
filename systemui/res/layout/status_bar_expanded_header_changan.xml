@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:id="@id/header" android:background="#00000000" android:layout_width="fill_parent" android:layout_height="@dimen/notification_panel_header_height" android:baselineAligned="false"
+  xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:systemui="http://schemas.android.com/apk/res-auto">
+    <TextView android:textSize="42.0px" android:textColor="@color/ui_common_text" android:gravity="center" android:id="@id/settings_button_text" android:paddingLeft="0.0px" android:layout_width="wrap_content" android:layout_height="fill_parent" android:minHeight="0.0px" android:text="@string/settings_button_text" android:layout_weight="1.0" />
+    <TextView android:textSize="42.0px" android:textColor="@color/ui_common_text" android:gravity="center" android:id="@id/notification_button_text" android:paddingLeft="0.0px" android:layout_width="wrap_content" android:layout_height="fill_parent" android:minHeight="0.0px" android:text="@string/notification_button_text" android:layout_weight="1.0" />
+</LinearLayout>

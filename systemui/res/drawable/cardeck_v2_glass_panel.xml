@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Panel glass, v2.4 frosted: 60-72% tint, cool vertical fade, a fine grain layer so the
+     wallpaper reads as "blurred" behind it, 1dp hairline, 20dp corners. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/cardeck_v2_glass_top"
+                android:endColor="@color/cardeck_v2_glass_bottom" />
+            <corners android:radius="@dimen/cardeck_v2_radius_panel" />
+            <stroke
+                android:width="@dimen/cardeck_v2_stroke"
+                android:color="@color/cardeck_v2_hairline" />
+        </shape>
+    </item>
+    <item>
+        <bitmap
+            android:src="@drawable/cardeck_v2_frost_noise"
+            android:tileMode="repeat" />
+    </item>
+</layer-list>

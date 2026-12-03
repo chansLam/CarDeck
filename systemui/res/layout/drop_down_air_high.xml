@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dual-zone A/C block. Aligned with the design's control stack:
+     - 176 px tall, exactly the 414..590 air block in dpi240-panel.png
+     - 12 px inner horizontal padding on the glass card (the 20 px page inset comes from the stub)
+     - two 64 px rows with a 16 px gap; each row's controls are 56 px discs on a 56 px pill
+     Row 1: power / AUTO / driver temp / driver rail.
+     Row 2: (spacer) / SYNC / passenger temp / passenger rail. -->
+<LinearLayout android:orientation="vertical" android:tag="frost_pill"
+    android:layout_width="fill_parent" android:layout_height="176.0px"
+    android:paddingStart="12.0px" android:paddingEnd="12.0px"
+    android:paddingTop="16.0px" android:paddingBottom="16.0px"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+        android:layout_width="fill_parent" android:layout_height="0.0px"
+        android:layout_weight="1.0">
+        <com.android.systemui.statusbar.phone.AcPowerView android:id="@id/ac_power"
+            android:layout_width="56.0px" android:layout_height="56.0px" />
+        <ImageView android:id="@id/auto" android:background="@drawable/cardeck_v2_disc_off"
+            android:layout_width="56.0px" android:layout_height="56.0px"
+            android:layout_marginStart="12.0px"
+            android:src="@drawable/auto_wt" android:scaleType="center" />
+        <LinearLayout android:orientation="vertical" android:gravity="end"
+            android:layout_width="104.0px" android:layout_height="wrap_content"
+            android:layout_marginStart="16.0px" android:layout_marginEnd="16.0px">
+            <LinearLayout android:orientation="horizontal" android:gravity="end"
+                android:layout_width="fill_parent" android:layout_height="wrap_content">
+                <TextView android:textSize="34.0px" android:textColor="@color/cardeck_text_primary"
+                    android:fontFamily="sans-serif-light" android:id="@id/temp_l"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/temp_wt" />
+                <TextView android:textSize="19.0px" android:textColor="@color/cardeck_v2_text_dim"
+                    android:id="@id/celsius_l" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:text="@string/celsius" />
+            </LinearLayout>
+        </LinearLayout>
+        <FrameLayout android:tag="frost_pill" android:background="@drawable/cardeck_v2_pill"
+            android:layout_width="0.0px" android:layout_height="56.0px" android:layout_weight="1.0">
+            <SeekBar android:layout_gravity="center" android:id="@id/seekbar_l"
+                android:layout_width="300.0px" android:layout_height="wrap_content"
+                android:maxHeight="8.0px" android:progressDrawable="@drawable/seekbar_progress_motion"
+                android:minHeight="8.0px" android:thumb="@drawable/selector_thumb_motion"
+                android:paddingStart="20.0px" android:paddingEnd="20.0px" />
+            <ImageView android:id="@id/reduce_l" android:background="@drawable/cardeck_v2_disc_off"
+                android:layout_gravity="center_vertical" android:layout_width="44.0px"
+                android:layout_height="44.0px" android:layout_marginStart="6.0px"
+                android:src="@drawable/selector_reduce_button" android:scaleType="center" />
+            <ImageView android:layout_gravity="end|center_vertical" android:id="@id/plus_l"
+                android:background="@drawable/cardeck_v2_disc_off" android:layout_width="44.0px"
+                android:layout_height="44.0px" android:src="@drawable/selector_plus_button"
+                android:scaleType="center" android:layout_marginEnd="6.0px" />
+        </FrameLayout>
+    </LinearLayout>
+
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+        android:layout_width="fill_parent" android:layout_height="0.0px"
+        android:layout_weight="1.0" android:layout_marginTop="16.0px">
+        <Space android:layout_width="56.0px" android:layout_height="56.0px" />
+        <ImageView android:id="@id/sync" android:background="@drawable/cardeck_v2_disc_off"
+            android:layout_width="56.0px" android:layout_height="56.0px"
+            android:layout_marginStart="12.0px"
+            android:src="@drawable/sync_wt" android:scaleType="center" />
+        <LinearLayout android:orientation="vertical" android:gravity="end"
+            android:layout_width="104.0px" android:layout_height="wrap_content"
+            android:layout_marginStart="16.0px" android:layout_marginEnd="16.0px">
+            <LinearLayout android:orientation="horizontal" android:gravity="end"
+                android:layout_width="fill_parent" android:layout_height="wrap_content">
+                <TextView android:textSize="34.0px" android:textColor="@color/cardeck_text_primary"
+                    android:fontFamily="sans-serif-light" android:id="@id/temp_r"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/temp_wt" />
+                <TextView android:textSize="19.0px" android:textColor="@color/cardeck_v2_text_dim"
+                    android:id="@id/celsius_r" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:text="@string/celsius" />
+            </LinearLayout>
+        </LinearLayout>
+        <FrameLayout android:tag="frost_pill" android:background="@drawable/cardeck_v2_pill"
+            android:layout_width="0.0px" android:layout_height="56.0px" android:layout_weight="1.0">
+            <SeekBar android:layout_gravity="center" android:id="@id/seekbar_r"
+                android:layout_width="300.0px" android:layout_height="wrap_content"
+                android:maxHeight="8.0px" android:progressDrawable="@drawable/seekbar_progress_motion"
+                android:minHeight="8.0px" android:thumb="@drawable/selector_thumb_motion"
+                android:paddingStart="20.0px" android:paddingEnd="20.0px" />
+            <ImageView android:id="@id/reduce_r" android:background="@drawable/cardeck_v2_disc_off"
+                android:layout_gravity="center_vertical" android:layout_width="44.0px"
+                android:layout_height="44.0px" android:layout_marginStart="6.0px"
+                android:src="@drawable/selector_reduce_button" android:scaleType="center" />
+            <ImageView android:layout_gravity="end|center_vertical" android:id="@id/plus_r"
+                android:background="@drawable/cardeck_v2_disc_off" android:layout_width="44.0px"
+                android:layout_height="44.0px" android:src="@drawable/selector_plus_button"
+                android:scaleType="center" android:layout_marginEnd="6.0px" />
+        </FrameLayout>
+    </LinearLayout>
+</LinearLayout>

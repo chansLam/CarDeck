@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.STATUS_BAR" />
+    <uses-permission android:name="android.permission.STATUS_BAR_SERVICE" />
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+    <uses-permission android:name="android.permission.DEVICE_POWER" />
+    <uses-permission android:name="android.permission.READ_FRAME_BUFFER" />
+    <uses-permission android:name="android.permission.MONITOR_INPUT" />
+    <uses-permission android:name="android.permission.INJECT_EVENTS" />
+    <uses-permission android:name="android.permission.MANAGE_USB" />
+    <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" />
+    <uses-permission android:name="android.permission.MANAGE_NETWORK_POLICY" />
+
+    <application>
+        <service
+            android:name=".SystemUIService"
+            android:exported="true" />
+
+        <service
+            android:name=".notification.SystemUiNotificationListener"
+            android:label="CarDeck 通知监听"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <activity
+            android:name="com.android.systemui.recent.RecentsActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen">
+            <intent-filter>
+                <action android:name="com.android.systemui.recent.action.TOGGLE_RECENTS" />
+                <action android:name="com.android.systemui.TOGGLE_RECENTS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name="com.android.systemui.recent.RecentsPreloadReceiver"
+            android:exported="true"
+            android:permission="com.android.systemui.recent.permission.PRELOAD">
+            <intent-filter>
+                <action android:name="com.android.systemui.recent.action.PRELOAD" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name="com.android.systemui.DessertCaseDream"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.dreams.DreamService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
+        <activity
+            android:name="com.android.systemui.Somnambulator"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.CREATE_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="com.android.systemui.DessertCase"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+
+        <activity
+            android:name="com.android.systemui.ChooseMapActivity"
+            android:excludeFromRecents="true"
+            android:exported="true" />
+
+        <activity
+            android:name="com.android.systemui.net.NetworkOverLimitActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:launchMode="singleTop"
+            android:permission="android.permission.MANAGE_NETWORK_POLICY"
+            android:taskAffinity="com.android.systemui.net"
+            android:theme="@android:style/Theme.Holo.Panel" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbStorageActivity"
+            android:excludeFromRecents="true"
+            android:exported="true" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbConfirmActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@android:style/Theme.Holo.Dialog.NoActionBar" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbPermissionActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@android:style/Theme.Holo.Dialog.NoActionBar" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbResolverActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@android:style/Theme.Holo.Dialog.NoActionBar" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbAccessoryUriActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@android:style/Theme.Holo.Dialog.NoActionBar" />
+
+        <activity
+            android:name="com.android.systemui.usb.UsbDebuggingActivity"
+            android:excludeFromRecents="true"
+            android:finishOnCloseSystemDialogs="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@android:style/Theme.Holo.Dialog.NoActionBar" />
+    </application>
+</manifest>

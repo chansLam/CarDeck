@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One sidebar slot: transparent at rest, faint glass wash on press, v2 card radius. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_v2_glass_soft" />
+            <corners android:radius="@dimen/cardeck_v2_radius_card" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#00000000" />
+            <corners android:radius="@dimen/cardeck_v2_radius_card" />
+        </shape>
+    </item>
+</selector>

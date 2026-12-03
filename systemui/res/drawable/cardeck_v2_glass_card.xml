@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Inset card inside a panel, v2.4 frosted: soft white tint plus grain, 16dp corners. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/cardeck_v2_glass_soft"
+                android:endColor="#0AFFFFFF" />
+            <corners android:radius="@dimen/cardeck_v2_radius_card" />
+            <stroke
+                android:width="@dimen/cardeck_v2_stroke"
+                android:color="@color/cardeck_v2_hairline" />
+        </shape>
+    </item>
+    <item>
+        <bitmap
+            android:src="@drawable/cardeck_v2_frost_noise"
+            android:tileMode="repeat" />
+    </item>
+</layer-list>

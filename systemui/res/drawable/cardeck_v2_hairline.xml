@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hit-line only overlay, used as a card foreground. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@android:color/transparent" />
+    <corners android:radius="@dimen/cardeck_v2_radius_card" />
+    <stroke
+        android:width="@dimen/cardeck_v2_stroke"
+        android:color="@color/cardeck_v2_hairline_strong" />
+</shape>

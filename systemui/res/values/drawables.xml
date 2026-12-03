@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="drawable" name="panel_color">#3d000000</item>
+    <item type="drawable" name="notification_number_text_color">#ffffffff</item>
+    <item type="drawable" name="ticker_background_color">#3d000000</item>
+    <item type="drawable" name="system_bar_background">@color/system_bar_background_opaque</item>
+    <item type="drawable" name="status_bar_recents_app_thumbnail_background">#3d000000</item>
+    <item type="drawable" name="status_bar_notification_row_background_color">#2e000000</item>
+    <item type="drawable" name="recents_callout_line">#8c4d87b9</item>
+    <item type="drawable" name="notification_item_background_legacy_color">#2e000000</item>
+    <item type="drawable" name="heads_up_notification_bg_pressed">#334d87b9</item>
+    <item type="drawable" name="notification_header_bg">#3d000000</item>
+</resources>

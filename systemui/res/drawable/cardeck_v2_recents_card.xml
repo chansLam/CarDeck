@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Task card plate, v2.4 frosted: the shade glass at the card radius, see-through with grain.
+     RecentsCardView paints the 1 dp hairline (or the front-task accent) on top of the snapshot. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/cardeck_v2_glass_top"
+                android:endColor="@color/cardeck_v2_glass_bottom" />
+            <corners android:radius="@dimen/cardeck_v2_radius_card" />
+        </shape>
+    </item>
+    <item>
+        <bitmap
+            android:src="@drawable/cardeck_v2_frost_noise"
+            android:tileMode="repeat" />
+    </item>
+</layer-list>

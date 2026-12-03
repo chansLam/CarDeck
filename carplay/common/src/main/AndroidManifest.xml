@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Optional: shell status-bar cellular bars. Units without a radio hide the icon. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <!-- Legacy storage access for Android 4.4 crash/diagnostic exports on head units -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <!-- Optional, user-authorized startup of the car's own hotspot. -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Optional: floating ball over other apps (install-time on KitKat). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Granted only when installed as a privileged system app (/system/priv-app via root).
+         A normal sideload cannot hold it, so the reflective grant then simply fails and the
+         system permission dialog is shown. -->
+    <uses-permission android:name="android.permission.MANAGE_USB" />
+    <queries>
+        <!-- Legacy OEM package query (not a BYD HUD product feature). Keep for HomeScreenMonitor tests / ROMs that still expose it. -->
+        <package android:name="com.byd.carsettings" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+    <application>
+        <!-- KitKat (API < 21) media-button target for CarPlayMediaKeys' RemoteControlClient
+             path: the system delivers registered media-button events to it explicitly. -->
+        <receiver
+            android:name="com.android.systemui.carplay.LegacyMediaKeyReceiver"
+            android:exported="false"
+            android:process=":carplay" />
+        <provider
+            android:name="com.android.systemui.carplay.CrashRecordInstaller"
+            android:authorities="${applicationId}.crash-record"
+            android:exported="false"
+            android:process=":carplay" />
+        <provider
+            android:name="com.android.systemui.carplay.DiagnosticReportProvider"
+            android:authorities="${applicationId}.diagnostic-reports"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/diagnostic_report_paths" />
+        </provider>
+        <service
+            android:name="com.android.systemui.carplay.DiPlaySessionService"
+            android:exported="false"
+            android:process=":carplay" />
+        <!-- Restarted by the system after a crash so key-test mode cannot stay on. -->
+        <service
+            android:name="com.android.systemui.carplay.host.SwcKeyTestGuardService"
+            android:exported="false"
+            android:process=":carplay" />
+        <!-- Background wireless CarPlay handshake (replaces the connect-only host Activity). -->
+        <service
+            android:name="com.android.systemui.carplay.CarPlayConnectService"
+            android:exported="false"
+            android:process=":carplay" />
+
+        <!-- Accessibility service used only to perform a global Back action for the floating
+             ball. The system binds it once the user enables it in accessibility settings. -->
+        <service
+            android:name="com.android.systemui.carplay.host.AssistBackService"
+            android:exported="true"
+            android:label="@string/assist_back_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:process=":carplay">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/assist_back_service" />
+        </service>
+
+        <activity
+            android:name="com.android.systemui.carplay.CarPlayHostActivity"
+            android:taskAffinity="${applicationId}.carplay"
+            android:configChanges="density|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:process=":carplay"
+            android:resizeableActivity="true"
+            android:screenOrientation="fullSensor"
+            android:theme="@style/Theme.Xcertplay.CarPlayHost"
+            android:windowSoftInputMode="adjustResize">
+        </activity>
+
+        <!-- Disabled by default per CarDeck process policy: boot only starts launcher + systemui;
+             :carplay spawns strictly on-demand (user launch or USB attach). -->
+        <receiver
+            android:name="com.android.systemui.carplay.BootReceiver"
+            android:enabled="false"
+            android:exported="true"
+            android:process=":carplay">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

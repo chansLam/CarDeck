@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Brightness strip, v2: control pill matching the media volume row above it (88 px row,
+  56 px end discs). Used both inside the shade stack and as the body of the floating
+  brightness HUD, where the plate supplies the 720 x 128 glass frame.
+-->
+<FrameLayout android:tag="frost_pill" android:background="@drawable/cardeck_v2_pill"
+    android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+    android:paddingStart="12.0px"
+    android:paddingEnd="12.0px"
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <ImageView android:id="@id/liangdu_jian"
+        android:background="@drawable/cardeck_v2_disc_off"
+        android:layout_gravity="center_vertical" android:layout_width="56.0px"
+        android:layout_height="56.0px"
+        android:src="@drawable/selector_brightness_reduce" android:scaleType="center" />
+    <ImageView android:layout_gravity="end|center_vertical" android:id="@id/liangdu_jia"
+        android:background="@drawable/cardeck_v2_disc_off"
+        android:layout_width="56.0px" android:layout_height="56.0px"
+        android:src="@drawable/selector_brightness_plus"
+        android:scaleType="center" />
+    <com.android.systemui.statusbar.phone.WTSeekBar android:layout_gravity="center"
+        android:id="@id/sbar_brightness" android:layout_width="fill_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="68.0px"
+        android:layout_marginEnd="68.0px"
+        android:maxHeight="8.0px"
+        android:progressDrawable="@drawable/seekbar_progress_motion" android:minHeight="8.0px"
+        android:thumb="@drawable/selector_thumb_motion" android:paddingStart="20.0px"
+        android:paddingEnd="20.0px" app:textSize="24.0px" app:textColor="@color/digit_color"
+        app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+</FrameLayout>

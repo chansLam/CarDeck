@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CarDeck</title>
+  <meta name="description" content="CarDeck 适配长安 CS75 Plus 2020 款车机，包含桌面、桌面设置与 CarPlay。不保证兼容其它系统。">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="mark" href="./">CARDECK</a>
+      <nav>
+        <a href="#packages">发行包</a>
+        <a href="#install">安装</a>
+        <a href="#usage">使用</a>
+        <a href="#notes">变更</a>
+        <a href="https://github.com/chansLam/CarDeck">源代码</a>
+        <a href="https://github.com/chansLam/CarDeck/releases/tag/v0.1.0">Release</a>
+      </nav>
+    </header>
+    <section class="hero">
+      <p class="kicker">运动 · 夜间</p>
+      <h1>CarDeck</h1>
+      <p class="lede">适配长安 CS75 Plus 2020 款车机，不保证兼容其它系统。基础是桌面、桌面设置和 CarPlay，SystemUI 与电视直播按需选配。</p>
+      <p class="meta">v0.1.0</p>
+    </section>
+    <div class="base">
+      <div>
+        <h2>桌面</h2>
+        <p>车辆、空调、媒体、导航和手机互联，以及自适应应用网格。</p>
+      </div>
+      <div>
+        <h2>桌面设置</h2>
+        <p>主题、壁纸、布局、CarPlay 连接和可导出的诊断报告。</p>
+      </div>
+      <div>
+        <h2>CarPlay</h2>
+        <p>有线与无线连接。进入画面后直接显示视频。</p>
+      </div>
+    </div>
+    <section id="packages">
+      <h2>发行包</h2>
+      <div class="panel">
+        <div class="pkg"><div><strong>桌面</strong><span>桌面 + 桌面设置 + CarPlay · 只替换桌面，保留原厂 SystemUI</span><code>com.cardeck.launcher</code></div><a href="https://github.com/chansLam/CarDeck/releases/download/v0.1.0/CarDeck-v0.1.0-desktop-release.apk">下载</a></div><div class="pkg"><div><strong>桌面 + 直播</strong><span>基础 + 电视直播 · 独立桌面，带 IPTV</span><code>com.cardeck.launcher</code></div><a href="https://github.com/chansLam/CarDeck/releases/download/v0.1.0/CarDeck-v0.1.0-desktop-tv-release.apk">下载</a></div><div class="pkg"><div><strong>系统界面</strong><span>基础 + SystemUI · 替换原厂 SystemUI</span><code>com.android.systemui</code></div><a href="https://github.com/chansLam/CarDeck/releases/download/v0.1.0/CarDeck-v0.1.0-desktop-systemui-release.apk">下载</a></div><div class="pkg"><div><strong>完整版</strong><span>基础 + SystemUI + 电视直播 · 全部模块</span><code>com.android.systemui</code></div><a href="https://github.com/chansLam/CarDeck/releases/download/v0.1.0/CarDeck-v0.1.0-full-release.apk">下载</a></div>
+      </div>
+    </section>
+    <section id="install">
+      <h2>安装</h2>
+      <ol class="steps">
+        <li>停车并断开 CarPlay。下载对应 APK，用 <code>SHA256SUMS.txt</code> 核对。</li>
+        <li>安装前先用 ES 文件浏览器把 <code>/system/app</code> 里的原厂文件备份出来，尤其是 <code>systemui.apk</code>。出现问题时把备份复制回去即可回滚。</li>
+        <li>用 ES 文件浏览器把 APK 复制到 <code>/system/app</code>。「桌面」和「桌面 + 直播」可以单独安装，不必替换原厂系统界面。</li>
+        <li>「系统界面」和「完整版」必须替换该目录中的 <code>systemui.apk</code>，然后重启车机。</li>
+      </ol>
+    </section>
+    <section id="usage">
+      <h2>使用</h2>
+      <ul class="notes">
+        <li><strong>桌面</strong>：按主页键进入。左右切换车辆、胎压、空调、媒体、导航、天气和手机互联，应用网格按屏幕自适应，侧边轨道放常用应用。</li>
+        <li><strong>桌面设置</strong>：在应用列表中打开「桌面设置」。可切换经典、运动、简约和日间、夜间、自动，更换本地或在线壁纸，预览布局，替换应用图标，并管理 CarPlay 连接。</li>
+        <li><strong>CarPlay</strong>：从桌面的手机互联卡片进入。设备名和默认热点名是 CarDeck，支持 USB 有线与无线。进入后直接显示手机画面；失败时可重试或返回桌面。连接前先关闭其他投屏。有线连接时系统可能弹出 USB 授权。</li>
+        <li><strong>诊断</strong>：在桌面设置中生成已脱敏的诊断报告，可导出到 U 盘、在应用内预览，或用手机扫码下载。</li>
+        <li><strong>系统界面</strong>：安装带 SystemUI 的包后，下拉可打开控制中心、通知、空调，以及音量、亮度和大灯高度。</li>
+        <li><strong>电视直播</strong>：安装带直播的包后，从应用列表进入，添加 M3U 或 TXT 源。同一频道可切换线路。</li>
+        <li><strong>更新</strong>：桌面设置里可以打开「有更新时提示」。打开后回到桌面每天最多提示一次，下载到 <code>/sdcard/Download</code>，不会自动写入 <code>/system/app</code>。关闭后只能手动检查。</li>
+      </ul>
+    </section>
+    <section id="notes">
+      <h2>变更</h2>
+      <ul class="notes"><li><strong>桌面</strong>：横向全屏主桌面，含车辆状态、胎压、空调、媒体、导航、天气、手机互联组件页，自适应应用网格（4/5/6 × 2/3/4），侧边快捷轨道与动态壁纸。</li><li><strong>桌面设置</strong>：主题与环境光、本地和在线壁纸、桌面布局预览、应用图标、CarPlay 连接设置、带 Tab 补全的调试终端，以及隐私脱敏诊断报告（健康检查、软硬件与权限、OEM 与车机信息、模块状态、CarPlay 诊断、<code>boot.log</code> / <code>diag.log</code> / <code>logcat</code>）。报告支持 U 盘导出、应用内预览和扫码下载。</li><li><strong>CarPlay</strong>：独立 <code>:carplay</code> 进程，支持 USB 有线与无线连接，集成 <code>libopus</code> 与 <code>lwIP</code>，并转发仪表导航、适配方向盘按键、联动日夜间外观。进入画面后直接显示视频，不展示加载动画和阶段提示；连接失败时提供重试与返回桌面。设备名与默认热点名称为 CarDeck。</li><li><strong>SystemUI（可选）</strong>：<code>SystemUIService</code>、下拉控制中心、通知、空调面板、音量 / 亮度 / 大灯高度 HUD、手势导航与最近任务。</li><li><strong>电视直播（可选）</strong>：独立 <code>:tv</code> 进程，解析 M3U/TXT，分类频道，同频道多线路容灾，收藏，以及本地 HLS/HTTPS 流代理。</li><li><strong>模块化发行</strong>：基础（桌面 + 桌面设置 + CarPlay）之上用 <code>-Pmodules</code> 组合 <code>systemui</code> 与 <code>tv</code>，得到 4 个发行包。支持 <code>BuildConfig</code> 开关、清单片段合并、按模块隔离资源，以及 <code>-PappId</code>、<code>-PsharedUserId</code>、<code>-Ppersistent</code>、<code>-PversionName</code>、<code>-PversionCode</code>。不替换 SystemUI 时包名为 <code>com.cardeck.launcher</code>，接管 SystemUI 时包名为 <code>com.android.systemui</code>。</li><li><strong>构建与发布</strong>：<a href="tools/build_packages.ps1"><code>tools/build_packages.ps1</code></a> 一次构建全部发行包；<a href=".github/workflows/release.yml"><code>.github/workflows/release.yml</code></a> 并行测试、构建、校验并发布。</li><li><strong>Android 4.4 网络</strong>：内置 Conscrypt TLS 1.2 与现代 CA 根证书，使车机可以访问当前的 HTTPS 服务。证书文件纳入版本库：<code>common/assets/cacerts/ca-bundle.pem</code>、<code>launcher/res/raw/cardeck_ca_bundle.pem</code>、<code>carplay/common/src/main/res/raw/update_ca_bundle.pem</code>。</li></ul>
+    </section>
+    <footer>
+      <span>CarPlay 归 Apple Inc. 所有。</span>
+      <span><a href="https://github.com/chansLam/CarDeck/releases/tag/v0.1.0">Release</a></span>
+    </footer>
+  </div>
+</body>
+</html>

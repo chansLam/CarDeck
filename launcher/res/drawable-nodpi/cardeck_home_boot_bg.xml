@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Desktop window boot background: pure solid color matching Theme 0 Night (#0F141B),
+     eliminating any JPEG decode or flash before WallpaperView paints Frame 1. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#0F141B" />
+</shape>

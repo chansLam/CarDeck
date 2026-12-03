@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RelativeLayout android:gravity="center" android:background="@drawable/volume_bg" android:layout_width="1280.0px" android:layout_height="60.669983px"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <LinearLayout android:gravity="center" android:orientation="horizontal" android:layout_width="900.0px" android:layout_height="28.0px">
+        <FrameLayout android:orientation="horizontal" android:layout_width="84.0px" android:layout_height="28.0px">
+            <TextView android:textSize="24.0px" android:textColor="@android:color/white" android:gravity="center" android:layout_gravity="center_horizontal" android:id="@id/title" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="fill_parent" android:text="@string/tts_vr" android:singleLine="true" />
+            <ImageView android:layout_gravity="center" android:id="@id/ico" android:visibility="visible" android:layout_width="wrap_content" android:layout_height="wrap_content" android:src="@drawable/vol_silence" android:contentDescription="@null" />
+        </FrameLayout>
+        <SeekBar android:layout_gravity="center_vertical" android:id="@id/seekbar" android:paddingTop="2.0px" android:paddingBottom="2.0px" android:layout_width="561.33594px" android:layout_height="17.339996px" android:layout_marginLeft="20.0px" android:progressDrawable="@drawable/vol_seek_day" android:thumb="@null" style="?android:attr/seekBarStyle" />
+        <TextView android:textSize="24.0px" android:textColor="@android:color/white" android:gravity="center|left" android:id="@id/mProgressText" android:layout_width="80.0px" android:layout_height="fill_parent" android:layout_marginLeft="20.0px" android:text="@string/digit_40" android:singleLine="true" />
+    </LinearLayout>
+</RelativeLayout>

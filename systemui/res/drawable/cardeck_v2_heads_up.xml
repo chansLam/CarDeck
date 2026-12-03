@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Heads-up banner surface, v2.4 frosted. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/cardeck_v2_glass_top"
+                android:endColor="@color/cardeck_v2_glass_bottom" />
+            <corners android:radius="@dimen/cardeck_v2_radius_card" />
+            <stroke
+                android:width="@dimen/cardeck_v2_stroke"
+                android:color="@color/cardeck_v2_hairline_strong" />
+        </shape>
+    </item>
+    <item>
+        <bitmap
+            android:src="@drawable/cardeck_v2_frost_noise"
+            android:tileMode="repeat" />
+    </item>
+</layer-list>

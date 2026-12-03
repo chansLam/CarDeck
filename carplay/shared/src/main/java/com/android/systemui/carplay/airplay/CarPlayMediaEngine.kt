@@ -1,0 +1,793 @@
+package com.android.systemui.carplay.airplay
+
+import com.android.systemui.carplay.transport.BlockingDuplexByteStream
+import java.io.Closeable
+import java.io.File
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.math.BigInteger
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import com.android.systemui.carplay.util.AppLog
+
+/** Identity of one CarPlay audio stream: the stream type plus its CarPlay audio type. */
+data class AudioStreamId(val type: Int, val audioType: String)
+
+/** Rendering seam for the decrypted CarPlay media streams. */
+interface MediaSink {
+    fun onVideoCodec(type: Int, codec: VideoCodec) {}
+    fun onVideoConfig(type: Int, codecData: ByteArray) {}
+    fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
+    /** A frame with the iPhone's frame time and its arrival time (System.nanoTime); see [ScreenStream.Listener]. */
+    fun onVideoFrame(type: Int, naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long, byteCount: Int = naluBytes.size) =
+        onVideoFrame(type, naluBytes)
+    /** A frame could not be delivered (e.g. decrypt failure); break reference chain and request a keyframe. */
+    fun onVideoFrameDropped(type: Int) {}
+    fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) {}
+    fun setVideoDiagnosticHandler(type: Int, handler: (String) -> Unit) {}
+    fun onScreenStreamActive(type: Int, active: Boolean) {}
+    fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {}
+    fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {}
+    fun onAudioStopped(id: AudioStreamId) {}
+    fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {}
+    fun onMicrophoneStopped(id: AudioStreamId) {}
+    fun onIapMessage(bytes: ByteArray) {}
+}
+
+/**
+ * Concrete [AirPlayMediaHandler] that binds the screen, audio and iAP2 DataStream ports,
+ * decrypts their payloads, and hands decoded media to a [MediaSink]. Telephony and speech
+ * streams can additionally return a PCM microphone uplink through the sink.
+ */
+/**
+ * Delivers a screen stream's data to [sink] only while [isCurrent]: a replaced stream's thread may still
+ * be delivering when its successor starts. The check runs before each delivery, so a callback already
+ * past it can still hand over one item; the successor's configuration and keyframe follow it. The iPhone
+ * connects after SETUP returns the port, which is after the stream is registered as current.
+ */
+internal fun currentScreenListener(
+    type: Int,
+    sink: MediaSink,
+    onData: () -> Unit = {},
+    isCurrent: () -> Boolean,
+) = object : ScreenStream.Listener {
+    override fun onCodec(codec: VideoCodec) { if (isCurrent()) sink.onVideoCodec(type, codec) }
+    override fun onConfig(codecData: ByteArray) { if (isCurrent()) sink.onVideoConfig(type, codecData) }
+    override fun onFrame(naluBytes: ByteArray) {
+        if (isCurrent()) {
+            onData()
+            sink.onVideoFrame(type, naluBytes)
+        } else {
+            VideoFrameBuffers.give(naluBytes)
+        }
+    }
+    override fun onFrame(naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long, byteCount: Int) {
+        if (isCurrent()) {
+            onData()
+            sink.onVideoFrame(type, naluBytes, senderNanos, arrivalNanos, byteCount)
+        } else VideoFrameBuffers.give(naluBytes)
+    }
+    override fun onFrameDropped() {
+        if (isCurrent()) sink.onVideoFrameDropped(type)
+    }
+}
+
+class CarPlayMediaEngine(
+    private val sink: MediaSink,
+    private val microphoneEnabled: Boolean = false,
+    private val audioCaptureDirectory: File? = null,
+    private val callSpeakerphone: Boolean = false,
+) : AirPlayMediaHandler {
+    internal data class StreamKey(
+        val session: AirPlaySession,
+        val type: Int,
+        val audioType: String = "",
+    )
+
+    private data class AudioMeta(
+        val type: Int,
+        val format: AudioFormat,
+        val connectionId: Any?,
+        val playoutLatencyMs: Int,
+        @Volatile var firstSample: Int? = null,
+        @Volatile var originNs: Long? = null,
+    )
+
+    private data class PendingIapTunnel(
+        val bridge: AirPlayIapTunnelStream,
+        val handler: (BlockingDuplexByteStream) -> Boolean,
+    )
+
+    private val streams = ConcurrentHashMap<StreamKey, Closeable>()
+    private val lastDataReceivedNanos = AtomicLong(0L)
+    private val audioMeta = ConcurrentHashMap<StreamKey, AudioMeta>()
+    private val pendingMicrophone = ConcurrentHashMap<StreamKey, MicrophoneConfig>()
+    private val audioCaptures = ConcurrentHashMap<StreamKey, AudioPacketCapture>()
+    private val pendingIapTunnels = ConcurrentHashMap<AirPlaySession, PendingIapTunnel>()
+    private val bufferedStreams = ConcurrentHashMap<AirPlaySession, BufferedStream>()
+    /**
+     * A screen stream ending no longer kills the control session at once: the iPhone often
+     * re-establishes just the video stream with a fresh SETUP after a transient stall. Each
+     * entry reaps its session after [SCREEN_REAP_GRACE_MILLIS] unless a new SETUP cancels it.
+     * See issue #106.
+     */
+    private val pendingScreenReaps = ConcurrentHashMap<AirPlaySession, ScheduledFuture<*>>()
+    /** Sessions that already used their one extra grace after the screen stream died. */
+    private val videoRecoveryAttempted = Collections.synchronizedSet(mutableSetOf<AirPlaySession>())
+    private val screenReapScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "xcertplay-screen-reap").apply { isDaemon = true }
+    }
+    @Volatile private var closed = false
+    /** Test seam: production uses [SCREEN_REAP_GRACE_MILLIS]. */
+    internal var screenReapGraceMillis: Long = SCREEN_REAP_GRACE_MILLIS
+
+    internal fun noteDataReceived() {
+        lastDataReceivedNanos.set(System.nanoTime())
+    }
+
+    override fun isDataRecent(maxAgeMillis: Long): Boolean {
+        require(maxAgeMillis >= 0L) { "maxAgeMillis must not be negative" }
+        val last = lastDataReceivedNanos.get()
+        if (last == 0L) return false
+        return System.nanoTime() - last <= maxAgeMillis * 1_000_000L
+    }
+
+    private class BufferedStream(val stream: BufferedAudioStream, val connectionId: Any?)
+
+    // The sink has one type-103 renderer, even while old control sessions remain connected.
+    // Never hold this lock when closing/controlling a stream: sink callbacks can reenter us.
+    private val bufferedOwnershipLock = Any()
+    private var bufferedOwner: AirPlaySession? = null
+    private var bufferedTransition: BufferedTransition? = null
+    private val retiredBufferedSessions = Collections.newSetFromMap(WeakHashMap<AirPlaySession, Boolean>())
+    private class BufferedTransition(val session: AirPlaySession, val candidate: BufferedStream?) {
+        var cancelled = false // guarded by bufferedOwnershipLock
+        var retiring: BufferedStream? = null
+    }
+
+    private fun mayInstallBufferedLocked(session: AirPlaySession): Boolean {
+        // A reentrant sink callback cannot wait for itself. Preserve its retirement barrier
+        // until cleanup completes; the volatile flag requires no reverse stream-lock order.
+        bufferedTransition?.takeIf { it.candidate == null && it.retiring?.stream?.outputCleanupComplete == true }
+            ?.let { bufferedTransition = null }
+        return !session.isClosed && session !in retiredBufferedSessions && bufferedTransition == null
+    }
+    @Volatile private var iapTunnelHandler: ((BlockingDuplexByteStream) -> Boolean)? = null
+
+    override fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {
+        iapTunnelHandler = handler
+    }
+
+    override fun onScreen(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Int? {
+        if (type == STREAM_TYPE_ALT_SCREEN) {
+            session.logDebug(
+                "Cluster stream request connection=${unsignedPlistDecimal(stream["streamConnectionID"]) ?: "none"} " +
+                    "keys=${stream.keys.sorted().joinToString(",")}",
+            )
+        }
+        val key = outputKey(session, stream) ?: run {
+            if (type == STREAM_TYPE_ALT_SCREEN) session.logDebug("Cluster stream rejected: no output key")
+            return null
+        }
+        val peer = session.remoteAddress ?: run {
+            if (type == STREAM_TYPE_ALT_SCREEN) session.logDebug("Cluster stream rejected: no peer address")
+            return null
+        }
+        val streamKey = StreamKey(session, type)
+        AppLog.i(TAG, "airplay screen key connectionID=${unsignedPlistDecimal(stream["streamConnectionID"])}")
+        val screen = ScreenStream(key, peer, session::logDebug, session.localAddress)
+        sink.setVideoDiagnosticHandler(type) {
+            if (it == "first frame rendered") session.videoFrameRendered()
+            session.logDebug("Video: $it")
+            if (type == STREAM_TYPE_ALT_SCREEN) session.logDebug("Cluster video: $it")
+        }
+        sink.setVideoRecoveryHandler(type) {
+            if (streams[streamKey] === screen) {
+                // The cluster asks for a keyframe of its own screen; the plain command is the main screen's.
+                // A reused screen is mid-GOP. iOS ignores a bare forceKeyFrame and the new
+                // surface stays black; the display uuid is what the alt screen already sends.
+                val uuid = if (type == STREAM_TYPE_ALT_SCREEN) AirPlayInfoPlist.ALT_UUID else AirPlayInfoPlist.MAIN_UUID
+                val command = mapOf("type" to "forceKeyFrame", "params" to mapOf("uuid" to uuid))
+                val sent = session.sendCommand(command)
+                session.logDebug("Video recovery: requested keyframe sent=$sent")
+                if (type == STREAM_TYPE_ALT_SCREEN) {
+                    session.logDebug("Cluster video recovery: keyframe sent=$sent")
+                }
+            }
+        }
+        val screenListener = object : ScreenStream.Listener by currentScreenListener(
+            type,
+            sink,
+            isCurrent = { streams[streamKey] === screen },
+            onData = ::noteDataReceived,
+        ) {
+            override fun onClosed(cause: Throwable?) {
+                val reason = cause?.message ?: "peer EOF"
+                AppLog.w(TAG, "screen stream ended type=$type reason=$reason")
+                session.logDebug("screen stream ended type=$type reason=$reason")
+                if (streams.remove(streamKey, screen)) {
+                    sink.onScreenStreamActive(type, false)
+                }
+                if (!session.isClosed) {
+                    // A single video stream dying (stall, keyframe loss, transient USB
+                    // hiccup) must not nuke the healthy control session: give the iPhone
+                    // a grace period to re-SETUP the stream before tearing down.
+                    session.logDebug(
+                        "screen stream ended; waiting ${screenReapGraceMillis}ms " +
+                            "for re-SETUP before closing the control session",
+                    )
+                    scheduleScreenReap(session)
+                } else {
+                    cancelScreenReap(session)
+                }
+            }
+        }
+        val directBinding = session.openDirectTcpStreamIfAvailable()
+        val port = if (directBinding != null) {
+            screen.listenDirect(directBinding.second, screenListener)
+            session.logDebug("Video: direct lwIP ring attached port=${directBinding.first} (no loopback)")
+            directBinding.first
+        } else {
+            val boundPort = screen.listen(screenListener)
+            session.registerTcpPort(boundPort)
+            boundPort
+        }
+        cancelScreenReap(session)
+        streams.put(streamKey, screen)?.close()
+        sink.onScreenStreamActive(type, true)
+        if (type == STREAM_TYPE_ALT_SCREEN) session.logDebug("Cluster stream listening port=$port")
+        return port
+    }
+
+    private fun scheduleScreenReap(session: AirPlaySession) {
+        if (closed) return
+        // Future-only cancel: rescheduling the second grace must keep videoRecoveryAttempted.
+        pendingScreenReaps.remove(session)?.cancel(false)
+        val graceMillis = screenReapGraceMillis
+        pendingScreenReaps[session] = screenReapScheduler.schedule({
+            pendingScreenReaps.remove(session)
+            if (!session.isClosed) {
+                if (videoRecoveryAttempted.add(session)) {
+                    session.logDebug(
+                        "screen stream did not recover within ${graceMillis}ms; " +
+                            "waiting once more before closing the control session",
+                    )
+                    scheduleScreenReap(session)
+                } else {
+                    videoRecoveryAttempted.remove(session)
+                    session.logDebug(
+                        "screen stream did not recover within ${graceMillis}ms after the extra grace; " +
+                            "closing the control session",
+                    )
+                    session.close()
+                }
+            }
+        }, graceMillis, TimeUnit.MILLISECONDS)
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        pendingScreenReaps.values.forEach { it.cancel(false) }
+        pendingScreenReaps.clear()
+        videoRecoveryAttempted.clear()
+        screenReapScheduler.shutdownNow()
+    }
+
+    private fun cancelScreenReap(session: AirPlaySession) {
+        pendingScreenReaps.remove(session)?.cancel(false)
+        videoRecoveryAttempted.remove(session)
+    }
+
+    override fun onAudio(session: AirPlaySession, type: Int, stream: Map<String, Any?>): Map<String, Any?>? {
+        val audioType = stream["audioType"]?.toString()?.lowercase() ?: "default"
+        // Concurrent streams may share a type (e.g. music, guidance and Siri can all arrive as
+        // type 100); only the same (type, audioType) pair replaces a previous stream.
+        val streamKey = StreamKey(session, type, audioType)
+        val streamId = AudioStreamId(type, audioType)
+        streams.remove(streamKey)?.close()
+        audioMeta.remove(streamKey)
+        audioCaptures.remove(streamKey)?.close()
+        if (pendingMicrophone.remove(streamKey) != null) sink.onMicrophoneStopped(streamId)
+        sink.onAudioStopped(streamId)
+
+        val key = outputKey(session, stream) ?: return null
+        val format = AudioStreamCodec.fromFormatBits(
+            (stream["audioFormat"] as? Number)?.toLong() ?: 0L,
+            type,
+            audioType,
+        )
+        val formatLine = "airplay audio format type=$type audioType=$audioType codec=${format.codec} " +
+            "rate=${format.sampleRate} channels=${format.channels} " +
+            "formatBits=0x${java.lang.Long.toHexString((stream["audioFormat"] as? Number)?.toLong() ?: 0L)}"
+        session.logDebug(formatLine)
+        AppLog.i(TAG, "$formatLine micPort=${(stream["dataPort"] as? Number)?.toInt() ?: 0}")
+        val connectionId = stream["streamConnectionID"]
+        val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
+        val meta = AudioMeta(type, format, connectionId, latencyMs)
+        val microphone = microphoneConfig(session, type, stream, format)
+        if (microphone != null) pendingMicrophone[streamKey] = microphone
+
+        val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
+        if (capture != null) audioCaptures[streamKey] = capture
+        val audio = AudioStream(key, type, session::logDebug, session.localAddress)
+        val (dataPort, controlPort) = audio.listen(
+            object : AudioStream.Listener {
+                private var firstRtpDispatched = false
+
+                override fun onStarted(firstSample: Int) {
+                    meta.firstSample = firstSample
+                    meta.originNs = System.nanoTime()
+                    session.logDebug("Audio: dispatch start type=$type audioType=$audioType codec=${format.codec} sample=$firstSample")
+                    sink.onAudioStarted(streamId, format, firstSample)
+                    session.logDebug("Audio: renderer start returned type=$type audioType=$audioType")
+                    microphone?.let { sink.onMicrophoneStarted(streamId, it) }
+                }
+
+                override fun onRtp(rtp: ByteArray, sample: Int) {
+                    noteDataReceived()
+                    if (!firstRtpDispatched) {
+                        firstRtpDispatched = true
+                        session.logDebug("Audio: dispatch first RTP type=$type audioType=$audioType bytes=${rtp.size} sample=$sample")
+                    }
+                    sink.onAudioRtp(streamId, format, rtp, sample)
+                }
+
+                override fun onPacket(
+                    wire: ByteArray,
+                    rtp: ByteArray?,
+                    sample: Int?,
+                    error: Throwable?,
+                ) {
+                    capture?.record(wire, rtp, sample, error)
+                }
+
+                override fun retainWire(): Boolean = capture != null
+            },
+        )
+        streams[streamKey] = audio
+        audioMeta[streamKey] = meta
+        // AirPlay audio (and its RTCP control) is carried over UDP, not TCP.
+        session.registerUdpPort(dataPort)
+        session.registerUdpPort(controlPort)
+        // The request's dataPort is the iPhone's microphone port, not a socket we bound.
+        microphone?.let { session.registerUdpUplinkPort(it.port) }
+        return linkedMapOf(
+            "type" to type,
+            "dataPort" to dataPort,
+            "controlPort" to controlPort,
+            "streamConnectionID" to unsignedPlistInteger(connectionId ?: 0L),
+        )
+    }
+
+    override fun onBufferedAudio(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
+        if (!synchronized(bufferedOwnershipLock) { mayInstallBufferedLocked(session) }) return null
+        val type = BufferedAudioStream.STREAM_TYPE
+        val streamKey = StreamKey(session, type, "media")
+        val key = stream["shk"] as? ByteArray
+        if (key == null || key.size != 32) {
+            AppLog.w(TAG, "buffered audio SETUP without a 32-byte shk; declined")
+            return null
+        }
+        val format = AudioStreamCodec.fromFormatBits((stream["audioFormat"] as? Number)?.toLong() ?: 0L, type, "media")
+        if (format.codec != AudioCodecKind.AAC_LC) {
+            AppLog.w(TAG, "buffered audio format ${stream["audioFormat"]} is not AAC-LC; declined")
+            return null
+        }
+        if (stream["ct"]?.let { it !is Number || it.toInt() != 4 } == true ||
+            stream["spf"]?.let { it !is Number || it.toInt() != 1024 } == true) {
+            AppLog.w(TAG, "buffered audio requires AAC and 1024 samples per frame; declined")
+            return null
+        }
+        val peer = session.remoteAddress ?: return null
+        val buffered = try {
+            BufferedAudioStream(
+                key,
+                format,
+                sink,
+                session::logDebug,
+                expectedPeer = peer,
+                onData = ::noteDataReceived,
+            )
+        } catch (error: Exception) {
+            AppLog.w(TAG, "buffered audio listener failed", error)
+            return null
+        }
+        // Validate before retiring a healthy owner. Detach its registry entries first, but
+        // keep a transition barrier until close has finished its final sink callback.
+        val candidate = BufferedStream(buffered, stream["streamConnectionID"])
+        val transition = BufferedTransition(session, candidate)
+        var previous: BufferedStream? = null
+        val accepted = synchronized(bufferedOwnershipLock) {
+            if (!mayInstallBufferedLocked(session)) false else {
+                bufferedTransition = transition
+                bufferedOwner?.let { oldSession ->
+                    previous = detachBufferedLocked(oldSession)
+                    if (oldSession !== session) retiredBufferedSessions.add(oldSession)
+                }
+                transition.retiring = previous
+                true
+            }
+        }
+        if (!accepted) {
+            buffered.close()
+            return null
+        }
+        val retired = runCatching { previous?.stream?.close() }.isSuccess &&
+            previous?.stream?.outputCleanupComplete != false
+        val installed = synchronized(bufferedOwnershipLock) {
+            val usable = retired && bufferedTransition === transition && !transition.cancelled &&
+                !session.isClosed && session !in retiredBufferedSessions
+            if (usable) {
+                streams[streamKey] = buffered
+                bufferedStreams[session] = candidate
+                bufferedOwner = session
+            }
+            if (bufferedTransition === transition) {
+                bufferedTransition = if (retired) null else BufferedTransition(session, null).also { it.retiring = previous }
+            }
+            usable
+        }
+        if (!installed) {
+            buffered.close()
+            return null
+        }
+        buffered.start()
+        if (bufferedStreams[session] !== candidate) return null
+        AppLog.i(TAG, "buffered audio stream client=${stream["clientID"]} rate=${format.sampleRate} port=${buffered.port}")
+        session.registerTcpPort(buffered.port)
+        return linkedMapOf(
+            "type" to type,
+            "dataPort" to buffered.port,
+            "audioBufferSize" to BufferedAudioStream.AUDIO_BUFFER_BYTES,
+        )
+    }
+
+    override fun onBufferedAudioControl(
+        session: AirPlaySession,
+        method: String,
+        body: Map<String, Any?>,
+    ): Map<String, Any?>? {
+        val buffered = synchronized(bufferedOwnershipLock) { bufferedStreams[session]?.stream } ?: return null
+        val rtpTime = (body["rtpTime"] as? Number)?.toLong()
+        val rate = when ((body["rate"] as? Number)?.toDouble()) {
+            0.0 -> 0
+            1.0 -> 1
+            else -> null
+        }
+        return when (method) {
+            "SETRATE", "SETRATEANCHORTIME" -> {
+                if (rate == null || rate !in 0..1) null else buffered.setRate(rtpTime, rate, session.syncedNtp())
+            }
+            "GETANCHOR" -> buffered.anchor()
+            "FLUSHBUFFERED" -> {
+                (body["flushUntilTS"] as? Number)?.toLong()?.let { buffered.flush(it) }
+                null
+            }
+            else -> null
+        }
+    }
+
+    override fun onDataStream(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
+        val uuid = (stream["clientTypeUUID"] as? String)?.uppercase() ?: return null
+        if (uuid != IAP_DATASTREAM_UUID) return null
+        val shared = session.sharedSecret ?: return null
+        val seed = unsignedPlistDecimal(stream["seed"]) ?: return null
+        val peer = session.remoteAddress ?: return null
+        session.logDebug(
+            "AirPlay iAP SETUP uuid=$uuid seed=$seed " +
+                "streamConnectionID=${unsignedPlistDecimal(stream["streamConnectionID"]) ?: "none"}",
+        )
+        val key = AirPlayCrypto.hkdfSha512(
+            shared,
+            "DataStream-Salt$seed".toByteArray(Charsets.US_ASCII),
+            DATASTREAM_OUTPUT_KEY.toByteArray(Charsets.US_ASCII),
+            32,
+        )
+        val tunnel = IapTunnel(
+            readKey = key,
+            expectedPeer = peer,
+            bindAddress = session.localAddress
+                ?: when (session.remoteAddress) {
+                    is Inet6Address -> InetAddress.getByName("::")
+                    is Inet4Address -> InetAddress.getByName("0.0.0.0")
+                    else -> InetAddress.getByName("0.0.0.0")
+                },
+        )
+        val bridge = AirPlayIapTunnelStream(session, tunnel)
+        val handler = iapTunnelHandler
+        val port = try {
+            if (handler != null) {
+                val boundPort = bridge.listen()
+                session.logDebug(
+                    "AirPlay iAP tunnel listening address=" +
+                        "${session.localAddress?.hostAddress ?: "wildcard"} port=$boundPort",
+                )
+                replacePendingIapTunnel(session, PendingIapTunnel(bridge, handler))
+                boundPort
+            } else {
+                tunnel.listen(
+                    object : IapTunnel.Listener {
+                        override fun onIap(bytes: ByteArray) = sink.onIapMessage(bytes)
+
+                        override fun onClosed(cause: Throwable?) {
+                            AppLog.w(
+                                TAG,
+                                "iAP tunnel ended reason=${cause?.message ?: "peer EOF"}",
+                            )
+                            session.close()
+                        }
+                    },
+                )
+            }
+        } catch (error: Throwable) {
+            bridge.close()
+            throw error
+        }
+        streams[StreamKey(session, STREAM_TYPE_DATA)] = if (handler != null) bridge else tunnel
+        // Register regardless of which tunnel branch produced the port: the handler==null
+        // IapTunnel path must be reachable from the wired NCM bridge too, not just the relay path.
+        session.registerTcpPort(port)
+        return linkedMapOf<String, Any?>("type" to STREAM_TYPE_DATA, "streamID" to 1L, "dataPort" to port)
+            .apply {
+                stream["streamConnectionID"]?.let { connectionId ->
+                    this["streamConnectionID"] = unsignedPlistInteger(connectionId)
+                }
+            }
+    }
+
+    override fun onSetupResponseSent(session: AirPlaySession) {
+        val pending = pendingIapTunnels.remove(session) ?: return
+        val attached = try {
+            pending.handler(pending.bridge)
+        } catch (error: Throwable) {
+            AppLog.w(TAG, "iAP tunnel relay attachment failed", error)
+            false
+        }
+        if (!attached) {
+            AppLog.w(TAG, "iAP tunnel relay attachment was rejected after SETUP")
+            pending.bridge.close()
+            session.close()
+        }
+    }
+
+    override fun onFeedback(session: AirPlaySession): Map<String, Any?>? {
+        val active = audioMeta.values.toList()
+        val buffered = bufferedStreams[session]
+        if (active.isEmpty() && buffered == null) return null
+        val streams = active.map { meta ->
+            val entry = linkedMapOf<String, Any?>(
+                "type" to meta.type,
+                "sampleRate" to meta.format.sampleRate,
+            )
+            val firstSample = meta.firstSample
+            val originNs = meta.originNs
+            if (firstSample != null && originNs != null) {
+                val nowNs = System.nanoTime()
+                val elapsedSec = Math.max(
+                    0.0,
+                    (nowNs - originNs) / 1e9 - meta.playoutLatencyMs / 1000.0,
+                )
+                val firstUnsigned = firstSample.toLong() and 0xffff_ffffL
+                val sampleTime = (firstUnsigned + Math.round(elapsedSec * meta.format.sampleRate)) and
+                    0xffff_ffffL
+                entry["streamConnectionID"] = unsignedPlistInteger(meta.connectionId ?: 0L)
+                entry["timestamp"] = session.syncedNtp()
+                entry["timestampRawNs"] = nowNs
+                entry["sampleTime"] = sampleTime
+            }
+            entry
+        } + listOfNotNull(buffered?.let { it.stream.feedback(session.syncedNtp(), it.connectionId) })
+        return linkedMapOf("streams" to streams)
+    }
+
+    override fun onTeardown(session: AirPlaySession, type: Int) {
+        if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
+        if (type == BufferedAudioStream.STREAM_TYPE) {
+            retireBuffered(session)
+            return
+        }
+        // TEARDOWN carries only the stream type; release every audioType variant of it.
+        val tornDown = streams.keys.filter { it.session === session && it.type == type }
+        tornDown.forEach { key ->
+            val streamId = AudioStreamId(key.type, key.audioType)
+            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
+            audioMeta.remove(key)
+            audioCaptures.remove(key)?.close()
+            // BufferedAudioStream owns serialized sink cleanup; stopping it first from here
+            // could interleave with its in-flight delivery and recreate a stale renderer.
+            if (key.type != BufferedAudioStream.STREAM_TYPE) sink.onAudioStopped(streamId)
+            streams.remove(key)?.close()
+        }
+        if (isScreenStreamType(type)) sink.onScreenStreamActive(type, false)
+    }
+
+    override fun onSessionClosed(session: AirPlaySession) {
+        cancelScreenReap(session)
+        clearPendingIapTunnel(session)
+        retireBuffered(session)
+        val sessionStreams = streams.keys.filter {
+            it.session === session && it.type != BufferedAudioStream.STREAM_TYPE
+        }
+        sessionStreams
+            .filter { isScreenStreamType(it.type) }
+            .forEach { sink.onScreenStreamActive(it.type, false) }
+        sessionStreams.forEach { key ->
+            streams.remove(key)?.close()
+            if (!isScreenStreamType(key.type) && key.type != STREAM_TYPE_DATA) {
+                sink.onAudioStopped(AudioStreamId(key.type, key.audioType))
+            }
+        }
+        audioMeta.keys.filter { it.session === session }.toList().forEach { audioMeta.remove(it) }
+        pendingMicrophone.keys.filter { it.session === session }.toList().forEach { key ->
+            val streamId = AudioStreamId(key.type, key.audioType)
+            if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
+        }
+        audioCaptures.keys.filter { it.session === session }.toList().forEach { key ->
+            audioCaptures.remove(key)?.close()
+        }
+    }
+
+    /** Removes ownership before a close that may block on delivery or invoke the sink. */
+    private fun detachBufferedLocked(session: AirPlaySession): BufferedStream? {
+        val previous = bufferedStreams.remove(session)
+        previous?.let { streams.remove(StreamKey(session, BufferedAudioStream.STREAM_TYPE, "media"), it.stream) }
+        if (bufferedOwner === session) bufferedOwner = null
+        return previous
+    }
+
+    private fun retireBuffered(session: AirPlaySession) {
+        var pending: BufferedStream? = null
+        var retirement: BufferedTransition? = null
+        val previous = synchronized(bufferedOwnershipLock) {
+            bufferedTransition?.takeIf { it.session === session }?.let {
+                it.cancelled = true
+                pending = it.candidate
+                // The SETUP thread still owns the barrier while it closes the earlier owner.
+            }
+            detachBufferedLocked(session).also {
+                if (it != null && bufferedTransition == null) {
+                    retirement = BufferedTransition(session, null).also { barrier -> barrier.retiring = it }
+                    bufferedTransition = retirement
+                }
+            }
+        }
+        try {
+            pending?.stream?.close()
+            previous?.stream?.close()
+        } finally {
+            synchronized(bufferedOwnershipLock) {
+                if (retirement != null && bufferedTransition === retirement &&
+                    previous?.stream?.outputCleanupComplete == true) bufferedTransition = null
+            }
+        }
+    }
+
+    private fun replacePendingIapTunnel(session: AirPlaySession, next: PendingIapTunnel) {
+        val previous = pendingIapTunnels.put(session, next)
+        previous?.bridge?.close()
+    }
+
+    private fun clearPendingIapTunnel(session: AirPlaySession? = null) {
+        if (session == null) {
+            val pending = pendingIapTunnels.values.toList()
+            pendingIapTunnels.clear()
+            pending.forEach { it.bridge.close() }
+            return
+        }
+        pendingIapTunnels.remove(session)?.bridge?.close()
+    }
+
+    private fun outputKey(session: AirPlaySession, stream: Map<String, Any?>): ByteArray? {
+        return dataStreamKey(session, stream, DATASTREAM_OUTPUT_KEY)
+    }
+
+    private fun microphoneConfig(
+        session: AirPlaySession,
+        type: Int,
+        stream: Map<String, Any?>,
+        format: AudioFormat,
+    ): MicrophoneConfig? {
+        if (!microphoneEnabled || type != STREAM_TYPE_MAIN_AUDIO) return null
+        if (format.audioType != "telephony" && format.audioType != "speechrecognition") return null
+        val port = (stream["dataPort"] as? Number)?.toInt() ?: return null
+        if (port !in 1..65535) return null
+        val host = session.remoteAddress ?: return null
+        val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY) ?: return null
+        val formatBits = (stream["audioFormat"] as? Number)?.toLong() ?: 0L
+        val framesPerPacket = (stream["framesPerPacket"] as? Number)?.toInt() ?: 0
+        val frameMillis = if (format.codec == AudioCodecKind.OPUS) {
+            20
+        } else if (framesPerPacket > 0) {
+            Math.round(framesPerPacket * 1000.0 / format.sampleRate).toInt().coerceIn(5, 60)
+        } else {
+            20
+        }
+        val opusBitrate = when {
+            formatBits and OPUS_48K != 0L -> 96_000
+            formatBits and OPUS_24K != 0L -> 64_000
+            else -> 48_000
+        }
+        return MicrophoneConfig(
+            audioType = format.audioType,
+            sampleRate = format.sampleRate,
+            channels = format.channels,
+            payloadType = type,
+            frameMillis = frameMillis,
+            host = host,
+            port = port,
+            key = key,
+            codec = format.codec,
+            bitrate = if (format.codec == AudioCodecKind.OPUS) opusBitrate else null,
+            opusClockRate = MicrophoneConfig.opusClockRate(formatBits),
+            speakerphoneCall = callSpeakerphone,
+        )
+    }
+
+    private fun dataStreamKey(
+        session: AirPlaySession,
+        stream: Map<String, Any?>,
+        label: String,
+    ): ByteArray? {
+        val shared = session.sharedSecret ?: return null
+        val connectionId = unsignedPlistDecimal(stream["streamConnectionID"]) ?: return null
+        return AirPlayCrypto.hkdfSha512(
+            shared,
+            "DataStream-Salt$connectionId".toByteArray(Charsets.US_ASCII),
+            label.toByteArray(Charsets.US_ASCII),
+            32,
+        )
+    }
+
+    private fun isScreenStreamType(type: Int): Boolean =
+        type == STREAM_TYPE_MAIN_SCREEN || type == STREAM_TYPE_ALT_SCREEN
+
+    private companion object {
+        const val TAG = "xcertplay"
+        const val STREAM_TYPE_MAIN_SCREEN = 110
+        const val STREAM_TYPE_ALT_SCREEN = 111
+        /**
+         * How long to wait for the iPhone to re-SETUP a screen stream after it ends before
+         * the control session is torn down. Covers transient video stalls without turning
+         * every hiccup into a full reconnect. See issue #106.
+         */
+        const val SCREEN_REAP_GRACE_MILLIS = 5_000L
+        const val STREAM_TYPE_MAIN_AUDIO = 100
+        const val STREAM_TYPE_DATA = 130
+        const val DATASTREAM_OUTPUT_KEY = "DataStream-Output-Encryption-Key"
+        const val DATASTREAM_INPUT_KEY = "DataStream-Input-Encryption-Key"
+        const val IAP_DATASTREAM_UUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
+        const val OPUS_24K = 0x20000000L
+        const val OPUS_48K = 0x40000000L
+    }
+}
+
+// Long.toUnsignedString/Integer.toUnsignedString are API 26; BigInteger math covers KitKat.
+private val TWO_64 = BigInteger.ONE.shiftLeft(64)
+
+internal fun unsignedLongString(value: Long): String =
+    if (value >= 0) value.toString() else BigInteger.valueOf(value).add(TWO_64).toString()
+
+internal fun unsignedIntString(value: Int): String =
+    if (value >= 0) value.toString() else BigInteger.valueOf(value.toLong()).add(BigInteger.ONE.shiftLeft(32)).toString()
+
+internal fun unsignedPlistDecimal(value: Any?): String? = when (value) {
+    is Long -> unsignedLongString(value)
+    is Int -> unsignedIntString(value)
+    is Short -> (value.toInt() and 0xffff).toString()
+    is Byte -> (value.toInt() and 0xff).toString()
+    is BigInteger -> if (value.signum() >= 0) value.toString() else null
+    else -> (value as? Number)?.toLong()?.let(::unsignedLongString)
+}
+
+internal fun unsignedPlistInteger(value: Any?): Any = when (value) {
+    is Long -> if (value < 0) BigInteger.valueOf(value).add(TWO_64) else value
+    is Int -> if (value < 0) BigInteger.valueOf(value.toLong()).add(BigInteger.ONE.shiftLeft(32)) else value
+    else -> value ?: 0L
+}

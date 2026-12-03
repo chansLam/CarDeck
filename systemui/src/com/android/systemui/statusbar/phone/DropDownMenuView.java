@@ -1,0 +1,720 @@
+package com.android.systemui.statusbar.phone;
+
+import com.android.systemui.glass.Frost;
+
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PorterDuff;
+import android.graphics.PixelFormat;
+import android.media.AudioManager;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
+import android.view.LayoutInflater;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewStub;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.SeekBar;
+
+import com.android.systemui.Diag;
+import com.android.systemui.R;
+import com.android.systemui.car.CarStateHub;
+import com.android.systemui.carplay.host.CoagentAcBridge;
+import com.android.systemui.notification.NotificationRecord;
+import com.android.systemui.statusbar.utils.BuriedPointUtil;
+import com.wt.statistics.WTClickAgent;
+import com.android.systemui.notification.NotificationStack;
+import com.android.systemui.notification.SystemUiNotificationListener;
+import com.android.systemui.statusbar.NotificationRowBinder;
+import com.android.systemui.statusbar.policy.NotificationRowLayout;
+import com.android.systemui.ui.CarDeckTheme;
+import com.android.systemui.media.MediaStateHub;
+
+import java.util.List;
+
+/**
+ * The WT drop-down shade, inflated from {@code layout/drop_down_mone_view.xml}.
+ *
+ * <p>Contains the pieces the factory exposes on swipe-down: collapse arrow, Wi-Fi / Bluetooth /
+ * mute / screen-off toggles, media volume strip with +/- steps, the brightness strip (the
+ * {@code normal_brightness} stub inflated in place), the notification list with its
+ * "no notifications" placeholder and the round clear-all button.
+ */
+public class DropDownMenuView extends LinearLayout implements NotificationStack.Listener {
+    private static final String TAG = "CarDeck.DropDown";
+
+    private final AudioManager mAudioManager;
+    private WTSeekBar mMediaSeekBar;
+    private DropDownAirCard mAirCard;
+    private TextView mNoNotifications;
+    private NotificationRowLayout mPile;
+    private BrightnessController mBrightness;
+    private ImageView mWifi;
+    private ImageView mBluetooth;
+    private ImageView mMute;
+    private View mScreenOff;
+    private View mClearAllButton;
+    private View[] mIdleDiscViews;
+    private TextView mNotifyCount;
+    private ViewGroup mCards;
+    private boolean mDownOnPlate;
+    private Runnable mOnCollapse;
+    private boolean mNotifListenerRegistered;
+    private int mLastStaticThemeKey = 0;
+    private int mLastToggleThemeKey = 0;
+    private int mLastWifiState = -1;
+    private int mLastBtState = -1;
+    private int mLastMuteState = -1;
+    private String mLastNotificationSig;
+    private TextView mMediaTitle;
+    private TextView mMediaArtist;
+    private TextView mMediaPlay;
+    private SeekBar mMediaProgress;
+    private MediaStateHub.State mMediaState;
+    private final MediaStateHub.Listener mMediaListener = new MediaStateHub.Listener() {
+        @Override
+        public void onMediaStateChanged(final MediaStateHub.State state) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    applyMediaState(state);
+                }
+            });
+        }
+    };
+
+    public DropDownMenuView(Context context) {
+        this(context, null);
+    }
+
+    public DropDownMenuView(Context context, android.util.AttributeSet attrs) {
+        super(context, attrs);
+        setOrientation(VERTICAL);
+        mAudioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        LayoutInflater.from(context).inflate(R.layout.drop_down_mone_view, this, true);
+        Frost.bindAll(this);
+        bindViews();
+    }
+
+    public void setOnCollapse(Runnable onCollapse) {
+        mOnCollapse = onCollapse;
+    }
+
+    /**
+     * A press that starts on one of the two glass plates belongs to the panel; a press anywhere
+     * else in the (transparent) window is a backdrop tap and closes it.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mDownOnPlate = isOnPlate(event.getX(), event.getY());
+        } else if (event.getActionMasked() == MotionEvent.ACTION_UP && !mDownOnPlate) {
+            collapse();
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    private boolean isOnPlate(float x, float y) {
+        if (mCards == null) {
+            return false;
+        }
+        int baseX = mCards.getLeft() + getScrollX();
+        int baseY = mCards.getTop() + getScrollY();
+        for (int i = 0; i < mCards.getChildCount(); i++) {
+            View child = mCards.getChildAt(i);
+            if (child.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            int l = baseX + child.getLeft();
+            int t = baseY + child.getTop();
+            if (x >= l && x < l + child.getWidth() && y >= t && y < t + child.getHeight()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Dismisses the shade; used by the ✕ disc and by a tap on the transparent backdrop. */
+    private void collapse() {
+        if (mOnCollapse != null) {
+            mOnCollapse.run();
+        }
+    }
+
+    private void bindViews() {
+        // v2.1: no backdrop layer at all — the two glass cards float straight over the desktop.
+        // The window is still full-bleed so a tap outside the cards collapses the shade, but the
+        // nav bar (left rail / gesture strip) no longer gets a dimmed rectangle around it.
+        setBackgroundColor(Color.TRANSPARENT);
+        // Dismissal is decided in dispatchTouchEvent (see isOnPlate below), because the container
+        // that carries the inset padding covers the whole window and would swallow every tap.
+        mCards = (ViewGroup) findViewById(R.id.quicksetting_wt);
+        updateCardsPadding();
+        View close = findViewById(R.id.collapse_drop_down);
+        if (close != null) {
+            close.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    collapse();
+                }
+            });
+        }
+
+        mWifi = (ImageView) findViewById(R.id.wifi_wt);
+        if (mWifi != null) {
+            mWifi.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleWifi();
+                }
+            });
+        }
+        mBluetooth = (ImageView) findViewById(R.id.bluetooth_wt);
+        if (mBluetooth != null) {
+            mBluetooth.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleBluetooth();
+                }
+            });
+        }
+        mMute = (ImageView) findViewById(R.id.mute_wt);
+        if (mMute != null) {
+            mMute.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleMute();
+                }
+            });
+        }
+        mScreenOff = findViewById(R.id.close_screen_wt);
+        if (mScreenOff != null) {
+            mScreenOff.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    goToSleep();
+                }
+            });
+        }
+        mIdleDiscViews = new View[] {
+                close,
+                findViewById(R.id.duomeiti_jian),
+                findViewById(R.id.duomeiti_jia)
+        };
+
+        bindMediaVolume();
+        bindMediaStrip();
+        bindBrightness();
+        bindNotifications();
+    }
+
+    private void bindMediaVolume() {
+        mMediaSeekBar = (WTSeekBar) findViewById(R.id.sbar_mediavol);
+        if (mMediaSeekBar == null) {
+            return;
+        }
+        Frost.tintSeekBar(mMediaSeekBar, CarDeckTheme.current(getContext()));
+        syncMediaVolumeSlider();
+        mMediaSeekBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    applyMediaVolume(progress, "drag");
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar seekBar) {
+                mMediaSeekBar.setMoveStatus(true);
+            }
+
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar seekBar) {
+                mMediaSeekBar.setMoveStatus(false);
+            }
+        });
+
+        View minus = findViewById(R.id.duomeiti_jian);
+        if (minus != null) {
+            minus.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    stepMediaVolume(-1);
+                }
+            });
+        }
+        View plus = findViewById(R.id.duomeiti_jia);
+        if (plus != null) {
+            plus.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    stepMediaVolume(1);
+                }
+            });
+        }
+    }
+
+    private void bindMediaStrip() {
+        mMediaTitle = (TextView) findViewById(R.id.cardeck_media_title);
+        mMediaArtist = (TextView) findViewById(R.id.cardeck_media_artist);
+        mMediaPlay = (TextView) findViewById(R.id.cardeck_media_play);
+        mMediaProgress = (SeekBar) findViewById(R.id.cardeck_media_progress);
+        View previous = findViewById(R.id.cardeck_media_prev);
+        View next = findViewById(R.id.cardeck_media_next);
+        if (previous != null) {
+            previous.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                }
+            });
+        }
+        if (next != null) {
+            next.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+                }
+            });
+        }
+        if (mMediaPlay != null) {
+            mMediaPlay.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+                }
+            });
+        }
+        if (mMediaProgress != null) {
+            mMediaProgress.setMax(1000);
+        }
+        applyMediaState(MediaStateHub.current());
+    }
+
+    private void applyMediaState(MediaStateHub.State state) {
+        mMediaState = state;
+        if (state == null) {
+            return;
+        }
+        if (mMediaTitle != null) {
+            mMediaTitle.setText(state.hasTrack() ? state.title : "暂无播放");
+        }
+        if (mMediaArtist != null) {
+            mMediaArtist.setText(state.hasTrack() && state.artist.length() > 0
+                    ? state.artist : "未在播放");
+        }
+        if (mMediaPlay != null) {
+            mMediaPlay.setText(state.playing ? "Ⅱ" : "▶");
+            mMediaPlay.setContentDescription(state.playing ? "暂停" : "播放");
+        }
+        if (mMediaProgress != null) {
+            int progress = state.durationMs > 0
+                    ? (int) Math.max(0L, Math.min(1000L,
+                            state.positionMs * 1000L / state.durationMs)) : 0;
+            mMediaProgress.setProgress(progress);
+            mMediaProgress.setEnabled(state.hasTrack() && state.durationMs > 0);
+        }
+    }
+
+    private void syncMediaVolumeSlider() {
+        syncMediaVolumeSlider(HeadUnitVolumeBridge.get(getContext()).snapshot());
+    }
+
+    private void syncMediaVolumeSlider(HeadUnitVolumeBridge.Snapshot snap) {
+        if (mMediaSeekBar == null) {
+            return;
+        }
+        if (snap != null) {
+            mMediaSeekBar.setMax(HeadUnitVolumeBridge.MAX_VOLUME);
+            mMediaSeekBar.setProgress(Math.max(0, Math.min(HeadUnitVolumeBridge.MAX_VOLUME, snap.media)));
+            return;
+        }
+        int max = Math.max(1, mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        mMediaSeekBar.setMax(max);
+        mMediaSeekBar.setProgress(mAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC));
+    }
+
+    private void applyMediaVolume(int progress, String from) {
+        HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(getContext());
+        if (hw.isAvailable()) {
+            if ("drag".equals(from)) {
+                hw.setMediaVolumeAsync(progress);
+                return;
+            }
+            HeadUnitVolumeBridge.Snapshot after = hw.setMediaVolume(progress);
+            Diag.data(getContext(), "VOLUME.shade", "from=" + from + " hw=" + progress
+                    + " ok=" + (after != null));
+            if (after != null) {
+                return;
+            }
+        }
+        mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, progress, 0);
+        Diag.data(getContext(), "VOLUME.shade", "from=" + from + " stream=" + progress);
+    }
+
+    private void stepMediaVolume(int delta) {
+        if (mMediaSeekBar == null) {
+            return;
+        }
+        HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(getContext());
+        if (hw.isAvailable()) {
+            HeadUnitVolumeBridge.Snapshot after = hw.stepBy(delta);
+            if (after != null) {
+                mMediaSeekBar.setMax(HeadUnitVolumeBridge.MAX_VOLUME);
+                mMediaSeekBar.setProgress(Math.max(0, Math.min(HeadUnitVolumeBridge.MAX_VOLUME, after.media)));
+                Diag.data(getContext(), "VOLUME.shade", "from=step delta=" + delta + " hw=" + after.media);
+                return;
+            }
+        }
+        int next = Math.max(0, Math.min(mMediaSeekBar.getMax(),
+                mMediaSeekBar.getProgress() + delta));
+        mMediaSeekBar.setProgress(next);
+        applyMediaVolume(next, "step");
+    }
+
+    private void bindBrightness() {
+        ViewStub normal = (ViewStub) findViewById(R.id.normal_brightness);
+        ViewStub high = (ViewStub) findViewById(R.id.high_match_brightness);
+        if (high != null) {
+            high.setVisibility(View.GONE);
+        }
+        if (normal == null) {
+            return;
+        }
+        View brightness = normal.inflate();
+        Frost.bindAll(brightness);
+        mBrightness = new BrightnessController(getContext(), brightness);
+        Log.i(TAG, "brightness strip inflated into drop-down");
+    }
+
+    private void bindNotifications() {
+        mPile = (NotificationRowLayout) findViewById(R.id.latestItems);
+        mNoNotifications = (TextView) findViewById(R.id.no_notifications_text);
+        mNotifyCount = (TextView) findViewById(R.id.cardeck_shade_notify_count);
+        mClearAllButton = findViewById(R.id.wt_clear_all_button);
+        if (mClearAllButton != null) {
+            mClearAllButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    SystemUiNotificationListener listener = SystemUiNotificationListener.getInstance();
+                    if (listener != null) {
+                        listener.cancelAll();
+                    }
+                }
+            });
+        }
+        refreshNotifications();
+        NotificationStack.get().addListener(this);
+        mNotifListenerRegistered = true;
+    }
+
+    @Override
+    public void onNotificationsChanged(NotificationRecord added, NotificationRecord removed) {
+        refreshNotifications();
+    }
+
+    private void refreshNotifications() {
+        if (mPile == null) {
+            return;
+        }
+        List<NotificationRecord> records = NotificationStack.get().getActive();
+        StringBuilder sigBuilder = new StringBuilder(records.size() * 24);
+        for (int i = 0; i < records.size(); i++) {
+            NotificationRecord r = records.get(i);
+            sigBuilder.append(r.key).append(':').append(r.postTime).append(';');
+        }
+        String sig = sigBuilder.toString();
+        if (sig.equals(mLastNotificationSig)) {
+            return;
+        }
+        mLastNotificationSig = sig;
+        mPile.removeAllViews();
+        int rowHeight = mPile.getRowHeight();
+        for (NotificationRecord record : records) {
+            View row = NotificationRowBinder.createRow(getContext(), record, rowHeight);
+            mPile.addView(row, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    rowHeight > 0 ? rowHeight : ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        if (mNoNotifications != null) {
+            mNoNotifications.setVisibility(records.isEmpty() ? View.VISIBLE : View.GONE);
+        }
+        if (mNotifyCount != null) {
+            mNotifyCount.setText(records.isEmpty() ? "" : String.valueOf(records.size()));
+        }
+        Log.d(TAG, "notification rows: " + records.size());
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!mNotifListenerRegistered) {
+            NotificationStack.get().addListener(this);
+            mNotifListenerRegistered = true;
+        }
+        post(new Runnable() {
+            @Override
+            public void run() {
+                // Proves the shade geometry: two 20 px-radius glass cards on the dark canvas.
+                View control = findViewById(R.id.quicksetting_wt);
+                if (control != null) {
+                    com.android.systemui.Diag.data(getContext(), "PANEL SHADE",
+                            "w=" + getWidth() + " h=" + getHeight()
+                                    + " rows=" + (mPile == null ? 0 : mPile.getChildCount())
+                                    + " radius=20 rowH=88");
+                }
+            }
+        });
+        if (mBrightness != null) {
+            mBrightness.attach();
+        }
+        MediaStateHub.addListener(mMediaListener);
+        if (mAirCard == null) {
+            mAirCard = new DropDownAirCard(getContext());
+            mAirCard.attach(this);
+        }
+        if (mAirCard != null) {
+            mAirCard.refreshOnShow();
+        }
+        syncToggles();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (mBrightness != null) {
+            mBrightness.detach();
+        }
+        MediaStateHub.removeListener(mMediaListener);
+        if (mAirCard != null) {
+            mAirCard.detach();
+        }
+        if (mNotifListenerRegistered) {
+            NotificationStack.get().removeListener(this);
+            mNotifListenerRegistered = false;
+        }
+        super.onDetachedFromWindow();
+    }
+
+    /**
+     * Pure left-offset policy for the pull-down shade cards:
+     * <ul>
+     *   <li>On HOME with {@code cardeck_nav_rail != 0}, the launcher renders its 144 px embedded left
+     *       rail, so cards shift right by 144 px to stay visually clear of the rail.</li>
+     *   <li>Outside HOME (or when {@code cardeck_nav_rail == 0}), no rail exists, so left offset is 0.</li>
+     * </ul>
+     */
+    public static int resolveLeftOffsetPx(boolean homeForeground, boolean navRailEnabled) {
+        return (homeForeground && navRailEnabled) ? 144 : 0;
+    }
+
+    private void updateCardsPadding() {
+        if (mCards == null) {
+            return;
+        }
+        boolean railOn = com.android.systemui.ui.CarDeckSettings.getInt(getContext(),
+                "cardeck_nav_rail", 1) != 0;
+        boolean home = com.android.systemui.ui.CarDeckSettings.getInt(getContext(),
+                "cardeck_home_foreground", 0) != 0;
+        int leftOffset = resolveLeftOffsetPx(home, railOn);
+        int rightPadding = leftOffset > 0 ? 24 : 0;
+        mCards.setPadding(leftOffset, mCards.getPaddingTop(), rightPadding, mCards.getPaddingBottom());
+    }
+
+    private static int paletteKey(CarDeckTheme.Palette p) {
+        return (p.id * 37) ^ (p.night ? 1 : 0) ^ (p.cardFill * 17) ^ (p.accent * 31) ^ (p.textPrimary * 7);
+    }
+
+    public void refreshOnShow() {
+        long t0 = SystemClock.uptimeMillis();
+        CarDeckTheme.Palette palette = CarDeckTheme.current(getContext());
+        int pKey = paletteKey(palette);
+        Frost.applyTheme(this, palette);
+        if (pKey != mLastStaticThemeKey) {
+            mLastStaticThemeKey = pKey;
+            if (mNoNotifications != null) {
+                mNoNotifications.setTextColor(palette.textMuted);
+            }
+            if (mNotifyCount != null) {
+                mNotifyCount.setTextColor(CarDeckTheme.activeAccent(palette));
+            }
+            if (mMediaSeekBar != null) {
+                mMediaSeekBar.applyTheme(palette);
+                Frost.tintSeekBar(mMediaSeekBar, palette);
+            }
+            if (mIdleDiscViews != null) {
+                for (View v : mIdleDiscViews) {
+                    if (v != null) {
+                        v.setBackground(Frost.discDrawable(palette, false));
+                    }
+                }
+            }
+            if (mClearAllButton != null) {
+                mClearAllButton.setBackground(
+                        com.android.systemui.ui.GlassSurface.forGlassButtonSelector(palette, false, 999f));
+            }
+            if (mScreenOff != null) {
+                mScreenOff.setBackground(Frost.discDrawable(palette, false));
+            }
+            applyGlyphTint(this, palette);
+        }
+        updateCardsPadding();
+        HeadUnitVolumeBridge.Snapshot volSnap = HeadUnitVolumeBridge.get(getContext()).snapshot();
+        syncToggles(palette, volSnap);
+        refreshNotifications();
+        syncMediaVolumeSlider(volSnap);
+        if (mBrightness != null) {
+            mBrightness.applyTheme(palette);
+            mBrightness.refresh();
+        }
+        AcSignalBridge.get().nudge();
+        CoagentAcBridge.INSTANCE.nudge();
+        if (mAirCard != null) {
+            mAirCard.refreshOnShow();
+        }
+        Diag.data(getContext(), "PERF.shade.show",
+                "ms=" + (SystemClock.uptimeMillis() - t0));
+    }
+
+    /**
+     * Tints the white glyph assets (volume / brightness / notification artwork) to the palette's
+     * primary ink so they stay visible on a light day-mode glass panel. Active toggle discs keep
+     * their filled state untouched.
+     */
+    private void applyGlyphTint(View view, CarDeckTheme.Palette palette) {
+        if (view instanceof ImageView) {
+            ImageView image = (ImageView) view;
+            if (!isToggleDisc(image)) {
+                image.setColorFilter(palette.textSecondary, PorterDuff.Mode.SRC_IN);
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                applyGlyphTint(group.getChildAt(i), palette);
+            }
+        }
+    }
+
+    /** The four toggle discs own their own on/off artwork, so they are left untinted. */
+    private boolean isToggleDisc(ImageView image) {
+        int id = image.getId();
+        return id == R.id.wifi_wt || id == R.id.bluetooth_wt
+                || id == R.id.mute_wt || id == R.id.close_screen_wt;
+    }
+
+    public void syncToggles() {
+        syncToggles(CarDeckTheme.current(getContext()),
+                HeadUnitVolumeBridge.get(getContext()).snapshot());
+    }
+
+    private void syncToggles(CarDeckTheme.Palette palette, HeadUnitVolumeBridge.Snapshot volSnap) {
+        int pKey = paletteKey(palette);
+        boolean themeChanged = pKey != mLastToggleThemeKey;
+        mLastToggleThemeKey = pKey;
+        CarStateHub hub = CarStateHub.get(getContext());
+        hub.refresh();
+        if (mWifi != null) {
+            boolean on = hub.isWifiEnabled();
+            int state = on ? 1 : 0;
+            if (themeChanged || mLastWifiState != state) {
+                mLastWifiState = state;
+                mWifi.setBackground(Frost.discDrawable(palette, on));
+                mWifi.setColorFilter(on ? palette.accentBright : palette.textPrimary, PorterDuff.Mode.SRC_IN);
+                mWifi.setAlpha(on ? 1f : 0.72f);
+            }
+        }
+        if (mBluetooth != null) {
+            boolean on = hub.isBluetoothEnabled();
+            int state = on ? 1 : 0;
+            if (themeChanged || mLastBtState != state) {
+                mLastBtState = state;
+                mBluetooth.setBackground(Frost.discDrawable(palette, on));
+                mBluetooth.setColorFilter(on ? palette.accentBright : palette.textPrimary, PorterDuff.Mode.SRC_IN);
+                mBluetooth.setAlpha(on ? 1f : 0.72f);
+            }
+        }
+        if (mMute != null) {
+            boolean on = volSnap != null ? volSnap.muted
+                    : mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+            int state = on ? 1 : 0;
+            if (themeChanged || mLastMuteState != state) {
+                mLastMuteState = state;
+                mMute.setBackground(Frost.discDrawable(palette, on));
+                mMute.setColorFilter(on ? palette.accentBright : palette.textPrimary, PorterDuff.Mode.SRC_IN);
+                mMute.setAlpha(on ? 1f : 0.72f);
+            }
+        }
+        if (themeChanged && mScreenOff != null) {
+            mScreenOff.setBackground(Frost.discDrawable(palette, false));
+            if (mScreenOff instanceof ImageView) {
+                ((ImageView) mScreenOff).setColorFilter(palette.textPrimary, PorterDuff.Mode.SRC_IN);
+            }
+        }
+    }
+
+    private void toggleWifi() {
+        CarStateHub hub = CarStateHub.get(getContext());
+        hub.refresh();
+        hub.setWifiEnabled(!hub.isWifiEnabled());
+        WTClickAgent.onEvent(getContext(), BuriedPointUtil.WIFI);
+        syncToggles();
+    }
+
+    private boolean isBluetoothEnabled() {
+        CarStateHub hub = CarStateHub.get(getContext());
+        hub.refresh();
+        return hub.isBluetoothEnabled();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void toggleBluetooth() {
+        CarStateHub hub = CarStateHub.get(getContext());
+        hub.refresh();
+        if (!hub.isBluetoothAvailable()) {
+            return;
+        }
+        hub.setBluetoothEnabled(!hub.isBluetoothEnabled());
+        WTClickAgent.onEvent(getContext(), BuriedPointUtil.BLUETOOTH);
+        syncToggles();
+    }
+
+    private void toggleMute() {
+        try {
+            HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(getContext());
+            if (hw.isAvailable()) {
+                HeadUnitVolumeBridge.Snapshot after = hw.toggleMute();
+                Diag.data(getContext(), "VOLUME.shade", "mute hw="
+                        + (after != null && after.muted));
+            } else {
+                boolean muted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+                mAudioManager.setStreamMute(AudioManager.STREAM_MUSIC, !muted);
+                Diag.data(getContext(), "VOLUME.shade", "mute stream=" + !muted);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "toggle mute failed: " + t);
+        }
+        WTClickAgent.onEvent(getContext(), BuriedPointUtil.MUTE);
+        syncToggles();
+    }
+
+    private void goToSleep() {
+        try {
+            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            // PowerManager.goToSleep(long) is hidden; the factory status bar calls it through
+            // the platform UID. Reflect it and let the signature permission decide.
+            pm.getClass().getMethod("goToSleep", long.class)
+                    .invoke(pm, SystemClock.uptimeMillis());
+            WTClickAgent.onEvent(getContext(), BuriedPointUtil.SCREEN_OFF);
+        } catch (Throwable t) {
+            Log.w(TAG, "goToSleep failed: " + t);
+        }
+    }
+}
+

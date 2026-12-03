@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      apktool flattens the factory declare-styleable blocks into standalone <attr> entries,
+      so R.styleable.KeyButtonView / R.styleable.DeadZone do not exist. The layouts still
+      reference these attributes, therefore the styleables are re-declared here on top of the
+      already-present attrs. Keep the attribute order identical to the factory.
+    -->
+    <declare-styleable name="KeyButtonView">
+        <attr name="keyCode" />
+        <attr name="keyRepeat" />
+        <attr name="glowBackground" />
+    </declare-styleable>
+
+    <declare-styleable name="DeadZone">
+        <attr name="minSize" />
+        <attr name="maxSize" />
+        <attr name="holdTime" />
+        <attr name="decayTime" />
+        <attr name="orientation" />
+    </declare-styleable>
+
+    <declare-styleable name="NotificationRowLayout">
+        <attr name="rowHeight" />
+    </declare-styleable>
+
+    <declare-styleable name="WTSeekBar">
+        <attr name="textSize" />
+        <attr name="textColor" />
+        <attr name="textBackground" />
+        <attr name="textOrientation" />
+    </declare-styleable>
+</resources>

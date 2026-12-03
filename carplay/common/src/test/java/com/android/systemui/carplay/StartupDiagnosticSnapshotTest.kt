@@ -1,0 +1,87 @@
+package com.android.systemui.carplay
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
+class StartupDiagnosticSnapshotTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+    @Before fun reset() {
+        app.getSharedPreferences("diplay_startup_diagnostics", Context.MODE_PRIVATE).edit().clear().commit()
+        AirPlayPersistence.saveAutoStartOnBoot(app, false)
+    }
+
+    @Test fun disabledBootIsRecordedWithoutLaunchingOrChangingTheSetting() {
+        var launched = false
+        val context = object : ContextWrapper(app) {
+            override fun startService(service: Intent): android.content.ComponentName? {
+                launched = true
+                return service.component
+            }
+        }
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertFalse(launched)
+        assertFalse(AirPlayPersistence.loadAutoStartOnBoot(app))
+        assertTrue(StartupDiagnosticSnapshot.report(app).contains("launchEnabledAtBoot=false launchResult=disabled"))
+    }
+
+    @Test fun successfulLaunchStartsCarPlayConnectService() {
+        AirPlayPersistence.saveAutoStartOnBoot(app, true)
+        var launch: Intent? = null
+        val context = object : ContextWrapper(app) {
+            override fun startService(service: Intent): android.content.ComponentName? {
+                launch = service
+                return service.component
+            }
+        }
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        // v2.0.1 boots async (goAsync + background thread); wait for the launch to land.
+        awaitUntil { StartupDiagnosticSnapshot.report(app).contains("launchResult=startActivity-returned") }
+        assertNotNull(launch)
+        assertEquals(CarPlayConnectService::class.java.name, launch!!.component!!.className)
+        assertEquals(CarPlayConnectService.ACTION_START, launch!!.action)
+        assertTrue(StartupDiagnosticSnapshot.report(app).contains("launchResult=startActivity-returned"))
+    }
+
+    @Test fun launchFailureRecordsOnlyItsClassAndASecondBootReplacesOldEvidence() {
+        AirPlayPersistence.saveAutoStartOnBoot(app, true)
+        val context = object : ContextWrapper(app) {
+            override fun startService(service: Intent): android.content.ComponentName? {
+                throw SecurityException("Jane's phone token=private-data")
+            }
+        }
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        awaitUntil { StartupDiagnosticSnapshot.report(app).contains("launchResult=failed") }
+        val failed = StartupDiagnosticSnapshot.report(app)
+        assertTrue(failed.contains("launchResult=failed failureClass=SecurityException"))
+        assertFalse(failed.contains("Jane")); assertFalse(failed.contains("private-data"))
+        assertNotNull(DiagnosticRedactor.redact(failed))
+        AirPlayPersistence.saveAutoStartOnBoot(app, false)
+        BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertTrue(StartupDiagnosticSnapshot.report(app).contains("launchResult=disabled failureClass=none"))
+    }
+
+    /** Poll until [cond] holds; Robolectric runs the real "diplay-boot" Thread, so a deadline loop
+     *  (not immediate assertion) is the correct way to observe the async boot launch. */
+    private fun awaitUntil(timeoutMs: Long = 3_000L, cond: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!cond() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertTrue("boot launch did not complete within ${timeoutMs}ms", cond())
+    }
+
+    @Test fun unrelatedBroadcastsDoNotCreateOrOverwriteBootEvidence() {
+        BootReceiver().onReceive(app, Intent("custom.intent.token=secret"))
+        assertTrue(StartupDiagnosticSnapshot.report(app).contains("received=false"))
+    }
+}

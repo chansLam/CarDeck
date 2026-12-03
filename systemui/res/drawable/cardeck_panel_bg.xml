@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pull-down panel card: rounded raised surface with a hairline border, matching the token
+     radius and elevation used by every CarDeck panel. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/cardeck_surface_raised" />
+    <corners android:radius="@dimen/cardeck_radius_l" />
+    <stroke
+        android:width="@dimen/cardeck_panel_elevation_stroke"
+        android:color="@color/cardeck_stroke" />
+</shape>

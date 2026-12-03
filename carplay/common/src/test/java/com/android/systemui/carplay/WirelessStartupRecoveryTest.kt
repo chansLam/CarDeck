@@ -1,0 +1,87 @@
+package com.android.systemui.carplay
+import com.android.systemui.carplay.host.CarPlayBackgroundSession
+import com.android.systemui.carplay.host.WirelessStartupRecovery
+
+import android.os.Handler
+import com.android.systemui.carplay.network.WirelessStartupFailure
+import com.android.systemui.carplay.orchestration.CarPlayStatus
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter.from
+import java.util.concurrent.atomic.AtomicBoolean
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], qualifiers = "en", manifest = Config.NONE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class WirelessStartupRecoveryTest {
+    private lateinit var activity: CarPlayHostActivity
+    private val failure = CarPlayStatus.Failed("timeout", startupFailure = WirelessStartupFailure.FIRST_TCP_TIMEOUT)
+
+    @Before fun setup() {
+        CarPlayBackgroundSession.clear()
+        activity = Robolectric.buildActivity(CarPlayHostActivity::class.java).get()
+        activity.setTheme(android.R.style.Theme_Material_NoActionBar)
+        ReflectionHelpers.setField(CarPlayBackgroundSession, "owner", activity)
+    }
+
+    @After fun cleanup() {
+        ReflectionHelpers.getField<Handler>(activity, "mainHandler").removeCallbacksAndMessages(null)
+        CarPlayBackgroundSession.clear()
+    }
+
+    private fun report(generation: Int = 0, status: CarPlayStatus = failure) {
+        ReflectionHelpers.callInstanceMethod<(CarPlayStatus) -> Unit>(activity, "createStatusReporter",
+            from(Int::class.javaPrimitiveType, generation))(status)
+    }
+    private fun recovery() = ReflectionHelpers.getField<WirelessStartupRecovery>(activity, "wirelessStartup")
+    private fun budget() = recovery().budget
+
+    @Test fun duplicateFailureAndCleanupErrorScheduleOnlyOneRetry() {
+        report()
+        report()
+        report(status = CarPlayStatus.Failed("Bluetooth socket closed"))
+        assertEquals(1, budget().retries)
+        assertEquals(1, ReflectionHelpers.getField<Int>(activity, "reconnectAttempts"))
+    }
+
+    @Test fun exhaustedBudgetStopsAutomaticRecoveryAndExposesRetry() {
+        repeat(6) { generation ->
+            ReflectionHelpers.setField(recovery(), "generation", generation)
+            ReflectionHelpers.setField(activity, "reconnectScheduled", false)
+            report(generation)
+        }
+        assertEquals(5, budget().retries)
+        assertTrue(recovery().stopped)
+        assertFalse(ReflectionHelpers.getField(activity, "reconnectScheduled"))
+        assertTrue(activity.startupFailurePresented.get())
+        report(5, CarPlayStatus.Failed("Bluetooth socket closed"))
+        assertFalse(ReflectionHelpers.getField(activity, "reconnectScheduled"))
+    }
+
+    @Test fun unrecoverableConfigurationDoesNotAutomaticallyRetry() {
+        report(status = CarPlayStatus.Failed("Permission missing", startupFailure = WirelessStartupFailure.HOTSPOT_CONFIGURATION))
+        assertEquals(0, budget().retries)
+        assertFalse(ReflectionHelpers.getField(activity, "reconnectScheduled"))
+        assertTrue(activity.startupFailurePresented.get())
+    }
+
+    @Test fun staleGenerationUserDisconnectAndDifferentOwnerCannotSchedule() {
+        report(1)
+        assertEquals(0, budget().retries)
+        ReflectionHelpers.getField<AtomicBoolean>(activity, "shuttingDown").set(true)
+        report()
+        assertEquals(0, budget().retries)
+        ReflectionHelpers.getField<AtomicBoolean>(activity, "shuttingDown").set(false)
+        ReflectionHelpers.setField(CarPlayBackgroundSession, "owner", Any())
+        report()
+        assertEquals(0, budget().retries)
+    }
+}

@@ -1,0 +1,2338 @@
+package com.android.systemui.launcher.home;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
+import android.provider.Settings;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.util.Locale;
+
+import com.android.systemui.car.CarApp;
+import com.android.systemui.R;
+import com.android.systemui.car.CarAppLauncher;
+import com.android.systemui.car.CarApps;
+import com.android.systemui.ui.CarDeckTheme;
+import com.android.systemui.ui.GlassSurface;
+import com.android.systemui.ui.HomeMetrics;
+
+/**
+ * Desktop widgets: TPMS and weather above AC, media and phone, beside the navigation card.
+ */
+public final class WidgetsPage extends ViewGroup {
+
+    private static final int CARD_FILL = 0x1FFFFFFF;
+    private static final int CARD_STROKE = 0x40FFFFFF;
+    private static final int TEXT_PRIMARY = Color.WHITE;
+    private static final int TEXT_SECONDARY = 0xB3E6EDF5;
+    private static final int TEXT_MUTED = 0x99E6EDF5;
+    private static final int BUTTON_BLUE = 0x665C93CF;
+    private static final int DOT_OFF = 0x55FFFFFF;
+    private static final String TAG_TEXT_PRIMARY = "cardeck_text_primary";
+    private static final String TAG_TEXT_SECONDARY = "cardeck_text_secondary";
+    private static final String TAG_TEXT_MUTED = "cardeck_text_muted";
+    private static final String TAG_DIVIDER = "cardeck_divider";
+
+    private CarDeckTheme.Palette mPalette;
+    private final DesktopView.StartupTiming mStartupTiming;
+    private boolean mFontPhaseLogged;
+
+    private static final int TIRE = 0;
+    private static final int WEATHER = 1;
+    private static final int NAV = 2;
+    private static final int AC = 3;
+    private static final int MEDIA = 4;
+    private static final int PHONE = 5;
+    private static final int COUNT = 6;
+
+    /** Reference proportions within the left panel, with a 20 px gap between rows. */
+    private static final int[] mX = {80, 675, 1106, 80, 421, 762};
+    private static final int[] mY = {60, 60, 60, 422, 422, 422};
+    private static final int[] mW = {575, 404, 734, 317, 317, 317};
+    private static final int[] mH = {342, 342, 632, 270, 270, 270};
+
+    /** Indicator strip reserved below the cards. */
+    static final int BOTTOM_STRIP = 28;
+    private static final int DESIGN_PAGE_HEIGHT = 720;
+
+    private final View[] mCards = new View[COUNT];
+
+    // 胎压卡：线框轿车 + 四轮读数（索引同 CarOutlineView.WHEEL_*）+ 续航 / 里程。
+    private CarOutlineView mCar;
+    private final TextView[] mWheelValue = new TextView[CarOutlineView.WHEEL_COUNT];
+    private final TextView[] mWheelUnit = new TextView[CarOutlineView.WHEEL_COUNT];
+    private final GradientDrawable[] mWheelDot = new GradientDrawable[CarOutlineView.WHEEL_COUNT];
+    private final View[] mWheelBlock = new View[CarOutlineView.WHEEL_COUNT];
+    private static final String[] WHEEL_NAMES = {"前左", "前右", "后左", "后右"};
+    private TextView mRangeValue;
+    private TextView mOdoValue;
+    private TireSignalSource mTireSource;
+    private TireSignalSource.Snapshot mTireSnapshot;
+    private int[] mTireOverride;
+
+    // 天气卡：大号温度 / 「天气 · 城市」/ 详情 / 底栏来源时效。数据见 WeatherSource。
+    private TextView mWeatherCity;
+    private TextView mWeatherTemp;
+    private WeatherIconView mWeatherIcon;
+    private TextView mWeatherCondition;
+    private TextView mWeatherHumidity;
+    private TextView mWeatherWind;
+    private TextView mWeatherAqi;
+    private WeatherSource mWeatherSource;
+
+    // 空调卡：− / 主驾温度 / +，副行「车内 · 自动」，底栏风量圆点 + 出风模式。数据见 AcSource。
+    private GlyphView mAcMinus;
+    private GlyphView mAcPlus;
+    private TextView mAcTemp;
+    private TextView mAcSub;
+    private TextView mAcFan;
+    private FanSpeedBars mAcFanBars;
+    private ImageView mAcModeIcon;
+    private AcSource mAcSource;
+    private AcSource.Snapshot mAcSnapshot;
+
+    // 媒体卡：应用标识、歌曲信息与封面、进度条和播放控制。数据见 MediaSource。
+    private ImageView mMediaAppIcon;
+    private TextView mMediaAppName;
+    private ImageView mMediaCover;
+    private TextView mMediaTitle;
+    private TextView mMediaArtist;
+    private SeekView mMediaBar;
+    private GlyphView mMediaFavorite;
+    private GlyphView mMediaPrev;
+    private GlyphView mMediaPlay;
+    private GlyphView mMediaNext;
+    private GlyphView mMediaQueue;
+    private MediaSource mMediaSource;
+    private MediaSource.Snapshot mMediaSnapshot;
+    private Bitmap mShownArt;
+    private int mShownFallbackIcon = Integer.MIN_VALUE;
+    private String mAcSubShown;
+    private int mAcModeIconRes = Integer.MIN_VALUE;
+    private int mAcModeTint = Integer.MIN_VALUE;
+    private boolean mAcFanCleared;
+    /**
+     * Staggered widget data-source startup delays so Frame 1 paints the desktop with zero
+     * background thread/Binder/network/Amap contention.
+     */
+    private static final long LOCAL_SOURCES_DELAY_MS = 1500L;
+    private static final long WEATHER_SOURCE_DELAY_MS = 3000L;
+    private static final long NAV_SOURCE_DELAY_MS = 4500L;
+
+    private final boolean mPreviewMode;
+    private boolean mAttached;
+    private boolean mLocalSourcesStarted;
+    private boolean mWeatherSourceStarted;
+    private boolean mNavSourceStarted;
+    private final Runnable mStartLocalSources = new Runnable() {
+        @Override
+        public void run() {
+            if (mAttached) {
+                startLocalSources();
+            }
+        }
+    };
+    private final Runnable mStartWeatherSource = new Runnable() {
+        @Override
+        public void run() {
+            if (mAttached) {
+                startWeatherSource();
+            }
+        }
+    };
+    private final Runnable mStartNavSource = new Runnable() {
+        @Override
+        public void run() {
+            if (mAttached) {
+                startNavSource();
+            }
+        }
+    };
+    private final Runnable mMediaTicker = new Runnable() {
+        @Override
+        public void run() {
+            tickMedia();
+        }
+    };
+
+    public WidgetsPage(Context context) {
+        this(context, false, null);
+    }
+
+    WidgetsPage(Context context, DesktopView.StartupTiming startupTiming) {
+        this(context, false, startupTiming);
+    }
+
+    /**
+     * @param previewMode when {@code true}, renders all 6 real frosted-glass widget cards with
+     *                    clean static cockpit sample values and never starts CAN/network/Amap
+     *                    background data sources (ideal for {@code DesktopPreviewView}).
+     */
+    public WidgetsPage(Context context, boolean previewMode) {
+        this(context, previewMode, null);
+    }
+
+    private WidgetsPage(Context context, boolean previewMode,
+                        DesktopView.StartupTiming startupTiming) {
+        super(context);
+        mPreviewMode = previewMode;
+        mStartupTiming = startupTiming;
+        // Cards are absolutely placed in a 1920 x 720 page. With a narrower page (the 0.1.4
+        // density bug measured 1776) the nav card used to draw into the next page; clipping here
+        // keeps any residual overflow inside this page instead of exposing it on page 2.
+        setClipChildren(true);
+        setClipToPadding(true);
+        mPalette = CarDeckTheme.current(context);
+        mCards[TIRE] = buildTireCard(context);
+        mCards[WEATHER] = buildWeatherCard(context);
+        mCards[NAV] = buildNavCard(context);
+        mCards[AC] = buildAcCard(context);
+        mCards[MEDIA] = buildMediaCard(context);
+        mCards[PHONE] = buildPhoneCard(context);
+        for (View card : mCards) {
+            addView(card);
+        }
+        applyTheme(mPalette);
+        if (mPreviewMode) {
+            populatePreviewValues();
+        }
+    }
+
+    private void populatePreviewValues() {
+        // Clean realistic sample readings so the preview's Page 0 looks crisp and authentic.
+        if (mWheelValue[0] != null) {
+            int okColor = mPalette != null ? mPalette.textPrimary : TEXT_PRIMARY;
+            for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
+                if (mWheelValue[i] != null) {
+                    mWheelValue[i].setText("2.4");
+                    mWheelValue[i].setTextColor(okColor);
+                }
+                if (mWheelUnit[i] != null) mWheelUnit[i].setTextColor(okColor);
+                if (mWheelDot[i] != null) mWheelDot[i].setColor(okColor);
+                if (mCar != null) mCar.setTireState(i, CarOutlineView.STATE_NORMAL);
+            }
+        }
+        if (mRangeValue != null) mRangeValue.setText("520");
+        if (mOdoValue != null) mOdoValue.setText("73120");
+        if (mWeatherCity != null) mWeatherCity.setText("--");
+        if (mWeatherTemp != null) mWeatherTemp.setText("24°");
+        if (mWeatherCondition != null) mWeatherCondition.setText("多云");
+        if (mWeatherHumidity != null) mWeatherHumidity.setText("68%");
+        if (mWeatherWind != null) mWeatherWind.setText("12 km/h");
+        if (mWeatherAqi != null) mWeatherAqi.setText("优 32");
+        if (mWeatherIcon != null) mWeatherIcon.useOutlinedStyle();
+        if (mAcTemp != null) mAcTemp.setText("22.5°");
+        if (mAcSub != null) mAcSub.setText("车内 23° · 自动");
+        if (mAcFan != null) mAcFan.setText("3档");
+        if (mAcFanBars != null) mAcFanBars.setLevel(3);
+        if (mMediaTitle != null) mMediaTitle.setText("车载音乐");
+        if (mMediaArtist != null) mMediaArtist.setText("蓝牙音频已就绪");
+    }
+
+    /** Re-tints all 6 widget cards live when theme or day/night changes. */
+    public void applyTheme(CarDeckTheme.Palette palette) {
+        if (palette == null) {
+            return;
+        }
+        mPalette = palette;
+        for (View card : mCards) {
+            if (card == null) {
+                continue;
+            }
+            android.graphics.drawable.Drawable bg = card.getBackground();
+            if (bg instanceof GlassSurface) {
+                ((GlassSurface) bg).applyTheme(palette);
+            }
+            if (card instanceof PhoneCard) {
+                ((PhoneCard) card).applyTheme(palette);
+            } else {
+                applyTextThemeRecursive(card, palette);
+            }
+        }
+        if (mCar != null) {
+            mCar.applyTheme(palette);
+        }
+        if (mAcMinus != null) {
+            mAcMinus.applyTheme(palette, false);
+        }
+        if (mAcPlus != null) {
+            mAcPlus.applyTheme(palette, false);
+        }
+        if (mAcFanBars != null) {
+            mAcFanBars.applyTheme(palette);
+        }
+        if (mMediaPrev != null) {
+            mMediaPrev.applyTheme(palette, false);
+        }
+        if (mMediaFavorite != null) {
+            mMediaFavorite.applyTheme(palette, false);
+        }
+        if (mMediaQueue != null) {
+            mMediaQueue.applyTheme(palette, false);
+        }
+        if (mMediaNext != null) {
+            mMediaNext.applyTheme(palette, false);
+        }
+        if (mMediaPlay != null) {
+            mMediaPlay.applyTheme(palette, true);
+        }
+        if (mMediaBar != null) {
+            mMediaBar.applyTheme(palette);
+        }
+        if (mNavPlaceholder != null) {
+            mNavPlaceholder.applyTheme(palette);
+        }
+        applyTireSnapshot();
+        applyAc(mAcSnapshot);
+        if (mPreviewMode) {
+            populatePreviewValues();
+        }
+    }
+
+    private static void applyTextThemeRecursive(View view, CarDeckTheme.Palette palette) {
+        Object tag = view.getTag();
+        if (view instanceof TextView) {
+            TextView tv = (TextView) view;
+            applyTextShadow(tv, palette);
+            if (TAG_TEXT_PRIMARY.equals(tag)) {
+                tv.setTextColor(palette.textPrimary);
+                return;
+            }
+            if (TAG_TEXT_SECONDARY.equals(tag)) {
+                tv.setTextColor(palette.textSecondary);
+                return;
+            }
+            if (TAG_TEXT_MUTED.equals(tag)) {
+                tv.setTextColor(palette.textMuted);
+                return;
+            }
+            int cur = tv.getCurrentTextColor();
+            int alpha = (cur >>> 24) & 0xFF;
+            if (alpha >= 0xE0) {
+                tv.setTextColor(palette.textPrimary);
+            } else if (alpha >= 0xB0) {
+                tv.setTextColor(palette.textSecondary);
+            } else {
+                tv.setTextColor(palette.textMuted);
+            }
+            return;
+        }
+        if (TAG_DIVIDER.equals(tag)) {
+            int c = palette.cardStroke;
+            view.setBackgroundColor(Color.argb(0x40, Color.red(c), Color.green(c), Color.blue(c)));
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            android.graphics.drawable.Drawable vbg = view.getBackground();
+            if (vbg instanceof GlassSurface) {
+                ((GlassSurface) vbg).applyTheme(palette);
+            } else if ("media_cover_well".equals(tag) && vbg instanceof GradientDrawable) {
+                GradientDrawable well = (GradientDrawable) vbg;
+                well.setColor(palette.glassTint);
+                well.setStroke(2, palette.cardStroke);
+            }
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                applyTextThemeRecursive(group.getChildAt(i), palette);
+            }
+        }
+    }
+
+    /** Zero text shadow per style-ref material baseline (hierarchy via glass + 2 px cardStroke). */
+    private static void applyTextShadow(TextView tv, CarDeckTheme.Palette palette) {
+        if (tv == null) return;
+        tv.setShadowLayer(0f, 0f, 0f, 0);
+    }
+
+    // ------------------------------------------------------------------ card scaffolding
+
+    private final java.util.ArrayList<View> mDeferredGlassCards = new java.util.ArrayList<View>();
+    private final java.util.ArrayList<Integer> mDeferredGlassRadii = new java.util.ArrayList<Integer>();
+
+    private LinearLayout newCard() {
+        LinearLayout card = new LinearLayout(getContext());
+        card.setOrientation(LinearLayout.VERTICAL);
+        installCardBackground(card, GlassSurface.RADIUS_LARGE_CARD);
+        card.setPadding(dp(22), dp(16), dp(22), dp(16));
+        return card;
+    }
+
+    /**
+     * Cold start paints a flat rounded fill first. Glass shaders are attached on the next frame
+     * so the first desktop layout does not compile a surface per card.
+     */
+    private void installCardBackground(View card, int radiusPx) {
+        if (mStartupTiming == null) {
+            card.setBackgroundDrawable(cardBackground(radiusPx));
+            return;
+        }
+        android.graphics.drawable.GradientDrawable flat =
+                new android.graphics.drawable.GradientDrawable();
+        flat.setCornerRadius(dp(radiusPx));
+        flat.setColor(mPalette != null && mPalette.night ? 0xE6101622 : 0xF4F7FBFF);
+        card.setBackgroundDrawable(flat);
+        mDeferredGlassCards.add(card);
+        mDeferredGlassRadii.add(Integer.valueOf(radiusPx));
+    }
+
+    private void applyDeferredGlass() {
+        for (int i = 0; i < mDeferredGlassCards.size(); i++) {
+            View card = mDeferredGlassCards.get(i);
+            int radius = mDeferredGlassRadii.get(i).intValue();
+            if (card instanceof PhoneCard) {
+                ((PhoneCard) card).installGlassBackground();
+            } else {
+                card.setBackgroundDrawable(cardBackground(radius));
+            }
+        }
+        mDeferredGlassCards.clear();
+        mDeferredGlassRadii.clear();
+    }
+
+    /** 统一半透明磨砂玻璃卡底（{@link GlassSurface}，内容卡片档位 alpha 0.12）。 */
+    private android.graphics.drawable.Drawable cardBackground(int radiusPx) {
+        return GlassSurface.forCard(mPalette != null ? mPalette : CarDeckTheme.current(getContext()),
+                dp(radiusPx));
+    }
+
+    private TextView title(Context context, String text) {
+        TextView view = new TextView(context);
+        view.setText(text);
+        view.setTextColor(mPalette != null ? mPalette.textSecondary : TEXT_SECONDARY);
+        view.setTag(TAG_TEXT_SECONDARY);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(20));
+        return view;
+    }
+
+    private TextView text(Context context, String value, int sizeDp, int color) {
+        TextView view = new TextView(context);
+        view.setText(value);
+        boolean primary = color == TEXT_PRIMARY;
+        boolean muted = color == TEXT_MUTED;
+        int resolved = mPalette != null
+                ? (primary ? mPalette.textPrimary : (muted ? mPalette.textMuted : mPalette.textSecondary))
+                : color;
+        view.setTextColor(resolved);
+        view.setTag(primary ? TAG_TEXT_PRIMARY : (muted ? TAG_TEXT_MUTED : TAG_TEXT_SECONDARY));
+        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(sizeDp));
+        view.setSingleLine(true);
+        return view;
+    }
+
+    private TextView pillButton(Context context, String label, int heightDp) {
+        TextView button = new TextView(context);
+        button.setText(label);
+        button.setTextColor(TEXT_PRIMARY);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(18));
+        button.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BUTTON_BLUE);
+        bg.setCornerRadius(dp(12));
+        button.setBackgroundDrawable(bg);
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setHeight(dp(heightDp));
+        return button;
+    }
+
+    // ------------------------------------------------------------------ 胎压
+
+    /** Title-free TPMS card with corner readings around the car and three footer metrics. */
+    private View buildTireCard(Context context) {
+        LinearLayout card = newCard();
+        card.setPadding(dp(18), dp(18), dp(18), dp(16));
+
+        FrameLayout body = new FrameLayout(context);
+        card.addView(body, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+        mCar = new CarOutlineView(context);
+        body.addView(mCar, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        addWheel(context, body, CarOutlineView.WHEEL_FL, Gravity.TOP | Gravity.LEFT);
+        addWheel(context, body, CarOutlineView.WHEEL_FR, Gravity.TOP | Gravity.RIGHT);
+        addWheel(context, body, CarOutlineView.WHEEL_RL, Gravity.BOTTOM | Gravity.LEFT);
+        addWheel(context, body, CarOutlineView.WHEEL_RR, Gravity.BOTTOM | Gravity.RIGHT);
+
+        LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, dp(48));
+        footerParams.topMargin = dp(12);
+        card.addView(footer, footerParams);
+        LinearLayout.LayoutParams separatorParams = new LinearLayout.LayoutParams(dp(1), dp(32));
+        separatorParams.leftMargin = dp(4);
+        separatorParams.rightMargin = dp(4);
+        mRangeValue = text(context, "—", 16, TEXT_PRIMARY);
+        footer.addView(metric(context, "续航", "", mRangeValue),
+                new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+        footer.addView(metricSep(context), new LinearLayout.LayoutParams(separatorParams));
+        mOdoValue = text(context, "—", 16, TEXT_PRIMARY);
+        footer.addView(metric(context, "里程", "km", mOdoValue),
+                new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+
+        applyTireSnapshot();
+        return card;
+    }
+
+    private void addWheel(Context context, FrameLayout parent, int wheel, int gravity) {
+        LinearLayout block = new LinearLayout(context);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        LinearLayout reading = new LinearLayout(context);
+        reading.setOrientation(LinearLayout.HORIZONTAL);
+        reading.setBaselineAligned(true);
+        reading.setGravity(Gravity.CENTER);
+        TextView value = text(context, "--", 28, TEXT_PRIMARY);
+        value.setIncludeFontPadding(false);
+        reading.addView(value);
+        TextView unit = text(context, "bar", 14, TEXT_PRIMARY);
+        unit.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams unitParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        unitParams.leftMargin = dp(3);
+        reading.addView(unit, unitParams);
+        block.addView(reading);
+
+        TextView position = text(context, WHEEL_NAMES[wheel], 14, TEXT_SECONDARY);
+        position.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams positionParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        positionParams.topMargin = dp(4);
+        block.addView(position, positionParams);
+
+        View dot = new View(context);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setCornerRadius(dp(1));
+        dotBg.setColor(TEXT_PRIMARY);
+        dot.setBackgroundDrawable(dotBg);
+        LinearLayout.LayoutParams tickParams = new LinearLayout.LayoutParams(dp(2), dp(6));
+        tickParams.topMargin = dp(5);
+        block.addView(dot, tickParams);
+        FrameLayout.LayoutParams blockParams = new FrameLayout.LayoutParams(
+                dp(92), LayoutParams.WRAP_CONTENT, gravity);
+        parent.addView(block, blockParams);
+        mWheelValue[wheel] = value;
+        mWheelUnit[wheel] = unit;
+        mWheelDot[wheel] = dotBg;
+        mWheelBlock[wheel] = block;
+    }
+
+    private LinearLayout metric(Context context, String label, String unit, TextView value) {
+        LinearLayout column = new LinearLayout(context);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER);
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBaselineAligned(true);
+        row.setGravity(Gravity.CENTER);
+        value.setIncludeFontPadding(false);
+        long fontStartMs = android.os.SystemClock.uptimeMillis();
+        value.setTypeface(android.graphics.Typeface.MONOSPACE);
+        if (mStartupTiming != null && !mFontPhaseLogged) {
+            mFontPhaseLogged = true;
+            mStartupTiming.phase("font_loading",
+                    android.os.SystemClock.uptimeMillis() - fontStartMs);
+        }
+        row.addView(value);
+        TextView unitView = text(context, unit, 10, TEXT_SECONDARY);
+        unitView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams unitParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        unitParams.leftMargin = dp(3);
+        row.addView(unitView, unitParams);
+        column.addView(row);
+        TextView labelView = text(context, label, 13, TEXT_SECONDARY);
+        labelView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        labelParams.topMargin = dp(7);
+        column.addView(labelView, labelParams);
+        return column;
+    }
+
+    private View metricSep(Context context) {
+        View sep = new View(context);
+        sep.setTag(TAG_DIVIDER);
+        sep.setBackgroundColor(mPalette != null ? mPalette.cardStroke : CARD_STROKE);
+        return sep;
+    }
+
+    static String formatTireFooter(int rangeKm, int odometerKm) {
+        String range = rangeKm <= 0 ? "—" : String.valueOf(rangeKm);
+        String odo = odometerKm <= 0 ? "—" : String.valueOf(odometerKm);
+        return "续航 " + range + " · 里程 " + odo + " km";
+    }
+
+    // ------------------------------------------------------------------ 胎压：状态入口
+
+    /**
+     * 截图/调试入口：强制四轮状态（{@code CarOutlineView.STATE_*}，顺序 前左/前右/后左/后右），
+     * 传 {@code null} 恢复跟随数据源。数值仍取自数据源，只有着色被覆盖。
+     */
+    public void setTireStates(int[] states) {
+        mTireOverride = states == null ? null : states.clone();
+        applyTireSnapshot();
+    }
+
+    /** 单轮版 {@link #setTireStates(int[])}。 */
+    public void setTireState(int wheel, int state) {
+        int[] states = new int[CarOutlineView.WHEEL_COUNT];
+        for (int i = 0; i < states.length; i++) {
+            states[i] = mTireOverride != null ? mTireOverride[i]
+                    : mTireSnapshot != null ? mTireSnapshot.state[i] : CarOutlineView.STATE_NORMAL;
+        }
+        states[wheel] = state;
+        setTireStates(states);
+    }
+
+    private void applyTireSnapshot() {
+        TireSignalSource.Snapshot s = mTireSnapshot;
+        for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
+            int state = mTireOverride != null ? mTireOverride[i]
+                    : s != null ? s.state[i] : CarOutlineView.STATE_NO_SIGNAL;
+            float bar = s != null ? s.pressure[i] : Float.NaN;
+            int color = state == CarOutlineView.STATE_NORMAL
+                    ? (mPalette != null ? mPalette.textPrimary : TEXT_PRIMARY)
+                    : CarOutlineView.colorFor(state, mPalette);
+            mWheelValue[i].setText(state == CarOutlineView.STATE_NO_SIGNAL || Float.isNaN(bar)
+                    ? "--" : String.format(Locale.US, "%.1f", displayPressureBar(bar)));
+            // 数值、单位与刻度同步着色，轮位和状态同时提供给无障碍服务。
+            mWheelValue[i].setTextColor(color);
+            mWheelUnit[i].setTextColor(color);
+            mWheelDot[i].setColor(color);
+            String suffix = state == CarOutlineView.STATE_WARNING ? " 警告"
+                    : state == CarOutlineView.STATE_ALARM ? " 异常"
+                    : state == CarOutlineView.STATE_NO_SIGNAL ? " 无信号" : "";
+            mWheelBlock[i].setContentDescription(WHEEL_NAMES[i] + " "
+                    + mWheelValue[i].getText() + " bar" + suffix);
+            mCar.setTireState(i, state);
+        }
+        mRangeValue.setText(s == null || s.rangeKm <= 0 ? "—" : String.valueOf(s.rangeKm));
+        if (mOdoValue != null) {
+            mOdoValue.setText(s == null || s.odometerKm <= 0 ? "—" : String.valueOf(s.odometerKm));
+        }
+    }
+
+    /** The instrument cluster truncates tenths, so values such as 2.39 bar must stay at 2.3. */
+    static float displayPressureBar(float pressureBar) {
+        if (Float.isNaN(pressureBar) || pressureBar <= 0f) {
+            return pressureBar;
+        }
+        return (float) (Math.floor((pressureBar * 10f) + 0.0001f) / 10f);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        mAttached = true;
+        if (!mDeferredGlassCards.isEmpty()) {
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    applyDeferredGlass();
+                }
+            });
+        }
+        if (mPreviewMode) {
+            return;
+        }
+        // Stage widget source initialization after Frame 1 so the launcher and SystemUI rail paint
+        // immediately without competing with 5 HandlerThreads, Conscrypt HTTPS, or Amap cold-start.
+        removeCallbacks(mStartLocalSources);
+        removeCallbacks(mStartWeatherSource);
+        removeCallbacks(mStartNavSource);
+        postDelayed(mStartLocalSources, mLocalSourcesStarted ? 0L : LOCAL_SOURCES_DELAY_MS);
+        postDelayed(mStartWeatherSource, mWeatherSourceStarted ? 0L : WEATHER_SOURCE_DELAY_MS);
+        postDelayed(mStartNavSource, mNavSourceStarted ? 0L : NAV_SOURCE_DELAY_MS);
+    }
+
+    private void startLocalSources() {
+        mLocalSourcesStarted = true;
+        if (mTireSource == null) {
+            mTireSource = new TireSignalSource(getContext(), new TireSignalSource.Listener() {
+                @Override
+                public void onTireSnapshot(TireSignalSource.Snapshot snapshot) {
+                    mTireSnapshot = snapshot;
+                    applyTireSnapshot();
+                }
+            });
+        }
+        mTireSource.start();
+        if (mAcSource == null) {
+            mAcSource = new AcSource(getContext(), new AcSource.Listener() {
+                @Override
+                public void onAcSnapshot(AcSource.Snapshot snapshot) {
+                    applyAc(snapshot);
+                }
+            });
+        }
+        mAcSource.start();
+        if (mMediaSource == null) {
+            mMediaSource = new MediaSource(getContext(), new MediaSource.Listener() {
+                @Override
+                public void onMediaSnapshot(MediaSource.Snapshot snapshot) {
+                    applyMedia(snapshot);
+                }
+            });
+        }
+        mMediaSource.start();
+    }
+
+    private void startWeatherSource() {
+        mWeatherSourceStarted = true;
+        if (mWeatherSource == null) {
+            mWeatherSource = new WeatherSource(getContext(), new WeatherSource.Listener() {
+                @Override
+                public void onWeather(WeatherSource.Snapshot snapshot) {
+                    applyWeather(snapshot);
+                }
+            });
+        }
+        // start() 内含一次拉取：每次进桌面（attach）刷新一次。
+        mWeatherSource.start();
+    }
+
+    private void startNavSource() {
+        mNavSourceStarted = true;
+        if (mNavSource == null) {
+            mNavSource = new NavSource(getContext(), new NavSource.Listener() {
+                @Override
+                public void onNavSnapshot(NavSource.Snapshot snapshot) {
+                    applyNav(snapshot);
+                }
+            });
+        }
+        mNavSource.start();
+    }
+
+    /**
+     * 桌面回到前台时调用：让导航卡再绑一次高德。部分 ROM（华为 iaware）会拦「第三方拉起别人的
+     * 服务」，被拒后 {@code bindService} 返回 false；等高德自己被打开过一次、进程常驻，重试就能成功。
+     */
+    void onResume() {
+        if (mNavSource != null) {
+            mNavSource.refresh();
+        }
+        if (mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
+            mNavAppWidgetHost.onResume();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        mAttached = false;
+        removeCallbacks(mStartLocalSources);
+        removeCallbacks(mStartWeatherSource);
+        removeCallbacks(mStartNavSource);
+        if (mNavSource != null) {
+            mNavSource.stop();
+        }
+        releaseNavTextureSurface();
+        if (mNavAppWidgetHost != null) {
+            mNavAppWidgetHost.detach(mNavWidgetContainer);
+        }
+        if (mTireSource != null) {
+            mTireSource.stop();
+        }
+        if (mWeatherSource != null) {
+            mWeatherSource.stop();
+        }
+        if (mAcSource != null) {
+            mAcSource.stop();
+        }
+        if (mMediaSource != null) {
+            mMediaSource.stop();
+        }
+        removeCallbacks(mMediaTicker);
+        super.onDetachedFromWindow();
+    }
+
+    // ------------------------------------------------------------------ 天气
+
+    /**
+     * 无标题天气卡（317 × 252）：主体 = 大号温度 + 「天气 · 城市」+ 湿度/风/AQI 一行，垂直居中；
+     * 细分隔线下底栏显示来源与时效（实时 · HH:mm 更新 / 离线缓存 · HH:mm）。点击或长按手动刷新。
+     * 数据见 {@link WeatherSource}。
+     */
+    /** Weather card matching the glass location and three-metric reference layout. */
+    private View buildWeatherCard(Context context) {
+        LinearLayout card = newCard();
+        card.setPadding(dp(25), dp(20), dp(25), dp(18));
+
+        LinearLayout location = new LinearLayout(context);
+        location.setOrientation(LinearLayout.HORIZONTAL);
+        location.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(location, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, dp(34)));
+
+        mWeatherCity = text(context, "--", 26, TEXT_PRIMARY);
+        mWeatherCity.setIncludeFontPadding(false);
+        location.addView(mWeatherCity, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        LocationPinView pin = new LocationPinView(context);
+        LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(dp(24), dp(28));
+        pinParams.leftMargin = dp(10);
+        location.addView(pin, pinParams);
+
+        LinearLayout hero = new LinearLayout(context);
+        hero.setOrientation(LinearLayout.HORIZONTAL);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams heroParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, 0, 1f);
+        heroParams.bottomMargin = dp(22);
+        card.addView(hero, heroParams);
+
+        mWeatherIcon = new WeatherIconView(context);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(118), dp(118));
+        iconParams.rightMargin = dp(14);
+        hero.addView(mWeatherIcon, iconParams);
+
+        LinearLayout reading = new LinearLayout(context);
+        reading.setOrientation(LinearLayout.VERTICAL);
+        reading.setGravity(Gravity.CENTER_VERTICAL);
+        hero.addView(reading, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+
+        mWeatherTemp = text(context, "--°", 74, TEXT_PRIMARY);
+        mWeatherTemp.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams tempParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        tempParams.bottomMargin = -dp(8);
+        reading.addView(mWeatherTemp, tempParams);
+        mWeatherCondition = text(context, "多云", 20, TEXT_SECONDARY);
+        mWeatherCondition.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        reading.addView(mWeatherCondition, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+
+        LinearLayout metrics = new LinearLayout(context);
+        metrics.setOrientation(LinearLayout.HORIZONTAL);
+        metrics.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams metricsParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, dp(70));
+        card.addView(metrics, metricsParams);
+
+        LinearLayout humidity = buildWeatherMetric(context, WeatherMetricIcon.HUMIDITY,
+                "湿度", "--%");
+        metrics.addView(humidity, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+        metrics.addView(metricDivider(context));
+        LinearLayout wind = buildWeatherMetric(context, WeatherMetricIcon.WIND,
+                "风速", "--");
+        metrics.addView(wind, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+        metrics.addView(metricDivider(context));
+        LinearLayout aqi = buildWeatherMetric(context, WeatherMetricIcon.AQI,
+                "AQI", "优 --");
+        metrics.addView(aqi, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+
+        card.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                refreshWeather();
+            }
+        });
+        card.setOnLongClickListener(new OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                refreshWeather();
+                return true;
+            }
+        });
+        return card;
+    }
+
+    private View metricDivider(Context context) {
+        View divider = new View(context);
+        divider.setTag(TAG_DIVIDER);
+        divider.setBackgroundColor(mPalette != null ? mPalette.cardStroke : CARD_STROKE);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(1), dp(48));
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        divider.setLayoutParams(params);
+        return divider;
+    }
+
+    private LinearLayout buildWeatherMetric(Context context, int iconKind, String label,
+                                            String value) {
+        LinearLayout metric = new LinearLayout(context);
+        metric.setOrientation(LinearLayout.VERTICAL);
+        metric.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+
+        LinearLayout reading = new LinearLayout(context);
+        reading.setOrientation(LinearLayout.HORIZONTAL);
+        reading.setGravity(Gravity.CENTER);
+        metric.addView(reading, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, dp(36)));
+
+        WeatherMetricIcon icon = new WeatherMetricIcon(context, iconKind);
+        reading.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView valueView = text(context, value, 18, TEXT_PRIMARY);
+        valueView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f);
+        valueParams.leftMargin = dp(3);
+        reading.addView(valueView, valueParams);
+
+        TextView labelView = text(context, label, 14, TEXT_SECONDARY);
+        labelView.setGravity(Gravity.CENTER);
+        labelView.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        labelParams.bottomMargin = dp(4);
+        metric.addView(labelView, labelParams);
+
+        if (iconKind == WeatherMetricIcon.HUMIDITY) {
+            mWeatherHumidity = valueView;
+        } else if (iconKind == WeatherMetricIcon.WIND) {
+            mWeatherWind = valueView;
+        } else {
+            mWeatherAqi = valueView;
+        }
+        return metric;
+    }
+
+    /** 手动刷新天气（卡片点击 / 长按）。失败时保留旧值，仅底栏降级。 */
+    public void refreshWeather() {
+        if (mWeatherSource == null) {
+            removeCallbacks(mStartWeatherSource);
+            startWeatherSource();
+            return;
+        }
+        mWeatherSource.refresh();
+    }
+
+    private void applyWeather(WeatherSource.Snapshot s) {
+        if (s == null) {
+            return;
+        }
+        boolean known = s.temp != Integer.MIN_VALUE;
+        mWeatherTemp.setText(known ? s.temp + "°" : "--°");
+        String weather = s.weather.length() > 0 ? s.weather : "天气";
+        String city = s.city.length() > 0 ? s.city : "--";
+        mWeatherCity.setText(city);
+        mWeatherCondition.setText(weather);
+        // 图标分档由 WeatherSource 解析（模拟覆盖 > Open-Meteo 天气码 > 中文关键词）。
+        mWeatherIcon.setKind(s.kind);
+        // 天气卡固定采用参考图的云+太阳描边图形；实时文字仍来自 API。
+        mWeatherIcon.useOutlinedStyle();
+
+        mWeatherHumidity.setText(s.humidity.length() > 0 ? s.humidity : "--%");
+        mWeatherWind.setText(s.wind.length() > 0 ? s.wind : "--");
+        mWeatherAqi.setText(s.aqi.length() > 0 ? aqiLabel(s.aqi) : "优 --");
+
+        String time = s.time.length() > 0 ? s.time : "--:--";
+        String status;
+        if (s.refreshing) {
+            status = known ? "正在更新…" : "正在获取天气…";
+        } else if (s.origin == WeatherSource.ORIGIN_LIVE) {
+            status = "实时 · " + time + " 更新";
+        } else if (s.origin == WeatherSource.ORIGIN_LIVE_BACKUP) {
+            status = "实时(备源) · " + time + " 更新";
+        } else if (s.origin == WeatherSource.ORIGIN_CACHE) {
+            status = "离线缓存 · " + time;
+        } else {
+            status = "暂无天气数据 · 点击重试";
+        }
+        if (s.simulated) {
+            status = "模拟 · " + status;
+        }
+        if (s.origin == WeatherSource.ORIGIN_LIVE_BACKUP) {
+            status += " · " + (s.provider.length() > 0 ? s.provider : "API");
+        }
+        mCards[WEATHER].setContentDescription(mWeatherCity.getText() + " "
+                + mWeatherTemp.getText() + " " + mWeatherCondition.getText() + " "
+                + "湿度 " + mWeatherHumidity.getText() + " "
+                + "风速 " + mWeatherWind.getText() + " AQI " + mWeatherAqi.getText()
+                + " " + status);
+    }
+
+    private static String aqiLabel(String value) {
+        try {
+            int aqi = Integer.parseInt(value.trim());
+            if (aqi <= 50) return "优 " + aqi;
+            if (aqi <= 100) return "良 " + aqi;
+            return value.trim();
+        } catch (NumberFormatException ignored) {
+            return value.trim();
+        }
+    }
+
+    // ------------------------------------------------------------------ 空调
+
+    /**
+     * 无标题空调卡（317 × 252）：主体 = 圆形「−」+ 主驾大号温度 + 圆形「+」，下方一行「车内 xx° · 自动」；
+     * 细分隔线下底栏左「风量 + 8 档圆点 + 数值」右「出风模式」。数据与原厂判断规则见 {@link AcSource}。
+     * 点击卡片空白处打开空调应用。
+     */
+    private View buildAcCard(Context context) {
+        LinearLayout card = newCard();
+        card.setPadding(dp(18), dp(14), dp(18), dp(12));
+
+        LinearLayout body = new LinearLayout(context);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(body, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout hero = new LinearLayout(context);
+        hero.setOrientation(LinearLayout.HORIZONTAL);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        body.addView(hero, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        mAcMinus = new GlyphView(context, GlyphView.MINUS, 0x33FFFFFF);
+        hero.addView(mAcMinus, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        mAcTemp = text(context, "--", 60, TEXT_PRIMARY);
+        mAcTemp.setGravity(Gravity.CENTER);
+        mAcTemp.setIncludeFontPadding(false);
+        hero.addView(mAcTemp, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        mAcPlus = new GlyphView(context, GlyphView.PLUS, 0x33FFFFFF);
+        hero.addView(mAcPlus, new LinearLayout.LayoutParams(dp(56), dp(56)));
+
+        mAcSub = text(context, "", 17, TEXT_SECONDARY);
+        mAcSub.setGravity(Gravity.CENTER);
+        mAcSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        subParams.topMargin = dp(12);
+        body.addView(mAcSub, subParams);
+
+        View divider = new View(context);
+        divider.setTag(TAG_DIVIDER);
+        divider.setBackgroundColor(mPalette != null ? mPalette.cardStroke : 0x1FFFFFFF);
+        LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, dp(1));
+        dividerParams.topMargin = dp(8);
+        dividerParams.bottomMargin = dp(10);
+        card.addView(divider, dividerParams);
+
+        LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(footer, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        footer.addView(text(context, "风量", 15, TEXT_MUTED));
+        // Factory WTFanSpeedBar: 8 ascending bars (wind_select / wind_unselect), not a dot row.
+        mAcFanBars = new FanSpeedBars(context);
+        LinearLayout.LayoutParams barsParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        barsParams.leftMargin = dp(8);
+        footer.addView(mAcFanBars, barsParams);
+        mAcFan = text(context, "--", 17, TEXT_PRIMARY);
+        LinearLayout.LayoutParams fanParams = new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f);
+        fanParams.leftMargin = dp(8);
+        footer.addView(mAcFan, fanParams);
+        // 出风模式：原厂 setWindOrCircle() 图标（浅色 56×56，无需着色），居中不拉伸，底栏高度不变。
+        mAcModeIcon = new ImageView(context);
+        mAcModeIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        mAcModeIcon.setAdjustViewBounds(false);
+        mAcModeIcon.setVisibility(View.GONE);
+        // 56 px box cropped the 56 px source to 22 px of ink; a 40 px box keeps the glyph legible.
+        footer.addView(mAcModeIcon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        mAcMinus.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mAcSource != null) {
+                    mAcSource.adjustTemp(false);
+                }
+            }
+        });
+        mAcPlus.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mAcSource != null) {
+                    mAcSource.adjustTemp(true);
+                }
+            }
+        });
+        card.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                CarAppLauncher.launch(getContext(), CarApps.TILE_AC);
+            }
+        });
+        applyAc(null);
+        return card;
+    }
+
+    private void applyAc(AcSource.Snapshot s) {
+        mAcSnapshot = s;
+        boolean valid = s != null && s.valid;
+        boolean on = valid && s.on;
+        setTextIfChanged(mAcTemp, AcSource.tempText(s));
+        int primary = mPalette != null ? mPalette.textPrimary : TEXT_PRIMARY;
+        int secondary = mPalette != null ? mPalette.textSecondary : TEXT_SECONDARY;
+        mAcTemp.setTextColor(on ? primary : secondary);
+        // 到限 / 无数据时按钮置灰且不可点（规则同原厂 setPlusClick / setReduceClick）。
+        boolean up = AcSource.canIncrease(s);
+        boolean down = AcSource.canDecrease(s);
+        mAcPlus.setEnabled(up);
+        mAcPlus.setAlpha(up ? 1f : 0.3f);
+        mAcMinus.setEnabled(down);
+        mAcMinus.setAlpha(down ? 1f : 0.3f);
+
+        String sub;
+        if (!valid) {
+            sub = "空调未连接";
+        } else if (!on) {
+            sub = "空调已关闭";
+        } else {
+            StringBuilder b = new StringBuilder();
+            b.append(AcSource.hasInside(s)
+                    ? String.format(Locale.US, "车内 %.1f°", s.insideTemp) : "主驾");
+            b.append(AcSource.isAuto(s) ? " · 自动" : " · 手动");
+            sub = b.toString();
+        }
+        if (!sub.equals(mAcSubShown)) {
+            mAcSubShown = sub;
+            mAcSub.setText(sub);
+        }
+
+        int level = AcSource.windLevel(s);
+        // The wind level is a live signal, not a function of the on/off switch: with the factory
+        // HVAC reporting frontMain=OFF the bars still have to show the level the car sent.
+        mAcFanBars.setLevel(level);
+        if (!mAcFanCleared) {
+            mAcFan.setText("");
+            mAcFanCleared = true;
+        }
+        String mode = AcSource.windModeLabel(s);
+        int modeIcon = on ? AcSource.windModeIcon(s) : 0;
+        int modeTint = mPalette != null ? mPalette.textPrimary : 0xFFF4F7FC;
+        if (modeIcon != 0) {
+            if (mAcModeIconRes != modeIcon) {
+                mAcModeIcon.setImageResource(modeIcon);
+                mAcModeIconRes = modeIcon;
+            }
+            if (mAcModeTint != modeTint) {
+                mAcModeIcon.setColorFilter(modeTint, android.graphics.PorterDuff.Mode.SRC_IN);
+                mAcModeTint = modeTint;
+            }
+            if (mAcModeIcon.getVisibility() != View.VISIBLE) {
+                mAcModeIcon.setVisibility(View.VISIBLE);
+            }
+        } else if (mAcModeIconRes != 0 || mAcModeIcon.getVisibility() != View.GONE) {
+            mAcModeIcon.setImageDrawable(null);
+            mAcModeIconRes = 0;
+            mAcModeTint = Integer.MIN_VALUE;
+            mAcModeIcon.setVisibility(View.GONE);
+        }
+        mAcModeIcon.setContentDescription(mode == null ? "出风模式" : "出风模式：" + mode);
+        if (mCards[AC] != null) {
+            mCards[AC].setContentDescription("空调 " + mAcTemp.getText() + " " + sub
+                    + " 风量 " + level + " " + (mode == null ? "" : mode)
+                    + (valid && !s.real ? " 模拟" : ""));
+        }
+    }
+
+    // ------------------------------------------------------------------ 媒体
+
+    /** Application header, metadata beside artwork, full-width progress and five controls. */
+    private View buildMediaCard(Context context) {
+        LinearLayout card = newCard();
+        card.setPadding(dp(28), dp(20), dp(28), dp(18));
+
+        LinearLayout header = new LinearLayout(context);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        mMediaAppIcon = new ImageView(context);
+        mMediaAppIcon.setImageResource(R.drawable.ic_oem_qqmusic);
+        GradientDrawable appIconBackground = new GradientDrawable();
+        appIconBackground.setColor(Color.WHITE);
+        appIconBackground.setCornerRadius(dp(5));
+        mMediaAppIcon.setBackgroundDrawable(appIconBackground);
+        mMediaAppIcon.setPadding(dp(2), dp(2), dp(2), dp(2));
+        header.addView(mMediaAppIcon, new LinearLayout.LayoutParams(dp(30), dp(30)));
+        mMediaAppName = text(context, "QQ音乐", 22, TEXT_PRIMARY);
+        mMediaAppName.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams appNameParams = new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f);
+        appNameParams.leftMargin = dp(10);
+        header.addView(mMediaAppName, appNameParams);
+        card.addView(header, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(34)));
+
+        LinearLayout body = new LinearLayout(context);
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(body, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout metadata = new LinearLayout(context);
+        metadata.setOrientation(LinearLayout.VERTICAL);
+        metadata.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams metadataParams = new LinearLayout.LayoutParams(
+                0, LayoutParams.MATCH_PARENT, 1f);
+        metadataParams.rightMargin = dp(24);
+        body.addView(metadata, metadataParams);
+
+        mMediaTitle = text(context, "暂无播放", 28, TEXT_PRIMARY);
+        mMediaTitle.setIncludeFontPadding(false);
+        mMediaTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        metadata.addView(mMediaTitle, new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        mMediaArtist = text(context, "未在播放", 18, TEXT_SECONDARY);
+        mMediaArtist.setIncludeFontPadding(false);
+        mMediaArtist.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams artistParams = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        artistParams.topMargin = dp(10);
+        metadata.addView(mMediaArtist, artistParams);
+
+        FrameLayout cover = new MediaCoverFrame(context, dp(10));
+        cover.setTag("media_cover_well");
+        cover.setBackgroundDrawable(GlassSurface.forInset(
+                mPalette != null ? mPalette : CarDeckTheme.current(context), dp(10)));
+        mMediaCover = new ImageView(context);
+        mMediaCover.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        mMediaCover.setImageResource(CarApps.TILE_MUSIC.icon);
+        mMediaCover.setContentDescription("专辑封面");
+        cover.addView(mMediaCover, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        body.addView(cover, new LinearLayout.LayoutParams(dp(96), dp(96)));
+
+        mMediaBar = new SeekView(context);
+        card.addView(mMediaBar, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(24)));
+
+        LinearLayout controls = new LinearLayout(context);
+        controls.setGravity(Gravity.CENTER);
+        card.addView(controls, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(64)));
+        mMediaFavorite = new GlyphView(context, GlyphView.HEART, Color.TRANSPARENT);
+        mMediaFavorite.setContentDescription("在音乐应用中收藏");
+        mMediaPrev = new GlyphView(context, GlyphView.PREV, Color.TRANSPARENT);
+        mMediaPrev.setContentDescription("上一曲");
+        mMediaPlay = new GlyphView(context, GlyphView.PLAY, BUTTON_BLUE);
+        mMediaNext = new GlyphView(context, GlyphView.NEXT, Color.TRANSPARENT);
+        mMediaNext.setContentDescription("下一曲");
+        mMediaQueue = new GlyphView(context, GlyphView.QUEUE, Color.TRANSPARENT);
+        mMediaQueue.setContentDescription("打开音乐应用播放列表");
+        View[] buttons = {mMediaFavorite, mMediaPrev, mMediaPlay, mMediaNext, mMediaQueue};
+        for (View button : buttons) {
+            FrameLayout slot = new FrameLayout(context);
+            int size = button == mMediaPlay ? dp(48) : dp(40);
+            slot.addView(button, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+            controls.addView(slot, new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+        }
+
+        mMediaPrev.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mMediaSource != null) {
+                    mMediaSource.skip(false);
+                }
+            }
+        });
+        mMediaNext.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mMediaSource != null) {
+                    mMediaSource.skip(true);
+                }
+            }
+        });
+        mMediaPlay.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mMediaSource != null) {
+                    mMediaSource.playPause();
+                }
+            }
+        });
+        mMediaBar.setListener(new SeekView.Listener() {
+            @Override
+            public void onSeekMove(float fraction) {
+                MediaSource.Snapshot s = mMediaSnapshot;
+                if (s != null && s.durationMs > 0) {
+                    mMediaBar.setContentDescription(MediaSource.formatTime(
+                            (long) (fraction * s.durationMs)) + "/" + MediaSource.formatTime(s.durationMs));
+                }
+            }
+
+            @Override
+            public void onSeekEnd(float fraction) {
+                MediaSource.Snapshot s = mMediaSnapshot;
+                if (Float.isNaN(fraction) || s == null || s.durationMs <= 0) {
+                    tickMedia();
+                    return;
+                }
+                long target = (long) (fraction * s.durationMs);
+                // 本地先行：立即按目标位置显示，等数据源回读覆盖。
+                s.positionMs = target;
+                s.sampledAt = android.os.SystemClock.elapsedRealtime();
+                if (mMediaSource != null) {
+                    mMediaSource.seekTo(target);
+                }
+                tickMedia();
+            }
+        });
+        OnClickListener openMediaApp = new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                CarAppLauncher.launch(getContext(),
+                        (mMediaSnapshot != null
+                                && mMediaSnapshot.origin == MediaSource.ORIGIN_RADIO)
+                                ? CarApps.TILE_RADIO : CarApps.TILE_MUSIC);
+            }
+        };
+        cover.setOnClickListener(openMediaApp);
+        header.setOnClickListener(openMediaApp);
+        mMediaFavorite.setOnClickListener(openMediaApp);
+        mMediaQueue.setOnClickListener(openMediaApp);
+        card.setOnClickListener(openMediaApp);
+        applyMedia(null);
+        return card;
+    }
+
+    private void applyMedia(MediaSource.Snapshot s) {
+        mMediaSnapshot = s;
+        boolean track = s != null && s.hasTrack();
+        boolean isRadio = s != null && s.origin == MediaSource.ORIGIN_RADIO;
+        boolean bluetooth = s != null && s.origin == MediaSource.ORIGIN_BT;
+        setTextIfChanged(mMediaAppName, isRadio ? "收音机" : bluetooth ? "蓝牙音乐" : "QQ音乐");
+        mMediaAppIcon.setImageResource(isRadio ? CarApps.TILE_RADIO.icon
+                : bluetooth ? CarApps.TILE_MUSIC.icon : R.drawable.ic_oem_qqmusic);
+        setTextIfChanged(mMediaTitle, track ? s.title : "暂无播放");
+        String artist = track && s.artist.length() > 0 ? s.artist : track ? "未知艺术家" : "未在播放";
+        setTextIfChanged(mMediaArtist, artist);
+        if (s != null && s.art != null) {
+            if (mShownArt != s.art) {
+                mMediaCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                mMediaCover.setImageBitmap(s.art);
+                mShownArt = s.art;
+                mShownFallbackIcon = Integer.MIN_VALUE;
+            }
+        } else {
+            int icon = isRadio ? CarApps.TILE_RADIO.icon : CarApps.TILE_MUSIC.icon;
+            if (mShownArt != null || mShownFallbackIcon != icon) {
+                mMediaCover.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                mMediaCover.setImageResource(icon);
+                mShownArt = null;
+                mShownFallbackIcon = icon;
+            }
+        }
+        mMediaBar.setEnabled(track && s.durationMs > 0);
+        mMediaPrev.setEnabled(track);
+        mMediaPrev.setAlpha(track ? 1f : 0.3f);
+        mMediaNext.setEnabled(track);
+        mMediaNext.setAlpha(track ? 1f : 0.3f);
+        mMediaPlay.setKind(s != null && s.playing ? GlyphView.PAUSE : GlyphView.PLAY);
+        mMediaPlay.setContentDescription(s != null && s.playing ? "暂停" : "播放");
+        tickMedia();
+    }
+
+    /** 刷新进度条 + 当前时间；播放中且未在拖动时每 500 ms 重排一次。 */
+    private void tickMedia() {
+        removeCallbacks(mMediaTicker);
+        MediaSource.Snapshot s = mMediaSnapshot;
+        if (!mMediaBar.isDragging()) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            long pos = s == null ? 0 : s.positionAt(now);
+            long dur = s == null ? 0 : s.durationMs;
+            mMediaBar.setFraction(dur > 0 ? (float) pos / dur : 0f);
+            mMediaBar.setContentDescription(MediaSource.formatTime(pos) + "/"
+                    + (dur > 0 ? MediaSource.formatTime(dur) : "--:--"));
+        }
+        if (s != null && s.playing && getWindowToken() != null) {
+            postDelayed(mMediaTicker, 500);
+        }
+        if (mCards[MEDIA] != null) {
+            mCards[MEDIA].setContentDescription(mMediaTitle.getText() + " " + mMediaArtist.getText()
+                    + " " + mMediaBar.getContentDescription()
+                    + (s != null && s.playing ? " 播放中" : " 已暂停"));
+        }
+    }
+
+    /** Skips setText when the glyphs already match. API 19 relayouts on every setText. */
+    private static void setTextIfChanged(TextView view, CharSequence next) {
+        if (view == null) return;
+        String incoming = next == null ? "" : next.toString();
+        CharSequence current = view.getText();
+        if (current != null && incoming.contentEquals(current)) return;
+        view.setText(incoming);
+    }
+
+    // ------------------------------------------------------------------ 空调 / 媒体：自绘控件
+
+    /** Rounded artwork clipping supported by the API 19 hardware renderer. */
+    private static final class MediaCoverFrame extends FrameLayout {
+        private final Path mClip = new Path();
+        private final RectF mBounds = new RectF();
+        private final float mRadius;
+
+        MediaCoverFrame(Context context, float radius) {
+            super(context);
+            mRadius = radius;
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            mBounds.set(0, 0, w, h);
+            mClip.reset();
+            mClip.addRoundRect(mBounds, mRadius, mRadius, Path.Direction.CW);
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int save = canvas.save();
+            canvas.clipPath(mClip);
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(save);
+        }
+    }
+
+    private static final class LocationPinView extends View {
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+
+        LocationPinView(Context context) {
+            super(context);
+            mPaint.setColor(0xF2FFFFFF);
+            mPaint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float unit = Math.min(getWidth(), getHeight()) / 24f;
+            float cx = getWidth() * 0.5f;
+            float cy = getHeight() * 0.5f - unit * 3f;
+            mPath.reset();
+            mPath.moveTo(cx, cy - 7f * unit);
+            mPath.cubicTo(cx - 4f * unit, cy - 7f * unit,
+                    cx - 7f * unit, cy - 4f * unit, cx - 7f * unit, cy);
+            mPath.cubicTo(cx - 7f * unit, cy + 4f * unit,
+                    cx - 3.2f * unit, cy + 8f * unit, cx - 1.2f * unit, cy + 10f * unit);
+            mPath.quadTo(cx, cy + 11.2f * unit, cx + 1.2f * unit, cy + 10f * unit);
+            mPath.cubicTo(cx + 3.2f * unit, cy + 8f * unit,
+                    cx + 7f * unit, cy + 4f * unit, cx + 7f * unit, cy);
+            mPath.cubicTo(cx + 7f * unit, cy - 4f * unit,
+                    cx + 4f * unit, cy - 7f * unit, cx, cy - 7f * unit);
+            mPath.close();
+            mPath.setFillType(Path.FillType.EVEN_ODD);
+            mPath.addCircle(cx, cy, unit * 2.6f, Path.Direction.CW);
+            canvas.drawPath(mPath, mPaint);
+        }
+    }
+
+    private static final class WeatherMetricIcon extends View {
+        static final int HUMIDITY = 0;
+        static final int WIND = 1;
+        static final int AQI = 2;
+
+        private final int mKind;
+        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+        private final RectF mArc = new RectF();
+
+        WeatherMetricIcon(Context context, int kind) {
+            super(context);
+            mKind = kind;
+            mPaint.setColor(0xF2FFFFFF);
+            mPaint.setStrokeCap(Paint.Cap.ROUND);
+            mPaint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float size = Math.min(getWidth(), getHeight());
+            float u = size / 24f;
+            float left = (getWidth() - size) * 0.5f;
+            float top = (getHeight() - size) * 0.5f;
+            mPaint.setStrokeWidth(2.1f * u);
+            if (mKind == HUMIDITY) {
+                mPaint.setStyle(Paint.Style.FILL);
+                mPath.reset();
+                mPath.moveTo(left + 12f * u, top + 2f * u);
+                mPath.cubicTo(left + 9f * u, top + 7f * u,
+                        left + 5f * u, top + 10f * u, left + 5f * u, top + 14f * u);
+                mPath.cubicTo(left + 5f * u, top + 19f * u,
+                        left + 8f * u, top + 22f * u, left + 12f * u, top + 22f * u);
+                mPath.cubicTo(left + 16f * u, top + 22f * u,
+                        left + 19f * u, top + 19f * u, left + 19f * u, top + 14f * u);
+                mPath.cubicTo(left + 19f * u, top + 10f * u,
+                        left + 15f * u, top + 7f * u, left + 12f * u, top + 2f * u);
+                mPath.close();
+                canvas.drawPath(mPath, mPaint);
+                mPaint.setColor(0x5532485F);
+                canvas.drawCircle(left + 10f * u, top + 16f * u, 2f * u, mPaint);
+                mPaint.setColor(0xF2FFFFFF);
+                return;
+            }
+            if (mKind == WIND) {
+                mPaint.setStyle(Paint.Style.STROKE);
+                canvas.drawLine(left + 3f * u, top + 8f * u,
+                        left + 16f * u, top + 8f * u, mPaint);
+                mArc.set(left + 12f * u, top + 4f * u,
+                        left + 21f * u, top + 13f * u);
+                canvas.drawArc(mArc, -90f, 180f, false, mPaint);
+                canvas.drawLine(left + 3f * u, top + 14f * u,
+                        left + 12f * u, top + 14f * u, mPaint);
+                mArc.set(left + 9f * u, top + 10f * u,
+                        left + 17f * u, top + 19f * u);
+                canvas.drawArc(mArc, -90f, 180f, false, mPaint);
+                canvas.drawLine(left + 3f * u, top + 20f * u,
+                        left + 8f * u, top + 20f * u, mPaint);
+                return;
+            }
+            mPaint.setStyle(Paint.Style.FILL);
+            mPath.reset();
+            mPath.moveTo(left + 12f * u, top + 20f * u);
+            mPath.cubicTo(left + 5f * u, top + 19f * u,
+                    left + 3f * u, top + 14f * u, left + 5f * u, top + 8f * u);
+            mPath.cubicTo(left + 12f * u, top + 7f * u,
+                    left + 17f * u, top + 10f * u, left + 18f * u, top + 16f * u);
+            mPath.cubicTo(left + 16f * u, top + 19f * u,
+                    left + 14f * u, top + 20f * u, left + 12f * u, top + 20f * u);
+            mPath.close();
+            canvas.drawPath(mPath, mPaint);
+            mPaint.setColor(0x5532485F);
+            mPaint.setStyle(Paint.Style.STROKE);
+            canvas.drawLine(left + 7f * u, top + 17f * u,
+                    left + 17f * u, top + 8f * u, mPaint);
+            mPaint.setColor(0xF2FFFFFF);
+        }
+    }
+
+    private static final class GlyphView extends View {
+        static final int MINUS = 0;
+        static final int PLUS = 1;
+        static final int PREV = 2;
+        static final int NEXT = 3;
+        static final int PLAY = 4;
+        static final int PAUSE = 5;
+        static final int HEART = 6;
+        static final int QUEUE = 7;
+
+        private final android.graphics.Paint mFg =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path mPath = new android.graphics.Path();
+        private final RectF mPauseRectL = new RectF();
+        private final RectF mPauseRectR = new RectF();
+        private GlassSurface mNormalOrb;
+        private GlassSurface mPressedOrb;
+        private CarDeckTheme.Palette mPalette;
+        private boolean mAccentFill;
+        private int mKind;
+        private final boolean mBare;
+
+        GlyphView(Context context, int kind, int bgColor) {
+            super(context);
+            mKind = kind;
+            mBare = bgColor == Color.TRANSPARENT;
+            mFg.setColor(Color.WHITE);
+            mFg.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            setClickable(true);
+            applyTheme(CarDeckTheme.current(context), bgColor == BUTTON_BLUE);
+        }
+
+        void applyTheme(CarDeckTheme.Palette palette, boolean accentFill) {
+            if (palette == null) return;
+            if (mPalette == palette && mAccentFill == accentFill) return;
+            mPalette = palette;
+            mAccentFill = accentFill;
+            if (!mBare) {
+                mNormalOrb = GlassSurface.forLiquidOrb(palette, accentFill, false);
+                mPressedOrb = GlassSurface.forLiquidOrb(palette, accentFill, true);
+            }
+            mFg.setColor(accentFill ? Color.WHITE : palette.textPrimary);
+            invalidate();
+        }
+
+        void setKind(int kind) {
+            if (mKind != kind) {
+                mKind = kind;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void drawableStateChanged() {
+            super.drawableStateChanged();
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float r = Math.min(w, h) / 2f;
+            boolean pressed = isPressed();
+            int save = canvas.save();
+            if (pressed) {
+                canvas.scale(0.94f, 0.94f, cx, cy);
+            }
+            GlassSurface orb = pressed ? mPressedOrb : mNormalOrb;
+            if (!mBare && orb != null) {
+                orb.setBounds(0, 0, Math.round(w), Math.round(h));
+                orb.draw(canvas);
+            }
+            float u = r / 10f;
+            mPath.reset();
+            switch (mKind) {
+                case HEART:
+                    mPath.moveTo(cx, cy + 4.5f * u);
+                    mPath.cubicTo(cx - 8f * u, cy - 1f * u,
+                            cx - 4f * u, cy - 7f * u, cx, cy - 3f * u);
+                    mPath.cubicTo(cx + 4f * u, cy - 7f * u,
+                            cx + 8f * u, cy - 1f * u, cx, cy + 4.5f * u);
+                    mPath.close();
+                    break;
+                case QUEUE:
+                    mFg.setStyle(Paint.Style.STROKE);
+                    mFg.setStrokeWidth(1.05f * u);
+                    for (int i = -1; i <= 1; i++) {
+                        float rowY = cy + i * 3.3f * u;
+                        canvas.drawLine(cx - 1.5f * u, rowY, cx + 4.5f * u, rowY, mFg);
+                        canvas.drawPoint(cx - 4.4f * u, rowY, mFg);
+                    }
+                    canvas.restoreToCount(save);
+                    return;
+                case MINUS:
+                case PLUS:
+                    mFg.setStyle(android.graphics.Paint.Style.STROKE);
+                    mFg.setStrokeWidth(u * 1.15f);
+                    canvas.drawLine(cx - 3.8f * u, cy, cx + 3.8f * u, cy, mFg);
+                    if (mKind == PLUS) {
+                        canvas.drawLine(cx, cy - 3.8f * u, cx, cy + 3.8f * u, mFg);
+                    }
+                    canvas.restoreToCount(save);
+                    return;
+                case PLAY:
+                    mPath.moveTo(cx - 2.4f * u, cy - 4.0f * u);
+                    mPath.lineTo(cx + 4.3f * u, cy);
+                    mPath.lineTo(cx - 2.4f * u, cy + 4.0f * u);
+                    mPath.close();
+                    break;
+                case PAUSE:
+                    mFg.setStyle(android.graphics.Paint.Style.FILL);
+                    mPauseRectL.set(cx - 3.4f * u, cy - 3.9f * u, cx - 1.1f * u, cy + 3.9f * u);
+                    mPauseRectR.set(cx + 1.1f * u, cy - 3.9f * u, cx + 3.4f * u, cy + 3.9f * u);
+                    canvas.drawRoundRect(mPauseRectL, u * 0.7f, u * 0.7f, mFg);
+                    canvas.drawRoundRect(mPauseRectR, u * 0.7f, u * 0.7f, mFg);
+                    canvas.restoreToCount(save);
+                    return;
+                case PREV:
+                    mPath.moveTo(cx + 3.5f * u, cy - 3.6f * u);
+                    mPath.lineTo(cx - 1.9f * u, cy);
+                    mPath.lineTo(cx + 3.5f * u, cy + 3.6f * u);
+                    mPath.close();
+                    mPath.addRect(cx - 3.9f * u, cy - 3.6f * u, cx - 2.3f * u, cy + 3.6f * u,
+                            android.graphics.Path.Direction.CW);
+                    break;
+                case NEXT:
+                default:
+                    mPath.moveTo(cx - 3.5f * u, cy - 3.6f * u);
+                    mPath.lineTo(cx + 1.9f * u, cy);
+                    mPath.lineTo(cx - 3.5f * u, cy + 3.6f * u);
+                    mPath.close();
+                    mPath.addRect(cx + 2.3f * u, cy - 3.6f * u, cx + 3.9f * u, cy + 3.6f * u,
+                            android.graphics.Path.Direction.CW);
+                    break;
+            }
+            mFg.setStyle(android.graphics.Paint.Style.FILL);
+            canvas.drawPath(mPath, mFg);
+            canvas.restoreToCount(save);
+        }
+    }
+
+    /** Thin progress track with a small thumb and a full-height touch target. */
+    private static final class SeekView extends View {
+        interface Listener {
+            void onSeekMove(float fraction);
+
+            void onSeekEnd(float fraction);
+        }
+
+        private final android.graphics.Paint mTrack =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint mFill =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint mThumb =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF mRect = new android.graphics.RectF();
+        private float mFraction;
+        private boolean mDragging;
+        private Listener mListener;
+        private int mAccentColor = 0xFF4A86B9;
+        private int mAccentBright = 0xFF76A4CA;
+        private float mLastFillW = -1f;
+        private boolean mFillDirty = true;
+
+        SeekView(Context context) {
+            super(context);
+            mTrack.setColor(0x2EFFFFFF);
+            mFill.setColor(0xFF6B9DFF);
+            mThumb.setStyle(Paint.Style.FILL);
+            mThumb.setColor(Color.WHITE);
+        }
+
+        void applyTheme(CarDeckTheme.Palette palette) {
+            if (palette == null) return;
+            mTrack.setColor(Color.argb(0x30, Color.red(palette.textPrimary),
+                    Color.green(palette.textPrimary), Color.blue(palette.textPrimary)));
+            mAccentColor = palette.accent;
+            mAccentBright = palette.accentBright;
+            mFillDirty = true;
+            invalidate();
+        }
+
+        void setListener(Listener listener) {
+            mListener = listener;
+        }
+
+        boolean isDragging() {
+            return mDragging;
+        }
+
+        void setFraction(float fraction) {
+            float f = Math.max(0f, Math.min(1f, fraction));
+            if (f != mFraction) {
+                mFraction = f;
+                invalidate();
+            }
+        }
+
+        private float fractionAt(float x) {
+            float pad = 4f;
+            float span = getWidth() - 2 * pad;
+            return span <= 0 ? 0f : Math.max(0f, Math.min(1f, (x - pad) / span));
+        }
+
+        @Override
+        public boolean onTouchEvent(android.view.MotionEvent ev) {
+            if (!isEnabled()) {
+                return false;
+            }
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    if (getParent() != null) {
+                        getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    mDragging = true;
+                    setFraction(fractionAt(ev.getX()));
+                    invalidate();
+                    if (mListener != null) {
+                        mListener.onSeekMove(mFraction);
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    setFraction(fractionAt(ev.getX()));
+                    if (mListener != null) {
+                        mListener.onSeekMove(mFraction);
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    setFraction(fractionAt(ev.getX()));
+                    mDragging = false;
+                    invalidate();
+                    if (mListener != null) {
+                        mListener.onSeekEnd(mFraction);
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    mDragging = false;
+                    invalidate();
+                    if (mListener != null) {
+                        mListener.onSeekEnd(Float.NaN);
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float cy = h * 0.5f;
+            float pad = 4f;
+            float left = pad;
+            float right = Math.max(left + 1f, w - pad);
+            float span = right - left;
+            float x = left + span * mFraction;
+            float half = 1.5f;
+
+            mRect.set(left, cy - half, right, cy + half);
+            canvas.drawRoundRect(mRect, half, half, mTrack);
+
+            if (mFillDirty || Math.abs(w - mLastFillW) > 0.5f || mFill.getShader() == null) {
+                mFill.setShader(new android.graphics.LinearGradient(
+                        left, cy, right, cy,
+                        mAccentColor, mAccentBright, android.graphics.Shader.TileMode.CLAMP));
+                mLastFillW = w;
+                mFillDirty = false;
+            }
+            if (x > left + 1f) {
+                mRect.set(left, cy - half, x, cy + half);
+                canvas.drawRoundRect(mRect, half, half, mFill);
+            }
+
+            if (isEnabled()) {
+                float thumbR = mDragging ? 3.5f : 2.5f;
+                canvas.drawCircle(x, cy, thumbR, mThumb);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 手机 / CarPlay
+
+    private View buildPhoneCard(Context context) {
+        PhoneCard card = new PhoneCard(context, mStartupTiming != null);
+        if (mStartupTiming != null) {
+            mDeferredGlassCards.add(card);
+            mDeferredGlassRadii.add(Integer.valueOf(GlassSurface.RADIUS_LARGE_CARD));
+        }
+        return card;
+    }
+
+    // ------------------------------------------------------------------ 导航
+
+    /** 只留 1dp 让卡片描边透出来，地图与其它卡片的填充一样贴到卡片边缘。 */
+    private static final int NAV_INSET = 1;
+    /** 与卡片圆角（RADIUS_LARGE_CARD = 24）同心（24 - 1 = 23）。 */
+    private static final int NAV_MAP_RADIUS = GlassSurface.RADIUS_LARGE_CARD - NAV_INSET;
+    private static final int NAV_ONLINE = CarDeckTheme.SEMANTIC_OK;
+
+    // 导航卡：圆角裁剪容器 + TextureView（原车 AIDL Surface）/ AppWidget 容器（高德 9.1 公众版）
+    // + 占位底图 + 极小状态点。数据见 NavSource / NavAppWidgetHost。
+    private NavMapFrame mNavMap;
+    private TextureView mNavTexture;
+    private Surface mNavTextureSurface;
+    private FrameLayout mNavWidgetContainer;
+    private NavAppWidgetHost mNavAppWidgetHost;
+    private NavPlaceholderView mNavPlaceholder;
+    private TextView mNavStatus;
+    private GradientDrawable mNavStatusDot;
+    private NavSource mNavSource;
+    private NavSource.Snapshot mNavSnapshot;
+
+    /**
+     * 无顶栏导航卡（734 × 528）：地图区铺满卡片、四边内缩 1dp，同心圆角裁切。
+     * <ul>
+     *   <li>原车 AutoMap：经 {@link TextureView} 提供 {@link Surface} 给 {@link NavSource}（tx6/tx1），
+     *       触摸换算到地图区坐标后 tx5 回灌；TextureView 支持 API 19 圆角裁切、流畅跟手翻页，
+     *       且 {@code Surface.toString()} 含 {@code SurfaceTexture@} 匹配原车 {@code removedSurface}。</li>
+     *   <li>高德 9.1 公众版：直接由 {@link NavAppWidgetHost} 宿主 {@code AutoWidgetProvider} 实时卡片，
+     *       交互直接交给 AppWidget 内部 PendingIntent。</li>
+     *   <li>离线/无高德：显示自绘占位底图，点击按 {@code navi_app} 拉起地图。</li>
+     * </ul>
+     */
+    private View buildNavCard(Context context) {
+        FrameLayout card = new FrameLayout(context);
+        installCardBackground(card, GlassSurface.RADIUS_LARGE_CARD); // 地图区 NAV_MAP_RADIUS=19 与之同心
+
+        mNavMap = new NavMapFrame(context, dp(NAV_MAP_RADIUS));
+        FrameLayout.LayoutParams mapParams = new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT);
+        mapParams.setMargins(dp(NAV_INSET), dp(NAV_INSET), dp(NAV_INSET), dp(NAV_INSET));
+        card.addView(mNavMap, mapParams);
+
+        mNavTexture = new TextureView(context);
+        mNavTexture.setOpaque(false);
+        mNavTexture.setVisibility(GONE); // 仅在 AIDL Surface 路径挂出
+        mNavTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int width,
+                    int height) {
+                releaseNavTextureSurface();
+                mNavTextureSurface = new Surface(surfaceTexture);
+                if (mNavSource != null) {
+                    mNavSource.surfaceChanged(mNavTextureSurface, width, height);
+                }
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surfaceTexture, int width,
+                    int height) {
+                if (mNavTextureSurface == null || !mNavTextureSurface.isValid()) {
+                    releaseNavTextureSurface();
+                    mNavTextureSurface = new Surface(surfaceTexture);
+                }
+                if (mNavSource != null) {
+                    mNavSource.surfaceChanged(mNavTextureSurface, width, height);
+                }
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
+                if (mNavSource != null) {
+                    mNavSource.surfaceDestroyed();
+                }
+                releaseNavTextureSurface();
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surfaceTexture) {
+                // High-frequency callback on every frame; no per-frame work needed.
+            }
+        });
+        mNavMap.addView(mNavTexture, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        // 高德 9.1 公众版 AppWidgetHostView 容器（与 TextureView 互斥）。
+        mNavWidgetContainer = new FrameLayout(context);
+        mNavWidgetContainer.setVisibility(GONE);
+        mNavWidgetContainer.addOnLayoutChangeListener(new OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                    int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                int w = right - left;
+                int h = bottom - top;
+                if (w > 0 && h > 0 && (w != oldRight - oldLeft || h != oldBottom - oldTop)
+                        && mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
+                    mNavAppWidgetHost.updateSize(w, h);
+                }
+            }
+        });
+        mNavMap.addView(mNavWidgetContainer, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        // 占位底图叠在地图画面之上：离线 / 首帧前盖住，在线即 GONE。
+        mNavPlaceholder = new NavPlaceholderView(context);
+        mNavMap.addView(mNavPlaceholder, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        LinearLayout status = new LinearLayout(context);
+        status.setOrientation(LinearLayout.HORIZONTAL);
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        status.setBackgroundDrawable(GlassSurface.forStatusPill(
+                mPalette != null ? mPalette : CarDeckTheme.current(context)));
+        status.setPadding(dp(10), dp(4), dp(12), dp(4));
+        View dot = new View(context);
+        mNavStatusDot = new GradientDrawable();
+        mNavStatusDot.setShape(GradientDrawable.OVAL);
+        mNavStatusDot.setColor(DOT_OFF);
+        dot.setBackgroundDrawable(mNavStatusDot);
+        status.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
+        mNavStatus = text(context, "离线·占位", 12, TEXT_MUTED);
+        LinearLayout.LayoutParams statusTextParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        statusTextParams.leftMargin = dp(5);
+        status.addView(mNavStatus, statusTextParams);
+        FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.LEFT | Gravity.BOTTOM);
+        statusParams.setMargins(dp(14), 0, 0, dp(14));
+        mNavMap.addView(status, statusParams);
+
+        card.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                launchNaviApp();
+            }
+        });
+        card.setOnTouchListener(new OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (!isNavForwarding()) {
+                    return false; // 离线交给 onClick 拉起高德；AppWidget 模式交给内部子视图点击
+                }
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN && v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true); // 地图拖动不翻页
+                }
+                MotionEvent copy = MotionEvent.obtain(event);
+                copy.offsetLocation(-mNavMap.getLeft(), -mNavMap.getTop()); // → 地图区 / Surface 坐标
+                mNavSource.dispatchTouchEvent(copy);
+                return true;
+            }
+        });
+        applyNav(null);
+        return card;
+    }
+
+    private void releaseNavTextureSurface() {
+        Surface s = mNavTextureSurface;
+        mNavTextureSurface = null;
+        if (s != null) {
+            try {
+                s.release();
+            } catch (Throwable ignored) {
+                // already released
+            }
+        }
+    }
+
+    private boolean isNavForwarding() {
+        NavSource.Snapshot s = mNavSnapshot;
+        return mNavSource != null && s != null && s.online && !s.hostAppWidget
+                && mNavTexture.getVisibility() == VISIBLE;
+    }
+
+    private void launchNaviApp() {
+        int naviApp = -1;
+        try {
+            naviApp = Settings.System.getInt(getContext().getContentResolver(), "navi_app", -1);
+        } catch (Throwable ignored) {
+            naviApp = -1;
+        }
+        if (naviApp == 1) {
+            CarAppLauncher.launch(getContext(), CarApps.RAIL_NAVI_TENCENT, "launcher_widget");
+        } else {
+            CarAppLauncher.launch(getContext(), CarApps.TILE_AMAP); // CarPackages.NAVI_AMAP
+        }
+    }
+
+    private void applyNav(NavSource.Snapshot s) {
+        mNavSnapshot = s;
+        boolean forced = s == null || NavSource.MODE_PLACEHOLDER.equals(s.mode);
+        boolean wantWidget = !forced && s.hostAppWidget;
+        boolean widgetAttached = false;
+        if (wantWidget) {
+            if (mNavAppWidgetHost == null) {
+                mNavAppWidgetHost = new NavAppWidgetHost(getContext());
+            }
+            int w = mNavMap.getWidth() > 0 ? mNavMap.getWidth() : dp(mW[NAV] - NAV_INSET * 2);
+            int h = mNavMap.getHeight() > 0 ? mNavMap.getHeight() : dp(mH[NAV] - NAV_INSET * 2);
+            widgetAttached = mNavAppWidgetHost.attach(mNavWidgetContainer, w, h);
+            if (!widgetAttached && mNavSource != null) {
+                mNavSource.reportAppWidgetUnavailable();
+            }
+        } else if (mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
+            mNavAppWidgetHost.detach(mNavWidgetContainer);
+        }
+
+        int widgetVis = widgetAttached ? VISIBLE : GONE;
+        if (mNavWidgetContainer.getVisibility() != widgetVis) {
+            mNavWidgetContainer.setVisibility(widgetVis);
+        }
+
+        boolean hostSurface = !forced && !widgetAttached && s.hostSurface;
+        int surfaceVis = hostSurface ? VISIBLE : GONE;
+        if (mNavTexture.getVisibility() != surfaceVis) {
+            mNavTexture.setVisibility(surfaceVis);
+            if (surfaceVis == VISIBLE && mNavTexture.isAvailable() && mNavSource != null) {
+                SurfaceTexture st = mNavTexture.getSurfaceTexture();
+                if (st != null && (mNavTextureSurface == null || !mNavTextureSurface.isValid())) {
+                    releaseNavTextureSurface();
+                    mNavTextureSurface = new Surface(st);
+                }
+                int w = mNavTexture.getWidth();
+                int h = mNavTexture.getHeight();
+                if (mNavTextureSurface != null && w > 0 && h > 0) {
+                    mNavSource.surfaceChanged(mNavTextureSurface, w, h);
+                }
+            }
+        }
+
+        boolean online = widgetAttached || (hostSurface && s.online);
+        boolean painted = widgetAttached
+                || NavSource.shouldClearPlaceholder(
+                        s == null ? NavSource.MODE_AUTO : s.mode,
+                        hostSurface && s.online,
+                        s != null && s.frameReady,
+                        s == null ? null : s.legacy);
+        mNavPlaceholder.setVisibility(painted ? GONE : VISIBLE);
+        // TextureView 设为 non-opaque，不打黑洞；因此无需把占位图切实心黑底。
+        mNavPlaceholder.setOpaqueBackdrop(false);
+        mNavStatus.setText(online ? "在线" : "离线·占位");
+        mNavStatusDot.setColor(online ? NAV_ONLINE : DOT_OFF);
+        String detail = widgetAttached
+                ? "appwidget " + mNavAppWidgetHost.describeProvider()
+                : (s == null || s.detail == null ? "" : s.detail);
+        mNavMap.setContentDescription("导航地图 " + (online ? "在线" : "离线")
+                + (detail.isEmpty() ? "" : " · " + detail));
+        com.android.systemui.Diag.data(getContext(), "NAV.card", "mode="
+                + (s == null ? "null" : s.mode) + " host=" + hostSurface
+                + " widget=" + widgetAttached + " online=" + online
+                + " legacy=" + (s == null ? "null" : s.legacy)
+                + " frameReady=" + (s != null && s.frameReady)
+                + " surface=" + (surfaceVis == VISIBLE ? "VISIBLE" : "GONE")
+                + " placeholder=" + (painted ? "GONE" : "VISIBLE")
+                + " detail=" + detail);
+        mNavMap.requestLayout();
+        mNavMap.invalidate();
+    }
+
+    /** 地图区容器：按同心圆角裁切子 view（API18+ 硬件加速支持 clipPath）。 */
+    private static final class NavMapFrame extends FrameLayout {
+        private final float mRadius;
+        private final Path mClip = new Path();
+        private final RectF mRect = new RectF();
+
+        NavMapFrame(Context context, float radius) {
+            super(context);
+            mRadius = radius;
+            setWillNotDraw(false);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            mRect.set(0, 0, w, h);
+            mClip.reset();
+            mClip.addRoundRect(mRect, mRadius, mRadius, Path.Direction.CW);
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int save = canvas.save();
+            canvas.clipPath(mClip);
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(save);
+        }
+    }
+
+    /** 占位底图：透明底（透出卡片磨砂）+ 淡网格 + 三条道路折线 + 中心定位箭头。不出任何大字。 */
+    private static final class NavPlaceholderView extends View {
+        private final Paint mGrid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mRoad = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mRoadMain = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mHalo = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mArrow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mArrowEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+        private final float mDensity;
+        private final int[] mHaloColors = new int[3];
+        private static final float[] HALO_STOPS = {0f, 0.55f, 1f};
+        private int mAccentColor = 0xFF4C8DFF;
+        private int mAccentBright = 0xFF76A4CA;
+        private boolean mHaloDirty = true;
+
+        private boolean mOpaque;
+
+        NavPlaceholderView(Context context) {
+            super(context);
+            mDensity = 1f; // 设计基准=物理像素, 不再乘 density
+            mGrid.setColor(0x0FFFFFFF);
+            mGrid.setStrokeWidth(Math.max(1f, mDensity));
+            mRoad.setStyle(Paint.Style.STROKE);
+            mRoad.setColor(0x2EFFFFFF);
+            mRoad.setStrokeWidth(6 * mDensity);
+            mRoad.setStrokeCap(Paint.Cap.ROUND);
+            mRoad.setStrokeJoin(Paint.Join.ROUND);
+            mRoadMain.set(mRoad);
+            mRoadMain.setColor(0x594C8DFF);
+            mRoadMain.setStrokeWidth(10 * mDensity);
+            mHalo.setStyle(Paint.Style.FILL);
+            mHalo.setColor(0x334C8DFF);
+            mArrow.setColor(0xFF4C8DFF);
+            mArrowEdge.setStyle(Paint.Style.STROKE);
+            mArrowEdge.setColor(Color.WHITE);
+            mArrowEdge.setStrokeWidth(2 * mDensity);
+            mArrowEdge.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void applyTheme(CarDeckTheme.Palette palette) {
+            if (palette == null) return;
+            int strokeRgb = palette.carArtStroke & 0x00FFFFFF;
+            mGrid.setColor((palette.night ? 0x12000000 : 0x16000000) | strokeRgb);
+            mRoad.setColor((palette.night ? 0x2E000000 : 0x33000000) | strokeRgb);
+            mAccentColor = palette.accent;
+            mAccentBright = palette.accentBright;
+            int accentRgb = palette.accent & 0x00FFFFFF;
+            mRoadMain.setColor(0x66000000 | accentRgb);
+            mArrow.setColor(palette.accent);
+            mArrowEdge.setColor(Color.WHITE);
+            mHaloDirty = true;
+            invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            mHaloDirty = true;
+        }
+
+        private void ensureHaloShader(float cx, float cy, float haloR) {
+            if (!mHaloDirty && mHalo.getShader() != null) {
+                return;
+            }
+            int r = Color.red(mAccentBright);
+            int g = Color.green(mAccentBright);
+            int b = Color.blue(mAccentBright);
+            mHaloColors[0] = Color.argb(0x66, r, g, b);
+            mHaloColors[1] = Color.argb(0x28, r, g, b);
+            mHaloColors[2] = Color.argb(0x00, r, g, b);
+            mHalo.setShader(new android.graphics.RadialGradient(
+                    cx, cy, Math.max(1f, haloR), mHaloColors, HALO_STOPS,
+                    android.graphics.Shader.TileMode.CLAMP));
+            mHaloDirty = false;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (mOpaque) {
+                // Hide the undealt SurfaceView's black window; matches the card's dark glass tone.
+                canvas.drawColor(0xFF16202A);
+            }
+
+            float step = 44 * mDensity;
+            for (float x = step; x < w; x += step) {
+                canvas.drawLine(x, 0, x, h, mGrid);
+            }
+            for (float y = step; y < h; y += step) {
+                canvas.drawLine(0, y, w, y, mGrid);
+            }
+
+            // 两条次干道 + 一条穿过中心的主路（比例坐标，任意尺寸都铺满）。
+            road(canvas, mRoad, w, h, -0.05f, 0.22f, 0.30f, 0.30f, 0.62f, 0.12f, 1.05f, 0.18f);
+            road(canvas, mRoad, w, h, 0.18f, 1.05f, 0.26f, 0.70f, 0.74f, 0.58f, 0.86f, -0.05f);
+            road(canvas, mRoadMain, w, h, -0.05f, 0.86f, 0.32f, 0.62f, 0.50f, 0.50f, 1.05f, 0.40f);
+
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float r = 14 * mDensity;
+            float haloR = r * 2.4f;
+            ensureHaloShader(cx, cy, haloR);
+            canvas.drawCircle(cx, cy, haloR, mHalo);
+            mPath.reset();
+            mPath.moveTo(cx, cy - r * 1.25f);
+            mPath.lineTo(cx + r, cy + r);
+            mPath.lineTo(cx, cy + r * 0.45f);
+            mPath.lineTo(cx - r, cy + r);
+            mPath.close();
+            canvas.drawPath(mPath, mArrow);
+            canvas.drawPath(mPath, mArrowEdge);
+        }
+
+        void setOpaqueBackdrop(boolean opaque) {
+            if (mOpaque != opaque) {
+                mOpaque = opaque;
+                invalidate();
+            }
+        }
+
+        private void road(Canvas canvas, Paint paint, float w, float h, float... pts) {
+            mPath.reset();
+            mPath.moveTo(pts[0] * w, pts[1] * h);
+            for (int i = 2; i + 1 < pts.length; i += 2) {
+                mPath.lineTo(pts[i] * w, pts[i + 1] * h);
+            }
+            canvas.drawPath(mPath, paint);
+        }
+    }
+
+    // ------------------------------------------------------------------ layout
+
+    /** Design baseline width when the full 1920 px canvas is available (cardeck_nav_rail == 0). */
+    static final int DESIGN_PAGE_WIDTH = 1920;
+    /** Total horizontal span of all 6 cards on the 1920 px baseline: 80..1840 = 1760 px. */
+    private static final int DESIGN_CONTENT_LEFT = 80;
+    private static final int DESIGN_CONTENT_SPAN = 1760;
+    /** Minimum left/right breathing margin when cards fit inside a narrower page (e.g. 1776 px). */
+    private static final int COMPACT_EDGE_MARGIN = 20;
+
+    private final int[] mLayoutX = new int[COUNT];
+    private final int[] mLayoutW = new int[COUNT];
+    private final int[] mLayoutY = new int[COUNT];
+    private final int[] mLayoutH = new int[COUNT];
+
+    /**
+     * Computes horizontal card positions/widths for {@code pageW} so cards use the exact factory
+     * coordinates ({@code 80..1840}) on a 1920 px page and fit cleanly without clipping inside a
+     * 1776 px page when the embedded 144 px left rail is visible.
+     */
+    static void computeHorizontalLayout(int pageW, int[] outX, int[] outW) {
+        if (pageW <= 0 || pageW >= DESIGN_CONTENT_LEFT * 2 + DESIGN_CONTENT_SPAN) {
+            int offset = pageW > DESIGN_PAGE_WIDTH ? (pageW - DESIGN_PAGE_WIDTH) / 2 : 0;
+            for (int i = 0; i < COUNT; i++) {
+                outX[i] = mX[i] + offset;
+                outW[i] = mW[i];
+            }
+            return;
+        }
+        int usableW = Math.max(320, pageW - COMPACT_EDGE_MARGIN * 2);
+        if (usableW >= DESIGN_CONTENT_SPAN) {
+            int margin = (pageW - DESIGN_CONTENT_SPAN) / 2;
+            int shift = DESIGN_CONTENT_LEFT - margin;
+            for (int i = 0; i < COUNT; i++) {
+                outX[i] = mX[i] - shift;
+                outW[i] = mW[i];
+            }
+            return;
+        }
+        float scale = (float) usableW / (float) DESIGN_CONTENT_SPAN;
+        for (int i = 0; i < COUNT; i++) {
+            int relLeft = mX[i] - DESIGN_CONTENT_LEFT;
+            int relRight = relLeft + mW[i];
+            int left = COMPACT_EDGE_MARGIN + Math.round(relLeft * scale);
+            int right = COMPACT_EDGE_MARGIN + Math.round(relRight * scale);
+            outX[i] = left;
+            outW[i] = Math.max(1, right - left);
+        }
+    }
+
+    /**
+     * Computes vertical card bounds for {@code pageH}. The factory design is 720 px tall; when the
+     * page is shorter (status/navigation bars of a stock emulator eating insets) only the lower row
+     * and the full-height nav card shrink, so the marker strip never ends up on top of the cards.
+     */
+    static void computeVerticalLayout(int pageH, int[] outY, int[] outH) {
+        int baseBottom = mY[NAV] + mH[NAV];
+        int availBottom = pageH > 0 ? pageH - BOTTOM_STRIP : baseBottom;
+        if (pageH <= 0 || availBottom >= baseBottom) {
+            for (int i = 0; i < COUNT; i++) {
+                outY[i] = mY[i];
+                outH[i] = mH[i];
+            }
+            return;
+        }
+        int row2Bottom = Math.max(mY[4] + 160, availBottom);
+        for (int i = 0; i < COUNT; i++) {
+            outY[i] = mY[i];
+            if (mH[i] >= mH[NAV]) {
+                // Full-height card (nav map): spans the adapted content height.
+                outH[i] = Math.max(160, availBottom - mY[i]);
+            } else if (mY[i] == mY[AC]) {
+                outH[i] = Math.max(160, row2Bottom - mY[i]);
+            } else {
+                outH[i] = mH[i];
+            }
+        }
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        int height = MeasureSpec.getSize(heightMeasureSpec);
+        setMeasuredDimension(width, height);
+        computeHorizontalLayout(width, mLayoutX, mLayoutW);
+        computeVerticalLayout(height, mLayoutY, mLayoutH);
+        com.android.systemui.Diag.data(getContext(), "NAV.page", "width=" + width
+                + " height=" + height + " navRight=" + dp(mLayoutX[NAV] + mLayoutW[NAV])
+                + " navBottom=" + dp(mLayoutY[NAV] + mLayoutH[NAV]));
+        for (int i = 0; i < COUNT; i++) {
+            mCards[i].measure(MeasureSpec.makeMeasureSpec(dp(mLayoutW[i]), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(dp(mLayoutH[i]), MeasureSpec.EXACTLY));
+        }
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        int pageW = r - l;
+        int pageH = b - t;
+        computeHorizontalLayout(pageW, mLayoutX, mLayoutW);
+        computeVerticalLayout(pageH, mLayoutY, mLayoutH);
+        for (int i = 0; i < COUNT; i++) {
+            int left = dp(mLayoutX[i]);
+            int top = dp(mLayoutY[i]);
+            View card = mCards[i];
+            int right = Math.min(pageW, left + dp(mLayoutW[i]));
+            int bottom = Math.min(pageH, top + card.getMeasuredHeight());
+            card.layout(left, top, Math.max(left, right), Math.max(top, bottom));
+        }
+        com.android.systemui.Diag.data(getContext(), "NAV.clip", "page=" + pageW + "x" + pageH
+                + " nav=" + mCards[NAV].getLeft() + ".." + mCards[NAV].getRight()
+                + " clipped=" + (dp(mLayoutX[NAV] + mLayoutW[NAV]) > pageW));
+    }
+
+    private int dp(int value) {
+        return value;
+    }
+}

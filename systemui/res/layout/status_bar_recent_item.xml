@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v2 "Cockpit Glass" recents card template. The switcher builds its cards in code
+  (RecentsActivity) so they can carry the live snapshot and the close disc, but this template
+  stays the written description of one card: the v2 glass plate at the card radius, the 16:9
+  snapshot and the 88 px info row (56 px icon / 28 px label). Ids are unchanged.
+-->
+<FrameLayout android:id="@id/recent_item"
+    android:layout_width="@dimen/cardeck_v2_recents_card_w"
+    android:layout_height="wrap_content"
+    android:tag="frost_card"
+    android:clipChildren="false"
+    android:importantForAccessibility="no"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <FrameLayout android:id="@id/app_thumbnail"
+        android:layout_width="fill_parent"
+        android:layout_height="@dimen/cardeck_v2_recents_card_thumb_h"
+        android:visibility="invisible" />
+
+    <ImageView android:id="@id/app_thumbnail_image"
+        android:layout_width="fill_parent"
+        android:layout_height="@dimen/cardeck_v2_recents_card_thumb_h"
+        android:scaleType="centerCrop" />
+
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+        android:layout_width="fill_parent" android:layout_height="@dimen/cardeck_v2_row_h"
+        android:layout_gravity="bottom"
+        android:paddingStart="@dimen/cardeck_v2_block_pad_x"
+        android:paddingEnd="@dimen/cardeck_v2_block_pad_x">
+        <ImageView android:id="@id/app_icon"
+            android:layout_width="@dimen/cardeck_v2_recents_icon"
+            android:layout_height="@dimen/cardeck_v2_recents_icon"
+            android:scaleType="centerInside" />
+        <TextView android:id="@id/app_label"
+            android:layout_width="0.0px" android:layout_height="wrap_content"
+            android:layout_weight="1.0" android:layout_marginStart="16.0px"
+            android:textSize="@dimen/cardeck_v2_text_title"
+            android:textColor="@color/cardeck_text_primary"
+            android:singleLine="true" android:ellipsize="end" />
+    </LinearLayout>
+
+    <View android:id="@id/recents_callout_line"
+        android:layout_width="0.0px" android:layout_height="0.0px" />
+    <TextView android:id="@id/app_description"
+        android:layout_width="0.0px" android:layout_height="0.0px" />
+</FrameLayout>

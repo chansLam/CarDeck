@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="am_time">上午</string>
+    <string name="pm_time">下午</string>
+</resources>

@@ -1,0 +1,33 @@
+package com.android.systemui.carplay.network
+
+import com.android.systemui.carplay.model.WirelessStartupException
+import com.android.systemui.carplay.model.WirelessStartupFailure
+
+// These shared error types were moved to [com.android.systemui.carplay.model] to break the
+// transport <-> network package cycle. The typealiases below keep the historical
+// `network.*` import path working for callers outside the shared module.
+typealias WirelessStartupFailure = com.android.systemui.carplay.model.WirelessStartupFailure
+typealias WirelessStartupException = com.android.systemui.carplay.model.WirelessStartupException
+
+object WirelessStartupPolicy {
+    /**
+     * Wait for SoftAP to report ENABLED after [CarHotspotStatus.enableIfPossible] /
+     * [CarHotspotTethering] (STA teardown + SoftAP bring-up on Freescale can take several seconds).
+     */
+    const val SOFTAP_ENABLE_MILLIS = 12_000L
+
+    /**
+     * Wait for the SoftAP interface to expose a usable address after the AP is already on.
+     * Two 250ms samples (~500ms) confirm stability; 8s leaves headroom without slowing the
+     * common case where the car hotspot was already running.
+     */
+    const val INTERFACE_READY_MILLIS = 8_000L
+
+    const val INTERFACE_POLL_MILLIS = 250L
+    const val STABLE_SAMPLES = 2
+    const val FIRST_TCP_MILLIS = 30_000L
+    /** Wi-Fi-only discovery wait when Bluetooth bootstrap is unavailable. */
+    const val WIFI_DISCOVERY_WAIT_MILLIS = 45_000L
+    const val MAX_STARTUP_RETRIES = 5
+    const val STABLE_SESSION_MILLIS = 60_000L
+}

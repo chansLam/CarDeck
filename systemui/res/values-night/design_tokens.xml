@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CarDeck night palette: same token names, deeper surfaces, slightly lifted accent for glare-free
+     night driving (WCAG AA contrast kept against cardeck_surface). -->
+<resources>
+    <color name="cardeck_accent">#FF76A4CA</color>
+    <color name="cardeck_accent_dim">#8076A4CA</color>
+
+    <color name="cardeck_surface">#2E000000</color>
+    <color name="cardeck_surface_raised">#2E000000</color>
+    <color name="cardeck_surface_sunken">#2E000000</color>
+    <color name="cardeck_stroke">#8C4A86B9</color>
+    <color name="cardeck_scrim">#6B000000</color>
+
+    <color name="cardeck_text_primary">#FFF4F7FC</color>
+    <color name="cardeck_text_secondary">#B8E6EDF5</color>
+    <color name="cardeck_text_disabled">#8CDCE6F2</color>
+
+    <color name="cardeck_ok">#FF3DD68C</color>
+    <color name="cardeck_warn">#FFF2B33D</color>
+    <color name="cardeck_danger">#FFF25555</color>
+    <color name="cardeck_charging">#FF4A86B9</color>
+</resources>

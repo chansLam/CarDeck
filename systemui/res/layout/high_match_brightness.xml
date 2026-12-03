@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout android:layout_width="fill_parent" android:layout_height="128.0px"
+  xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto">
+    <FrameLayout android:tag="frost_pill" android:background="@drawable/cardeck_v2_pill" android:layout_width="348.0px" android:layout_height="80.0px" android:layout_marginTop="48.0px">
+        <ImageView android:id="@id/liangdu_jian" android:layout_width="80.0px" android:layout_height="fill_parent" android:src="@drawable/selector_brightness_reduce" android:scaleType="center" android:paddingStart="20.0px" />
+        <ImageView android:layout_gravity="end" android:id="@id/liangdu_jia" android:layout_width="80.0px" android:layout_height="fill_parent" android:src="@drawable/selector_brightness_plus" android:scaleType="center" android:paddingEnd="20.0px" />
+    </FrameLayout>
+    <com.android.systemui.statusbar.phone.WTSeekBar android:id="@id/sbar_brightness" android:layout_width="188.0px" android:layout_height="wrap_content" android:layout_marginLeft="80.0px" android:layout_marginTop="25.0px" android:maxHeight="8.0px" android:progressDrawable="@drawable/seekbar_progress_motion" android:minHeight="8.0px" android:thumb="@drawable/selector_thumb_motion" android:paddingStart="16.0px" android:paddingEnd="16.0px" app:textSize="24.0px" app:textColor="@color/digit_color" app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+    <ImageView android:layout_gravity="end|bottom|center" android:id="@id/auto_brightness" android:layout_width="76.0px" android:layout_height="80.0px" android:src="@drawable/auto_close" />
+</FrameLayout>

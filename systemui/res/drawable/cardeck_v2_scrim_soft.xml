@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full-screen veil behind the task switcher: the same black the shade scrim is built from,
+     held back to 10 % so the desktop stays readable behind the cards (never a third colour). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/cardeck_v2_scrim_soft" />
+</shape>

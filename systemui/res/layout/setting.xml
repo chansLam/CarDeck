@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout android:orientation="vertical" android:background="@color/cardeck_surface_raised" android:layout_width="fill_parent" android:layout_height="fill_parent"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <include android:layout_width="fill_parent" android:layout_height="@dimen/notification_panel_header_height" layout="@layout/status_bar_expanded_header_changan" />
+    <ImageView android:background="@color/cardeck_stroke" android:layout_width="fill_parent" android:layout_height="1.0px" />
+    <FrameLayout android:layout_width="fill_parent" android:layout_height="fill_parent">
+        <LinearLayout android:orientation="vertical" android:layout_width="960.0px" android:layout_height="fill_parent">
+            <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="30.0px">
+                <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                    <TextView android:textSize="36.0px" android:textColor="@color/ui_disenable_text" android:gravity="center" android:layout_gravity="center" android:id="@id/wifi" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/wifioff" android:drawableTop="@drawable/systemui_wifi_n" />
+                </FrameLayout>
+                <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                    <TextView android:textSize="36.0px" android:textColor="@color/ui_disenable_text" android:gravity="center" android:layout_gravity="center" android:id="@id/bluetooth" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/bluetoothoff" android:drawableTop="@drawable/systemui_lanya_icon" />
+                </FrameLayout>
+                <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                    <TextView android:textSize="36.0px" android:textColor="@color/ui_disenable_text" android:gravity="center" android:layout_gravity="center" android:id="@id/close_screen" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/screenclose" android:drawableTop="@drawable/selector_close_screen" android:drawablePadding="24.0px" />
+                </FrameLayout>
+            </LinearLayout>
+            <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="77.0px" android:layout_marginTop="60.0px">
+                <ImageView android:layout_gravity="bottom" android:id="@id/duomeiti_jian" android:background="@drawable/selector_in_call_common_middle_reduce" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="24.669983px" />
+                <LinearLayout android:orientation="vertical" android:layout_width="177.32999px" android:layout_height="fill_parent" android:layout_marginLeft="0.0px">
+                    <TextView android:gravity="center" android:id="@id/changan_mediavol" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="@string/duo_mei_ti_yin_liang_text" style="@style/progressText" />
+                    <SeekBar android:layout_gravity="center_horizontal" android:id="@id/sbar_mediavol" android:layout_width="210.0px" android:layout_height="16.0px" android:layout_marginTop="16.0px" android:max="40" style="@style/SeekBar_all" />
+                </LinearLayout>
+                <ImageView android:layout_gravity="bottom" android:id="@id/duomeiti_jia" android:background="@drawable/selector_in_call_common_middle_add" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="0.0px" />
+                <ImageView android:layout_gravity="bottom" android:id="@id/dianhua_jian" android:background="@drawable/selector_in_call_common_middle_reduce" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="38.0px" />
+                <LinearLayout android:orientation="vertical" android:layout_width="177.32999px" android:layout_height="fill_parent" android:layout_marginLeft="0.0px">
+                    <TextView android:gravity="center" android:id="@id/changan_phonevol" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="@string/dian_hua_yin_liang_text" style="@style/progressText" />
+                    <SeekBar android:layout_gravity="center_horizontal" android:id="@id/sbar_phonevol" android:layout_width="210.0px" android:layout_height="16.0px" android:layout_marginTop="16.0px" android:max="40" style="@style/SeekBar_all" />
+                </LinearLayout>
+                <ImageView android:layout_gravity="bottom" android:id="@id/dianhua_jia" android:background="@drawable/selector_in_call_common_middle_add" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="0.0px" />
+            </LinearLayout>
+            <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="77.0px">
+                <ImageView android:layout_gravity="bottom" android:id="@id/daohang_jian" android:background="@drawable/selector_in_call_common_middle_reduce" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="24.669983px" />
+                <LinearLayout android:orientation="vertical" android:layout_width="177.32999px" android:layout_height="fill_parent" android:layout_marginLeft="0.0px">
+                    <TextView android:gravity="center" android:id="@id/changan_navvol" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="@string/dao_hang_yin_liang_text" style="@style/progressText" />
+                    <SeekBar android:layout_gravity="center_horizontal" android:id="@id/sbar_navvol" android:layout_width="210.0px" android:layout_height="16.0px" android:layout_marginTop="16.0px" android:max="10" style="@style/SeekBar_all" />
+                </LinearLayout>
+                <ImageView android:layout_gravity="bottom" android:id="@id/daohang_jia" android:background="@drawable/selector_in_call_common_middle_add" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="0.0px" />
+                <ImageView android:layout_gravity="bottom" android:id="@id/liangdu_jian" android:background="@drawable/selector_in_call_common_middle_reduce" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="38.0px" />
+                <LinearLayout android:orientation="vertical" android:layout_width="177.32999px" android:layout_height="fill_parent" android:layout_marginLeft="0.0px">
+                    <TextView android:gravity="center" android:id="@id/changan_brightness" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="@string/quick_settings_brightness_dialog_title" style="@style/progressText" />
+                    <SeekBar android:layout_gravity="center_horizontal" android:id="@id/sbar_brightness" android:layout_width="210.0px" android:layout_height="16.0px" android:layout_marginTop="16.0px" android:max="20" style="@style/SeekBar_all" />
+                </LinearLayout>
+                <ImageView android:layout_gravity="bottom" android:id="@id/liangdu_jia" android:background="@drawable/selector_in_call_common_middle_add" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="0.0px" />
+            </LinearLayout>
+        </LinearLayout>
+        <ImageView android:layout_gravity="center" android:background="@drawable/systemui_xialatiao_by01" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        <LinearLayout android:orientation="vertical" android:layout_width="960.0px" android:layout_height="wrap_content" android:layout_marginLeft="960.0px">
+            <ScrollView android:id="@id/scroll" android:fadingEdge="none" android:layout_width="fill_parent" android:layout_height="290.0px" android:overScrollMode="ifContentScrolls">
+                <include layout="@layout/notification_usb_state" />
+            </ScrollView>
+            <TextView android:textSize="42.0px" android:textColor="@color/ui_common_text" android:gravity="center_vertical" android:layout_gravity="center_horizontal" android:id="@id/clear_all_button" android:background="@drawable/delete_all_button" android:paddingLeft="33.0px" android:clickable="true" android:layout_width="309.0px" android:layout_height="98.0px" android:text="@string/delete_all" android:drawableLeft="@drawable/delete_icon" android:drawablePadding="12.0px" />
+        </LinearLayout>
+    </FrameLayout>
+</LinearLayout>

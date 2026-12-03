@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Light-height HUD, v2: the shared 720 x 128 plate (same radius, padding and baseline as the
+  volume / A/C HUDs). Dark glyph, step label, tick rail, bright glyph, beam value.
+-->
+<LinearLayout android:gravity="center_vertical" android:orientation="horizontal"
+    android:tag="frost_hud"
+    android:layout_width="@dimen/cardeck_v2_hud_width"
+    android:layout_height="@dimen/cardeck_v2_hud_height"
+    android:paddingStart="@dimen/cardeck_v2_hud_pad_x"
+    android:paddingEnd="@dimen/cardeck_v2_hud_pad_x"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+    <ImageView android:layout_width="40.0px" android:layout_height="40.0px"
+        android:src="@drawable/light_dark" android:alpha="0.85" />
+    <TextView android:textSize="@dimen/cardeck_v2_text_title" android:fontFamily="sans-serif-light"
+        android:textColor="@color/cardeck_text_primary" android:id="@id/option_light_title"
+        android:tag="fg_primary"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/option_light_title" android:singleLine="true"
+        android:layout_marginStart="16.0px" />
+    <View android:background="@color/cardeck_v2_hairline" android:layout_width="1.0px"
+        android:layout_height="40.0px" android:layout_marginStart="16.0px"
+        android:layout_marginEnd="16.0px" />
+    <com.android.systemui.statusbar.phone.WTTickMarkBar
+        android:id="@id/wt_tick_mar_bar"
+        android:layout_width="0.0px"
+        android:layout_weight="1.0"
+        android:layout_height="12.0px"
+        android:max="10" android:progress="5"
+        android:indeterminate="false" android:indeterminateOnly="false" />
+    <TextView android:textSize="@dimen/cardeck_v2_text_value" android:fontFamily="sans-serif-light"
+        android:textColor="@color/cardeck_text_primary" android:id="@id/option_light_value"
+        android:layout_width="52.0px" android:layout_height="wrap_content"
+        android:gravity="end" android:singleLine="true"
+        android:layout_marginStart="16.0px" />
+    <ImageView android:layout_width="40.0px" android:layout_height="40.0px"
+        android:layout_marginStart="16.0px"
+        android:src="@drawable/light_bright" android:alpha="0.85" />
+</LinearLayout>

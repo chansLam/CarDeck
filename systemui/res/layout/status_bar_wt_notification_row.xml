@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  One shade row, v2: a single glass card at the shared 88 px row height with 24 px block inset;
+  the glide offsets come from NotificationRowLayout.
+-->
+<com.android.systemui.statusbar.ExpandableNotificationRow
+    android:layout_width="fill_parent" android:layout_height="wrap_content"
+    android:tag="frost_row"
+    android:paddingStart="@dimen/cardeck_v2_block_pad_x"
+    android:paddingEnd="@dimen/cardeck_v2_block_pad_x"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+    <View android:id="@id/top_glow" android:visibility="gone"
+        android:layout_width="fill_parent" android:layout_height="@dimen/notification_divider_height" />
+    <com.android.systemui.statusbar.LatestItemView android:layout_gravity="center_vertical"
+        android:id="@id/content" android:focusable="true" android:clickable="true"
+        android:layout_width="fill_parent" android:layout_height="fill_parent">
+        <com.android.internal.widget.SizeAdaptiveLayout
+            android:layout_gravity="center_vertical" android:id="@id/adaptive"
+            android:layout_width="fill_parent" android:layout_height="wrap_content" />
+    </com.android.systemui.statusbar.LatestItemView>
+    <View android:id="@id/bottom_glow" android:visibility="gone"
+        android:layout_width="fill_parent" android:layout_height="1.0px" />
+    <TextView android:textSize="9.0px" android:textStyle="bold" android:textColor="#ff00a040"
+        android:layout_gravity="end|bottom|center" android:id="@id/debug_info" android:padding="2.0px"
+        android:visibility="invisible" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:fontFamily="sans-serif-condensed" />
+    <Button android:layout_gravity="center|right" android:id="@id/veto"
+        android:background="@drawable/delete_btn" android:layout_width="0.0px"
+        android:layout_height="0.0px" android:layout_marginRight="50.0px" />
+</com.android.systemui.statusbar.ExpandableNotificationRow>

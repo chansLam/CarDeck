@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Current app slot: the same cyan "on" state as cardeck_v2_disc_on, so the rail selection and
+     the shade toggles read as one control language. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/cardeck_v2_glow" />
+    <corners android:radius="@dimen/cardeck_v2_radius_card" />
+</shape>

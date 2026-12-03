@@ -1,0 +1,44 @@
+package com.android.systemui.carplay.airplay
+
+import android.view.KeyEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class CarPlayMediaButtonTest {
+    @Test
+    fun mediaKeysMapToCarPlayMediaPresses() {
+        assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_NEXT))
+        assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+        assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_PAGE_DOWN))
+        assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_PAGE_UP))
+        assertEquals(CarPlayMediaButton.NEXT, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_CHANNEL_UP))
+        assertEquals(CarPlayMediaButton.PREVIOUS, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_CHANNEL_DOWN))
+        // BYD rewrites its play/pause key into PLAY or PAUSE from the session state; both toggle.
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PLAY))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PAUSE))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_HEADSETHOOK))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.forKeyCode(353))
+        // DiLink 3 (Han, GCC) sends KEYCODE_AUTO_MEDIA_PLAY_PAUSE unchanged.
+        assertNull(CarPlayMediaButton.forKeyCode(331))
+        assertEquals(CarPlayMediaButton.PLAY_PAUSE,
+            CarPlayMediaButton.forKeyCode(331, experimentalDiLink3Keys = true))
+    }
+
+    @Test
+    fun otherKeysAreLeftToTheSystem() {
+        assertNull(CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_VOLUME_UP))
+        assertNull(CarPlayMediaButton.forKeyCode(KeyEvent.KEYCODE_MEDIA_STOP))
+        assertNull(CarPlayMediaButton.forKeyCode(304))
+        assertNull(CarPlayMediaButton.forKeyCode(327))
+    }
+
+    @Test
+    fun indicesMatchTheAdvertisedMediaHidReport() {
+        // Media report usages: 0 none, 1 play, 2 pause, 3 play/pause, 4 next, 5 previous.
+        assertEquals(3, CarPlayMediaButton.PLAY_PAUSE)
+        assertEquals(4, CarPlayMediaButton.NEXT)
+        assertEquals(5, CarPlayMediaButton.PREVIOUS)
+    }
+}

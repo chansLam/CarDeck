@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Recents card plate: 14dp rounded cockpit surface with a hairline so cards read as tiles on
+     the scrim instead of floating rectangles. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <corners android:radius="14px" />
+    <solid android:color="@color/cardeck_surface_raised" />
+    <stroke android:width="1px" android:color="@color/cardeck_stroke" />
+</shape>

@@ -1,0 +1,275 @@
+name: Release
+
+# Push a version tag to build one signed APK per supported module combination
+# and publish them together as a GitHub Release.
+# Example: git tag v0.1.0 && git push origin v0.1.0
+#
+# Optional repository secrets (unsigned APKs are published when the keystore is absent):
+#   CarDeck_KEYSTORE_BASE64
+#   CarDeck_KEYSTORE_PASSWORD
+#   CarDeck_KEY_ALIAS
+#   CarDeck_KEY_PASSWORD
+#   CarDeck_OFFLINE_MFI_IDENTITY_BASE64
+#   CarDeck_OFFLINE_MFI_CERT_BASE64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '覆盖 versionName（留空则使用 Tag 或 app/build.gradle.kts 默认值）'
+        required: false
+        default: ''
+      version_code:
+        description: '覆盖 versionCode（留空则使用 app/build.gradle.kts 默认值）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为 Pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    uses: ./.github/workflows/android.yml
+
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEFAULT_VER=$(grep -oP 'appVersionName\s*=.*?:\s*"\K[^"]+' app/build.gradle.kts || echo "0.1.0")
+          DEFAULT_CODE=$(grep -oP 'appVersionCode\s*=.*?:\s*\K[0-9]+' app/build.gradle.kts || echo "1")
+
+          if [ -n "${{ github.event.inputs.version_name }}" ]; then
+            VERSION_NAME="${{ github.event.inputs.version_name }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VERSION_NAME="${DEFAULT_VER}"
+          fi
+
+          if [ -n "${{ github.event.inputs.version_code }}" ]; then
+            VERSION_CODE="${{ github.event.inputs.version_code }}"
+          else
+            VERSION_CODE="${DEFAULT_CODE}"
+          fi
+
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
+
+  build:
+    name: Build (${{ matrix.tag }})
+    needs: [check, prepare]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: desktop
+            modules: desktop
+          - tag: desktop-tv
+            modules: desktop,tv
+          - tag: desktop-systemui
+            modules: desktop,systemui
+          - tag: full
+            modules: all
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on the runner}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;25.2.9519653"
+          if [[ -d "$ANDROID_HOME/platforms/android-37.0" && ! -e "$ANDROID_HOME/platforms/android-37" ]]; then
+            ln -sfn android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_ENV"
+
+      - name: Materialize signing keystore
+        env:
+          CarDeck_KEYSTORE_BASE64: ${{ secrets.CarDeck_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${CarDeck_KEYSTORE_BASE64:-}" ]; then
+            mkdir -p signing
+            echo "$CarDeck_KEYSTORE_BASE64" | base64 -d > signing/platform.jks
+            echo "Decoded signing/platform.jks from secret."
+          else
+            echo "CarDeck_KEYSTORE_BASE64 not set; release APK will be unsigned."
+          fi
+
+      - name: Materialize offline MFi runtime assets
+        env:
+          CarDeck_OFFLINE_MFI_IDENTITY_BASE64: ${{ secrets.CarDeck_OFFLINE_MFI_IDENTITY_BASE64 }}
+          CarDeck_OFFLINE_MFI_CERT_BASE64: ${{ secrets.CarDeck_OFFLINE_MFI_CERT_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${CarDeck_OFFLINE_MFI_IDENTITY_BASE64:-}" ] && [ -n "${CarDeck_OFFLINE_MFI_CERT_BASE64:-}" ]; then
+            assets="carplay/common/src/main/assets/offline-mfi"
+            mkdir -p "$assets"
+            echo "$CarDeck_OFFLINE_MFI_IDENTITY_BASE64" | base64 -d > "$assets/identity.pk8"
+            echo "$CarDeck_OFFLINE_MFI_CERT_BASE64" | base64 -d > "$assets/certificate.p7b"
+            echo "Decoded offline-MFi assets from secrets."
+          fi
+
+      - name: Assemble release APK (${{ matrix.tag }})
+        env:
+          CarDeck_KEYSTORE_PASSWORD: ${{ secrets.CarDeck_KEYSTORE_PASSWORD }}
+          CarDeck_KEY_ALIAS: ${{ secrets.CarDeck_KEY_ALIAS }}
+          CarDeck_KEY_PASSWORD: ${{ secrets.CarDeck_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleRelease \
+            -Pmodules="${{ matrix.modules }}" \
+            -PversionName="${{ needs.prepare.outputs.version_name }}" \
+            -PversionCode="${{ needs.prepare.outputs.version_code }}"
+          mkdir -p dist
+          VERSION="${{ needs.prepare.outputs.version_name }}"
+          TAG="${{ matrix.tag }}"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/CarDeck-v${VERSION}-${TAG}-release.apk"
+          elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/CarDeck-v${VERSION}-${TAG}-release-unsigned.apk"
+          else
+            echo "::error::No release APK produced for ${TAG}"
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum ./*.apk | tee SHA256SUMS.txt
+          )
+          ls -lh dist/
+
+      - name: Upload APK artifact (${{ matrix.tag }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.tag }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish module packages
+    needs: [prepare, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download module APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Write checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version_name }}"
+          CODE="${{ needs.prepare.outputs.version_code }}"
+          cd release-assets
+          sha256sum ./*.apk > SHA256SUMS.txt
+          for apk in ./*.apk; do
+            sha256sum "$apk" > "${apk}.sha256"
+          done
+          ls -lh
+          cat SHA256SUMS.txt
+          cd ..
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          python3 - "$VERSION" "$CODE" "$NOTES_FILE" <<'PY'
+          import re, sys
+          version, code, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          match = re.search(
+              rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)",
+              text,
+          )
+          body = match.group(1).strip() if match else (
+              f"自动构建全部模块组合，请按车机场景下载对应 APK（校验值见 `SHA256SUMS.txt`）。\n\n"
+              f"versionCode = {code}"
+          )
+          table = """
+          ### 产物说明
+
+          | 版本标签 | 包含模块 | 默认包名 | `persistent` | 适用场景 |
+          | --- | --- | --- | --- | --- |
+          | `desktop` | 桌面 + 桌面设置 + CarPlay | `com.cardeck.launcher` | `false` | 只替换桌面，保留原厂 SystemUI |
+          | `desktop-tv` | 基础 + 电视直播 | `com.cardeck.launcher` | `false` | 独立桌面，带 IPTV |
+          | `desktop-systemui` | 基础 + SystemUI | `com.android.systemui` | `true` | 替换原厂 SystemUI |
+          | `full` | 基础 + SystemUI + 电视直播 | `com.android.systemui` | `true` | 完整版本 |
+          """
+          open(out_path, "w", encoding="utf-8").write(
+              f"## CarDeck {version}\n\n{body}\n{table}\n"
+          )
+          PY
+          echo "NOTES_FILE=$NOTES_FILE" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          gh release delete "${TAG}" --yes 2>/dev/null || true
+
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" =~ (-beta|-alpha|-rc) ]] || [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "${TAG}" \
+            ${PRERELEASE_FLAG} \
+            --title "CarDeck ${{ needs.prepare.outputs.version_name }}" \
+            --notes-file "$NOTES_FILE" \
+            release-assets/*.apk \
+            release-assets/*.sha256 \
+            release-assets/SHA256SUMS.txt

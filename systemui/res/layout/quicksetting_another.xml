@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout android:background="@color/cardeck_surface_raised" android:layout_width="fill_parent" android:layout_height="fill_parent"
+  xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
+  xmlns:systemui="http://schemas.android.com/apk/res-auto">
+    <LinearLayout android:orientation="vertical" android:background="@drawable/rectangle" android:layout_width="832.0px" android:layout_height="646.0px" android:layout_marginLeft="48.0px" android:layout_marginTop="32.0px">
+        <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content">
+            <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                <TextView android:textSize="30.0px" android:gravity="center" android:layout_gravity="center" android:id="@id/wifi" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/wifioff" android:drawableTop="@drawable/wifi_disable" />
+            </FrameLayout>
+            <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                <TextView android:textSize="30.0px" android:gravity="center" android:layout_gravity="center" android:id="@id/bluetooth" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/bluetoothoff" android:drawableTop="@drawable/bluetooth_enable" />
+            </FrameLayout>
+            <FrameLayout android:paddingTop="44.0px" android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0">
+                <TextView android:textSize="30.0px" android:gravity="center" android:layout_gravity="center" android:id="@id/close_screen" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/screenclose" android:drawableTop="@drawable/selector_close_screen_wt" android:drawablePadding="24.0px" />
+            </FrameLayout>
+        </LinearLayout>
+        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0px" android:layout_marginTop="28.0px" android:layout_weight="1.0">
+            <TextView android:textSize="30.0px" android:id="@id/mediavol" android:paddingLeft="72.0px" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/mediavol" />
+            <View android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0" />
+            <ImageView android:id="@id/duomeiti_jian" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_less" android:scaleType="centerInside" />
+            <com.android.systemui.statusbar.phone.WTSeekBar android:id="@id/sbar_mediavol" android:padding="16.0px" android:layout_width="320.0px" android:layout_height="wrap_content" android:maxHeight="6.0px" android:progressDrawable="@drawable/wt_progress_bar_bg" android:minHeight="6.0px" android:thumb="@drawable/controls_normal" android:layout_marginStart="20.0px" android:layout_marginEnd="20.0px" app:textSize="30.0px" app:textColor="@color/digit_color" app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+            <ImageView android:id="@id/duomeiti_jia" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_increase" android:scaleType="centerInside" android:layout_marginEnd="68.0px" />
+        </LinearLayout>
+        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0px" android:layout_weight="1.0">
+            <TextView android:textSize="30.0px" android:id="@id/phonevol" android:paddingLeft="72.0px" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/phonevol" />
+            <View android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0" />
+            <ImageView android:id="@id/dianhua_jian" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_less" android:scaleType="centerInside" />
+            <com.android.systemui.statusbar.phone.WTSeekBar android:id="@id/sbar_phonevol" android:padding="16.0px" android:layout_width="320.0px" android:layout_height="wrap_content" android:maxHeight="6.0px" android:progressDrawable="@drawable/wt_progress_bar_bg" android:minHeight="6.0px" android:thumb="@drawable/controls_normal" android:layout_marginStart="20.0px" android:layout_marginEnd="20.0px" app:textSize="30.0px" app:textColor="@color/digit_color" app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+            <ImageView android:id="@id/dianhua_jia" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_increase" android:scaleType="centerInside" android:layout_marginEnd="68.0px" />
+        </LinearLayout>
+        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0px" android:layout_weight="1.0">
+            <TextView android:textSize="30.0px" android:id="@id/navivol" android:paddingLeft="72.0px" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/navvol" />
+            <View android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0" />
+            <ImageView android:id="@id/daohang_jian" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_less" android:scaleType="centerInside" />
+            <com.android.systemui.statusbar.phone.WTSeekBar android:id="@id/sbar_navvol" android:padding="16.0px" android:layout_width="320.0px" android:layout_height="wrap_content" android:maxHeight="6.0px" android:progressDrawable="@drawable/wt_progress_bar_bg" android:minHeight="6.0px" android:thumb="@drawable/controls_normal" android:layout_marginStart="20.0px" android:layout_marginEnd="20.0px" app:textSize="30.0px" app:textColor="@color/digit_color" app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+            <ImageView android:id="@id/daohang_jia" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_increase" android:scaleType="centerInside" android:layout_marginEnd="68.0px" />
+        </LinearLayout>
+        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0px" android:layout_marginBottom="12.0px" android:layout_weight="1.0">
+            <TextView android:textSize="30.0px" android:id="@id/brightness" android:paddingLeft="72.0px" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/brightness" />
+            <View android:layout_width="0.0px" android:layout_height="wrap_content" android:layout_weight="1.0" />
+            <ImageView android:id="@id/liangdu_jian" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_less" android:scaleType="centerInside" />
+            <com.android.systemui.statusbar.phone.WTSeekBar android:id="@id/sbar_brightness" android:padding="16.0px" android:layout_width="320.0px" android:layout_height="wrap_content" android:maxHeight="6.0px" android:progressDrawable="@drawable/wt_progress_bar_bg" android:minHeight="6.0px" android:thumb="@drawable/controls_normal" android:layout_marginStart="20.0px" android:layout_marginEnd="20.0px" app:textSize="30.0px" app:textColor="@color/digit_color" app:textBackground="@color/digit_background_color" app:textOrientation="top" />
+            <ImageView android:id="@id/liangdu_jia" android:layout_width="52.0px" android:layout_height="52.0px" android:src="@drawable/wt_selector_volume_increase" android:scaleType="centerInside" android:layout_marginEnd="68.0px" />
+        </LinearLayout>
+    </LinearLayout>
+    <RelativeLayout android:layout_width="896.0px" android:layout_height="646.0px" android:layout_marginTop="32.0px" android:layout_marginBottom="42.0px" android:paddingStart="16.0px" android:paddingEnd="48.0px">
+        <TextView android:textSize="56.0px" android:textColor="#4dffffff" android:id="@id/empty_notification_text" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/wt_notification_no_text" android:layout_centerInParent="true" android:fontFamily="sans-serif" />
+        <ScrollView android:id="@id/scroll" android:fadingEdge="none" android:layout_width="832.0px" android:layout_height="fill_parent" android:overScrollMode="ifContentScrolls">
+            <com.android.systemui.statusbar.policy.NotificationRowLayout android:id="@id/latestItems" android:layout_width="fill_parent" android:layout_height="wrap_content" systemui:rowHeight="@dimen/notification_row_min_height" />
+        </ScrollView>
+        <ImageView android:id="@id/wt_clear_all_button" android:layout_width="64.0px" android:layout_height="64.0px" android:layout_marginBottom="14.0px" android:src="@drawable/wt_notification_delete_bt" android:layout_alignParentRight="true" android:layout_alignParentBottom="true" android:layout_marginEnd="24.0px" />
+    </RelativeLayout>
+</LinearLayout>

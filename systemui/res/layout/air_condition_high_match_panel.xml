@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Dual-zone A/C HUD, v2: the same 720 x 128 plate as the volume HUD (shared radius, side
+  padding 24 and bottom edge 630), laid out on weighted zones so the two temperatures sit on
+  the plate edges and the wind cluster stays optically centred.
+  Zone: driver temp | wind mode | fan meter | circulation | passenger temp.
+-->
+<LinearLayout android:gravity="center_vertical" android:orientation="horizontal"
+    android:tag="frost_hud"
+    android:layout_width="@dimen/cardeck_v2_hud_width"
+    android:layout_height="@dimen/cardeck_v2_hud_height"
+    android:paddingStart="@dimen/cardeck_v2_hud_pad_x"
+    android:paddingEnd="@dimen/cardeck_v2_hud_pad_x"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+        android:layout_width="0.0px" android:layout_height="wrap_content"
+        android:layout_weight="1.0">
+        <TextView android:textSize="@dimen/cardeck_v2_text_value" android:fontFamily="sans-serif-light"
+            android:textColor="@color/cardeck_text_primary" android:id="@id/high_temp_l"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/temp_wt" android:includeFontPadding="false" />
+        <TextView android:textSize="@dimen/cardeck_v2_text_caption"
+            android:textColor="@color/cardeck_v2_text_dim"
+            android:id="@id/celsius_l_high" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:text="@string/celsius"
+            android:layout_marginStart="4.0px" android:layout_marginTop="8.0px"
+            android:includeFontPadding="false" />
+    </LinearLayout>
+
+    <View android:background="@color/cardeck_v2_hairline" android:layout_width="1.0px"
+        android:layout_height="40.0px" android:layout_marginStart="16.0px"
+        android:layout_marginEnd="16.0px" />
+
+    <ImageView android:id="@id/high_wind_mode" android:background="@drawable/wind_mode_face"
+        android:layout_width="48.0px" android:layout_height="48.0px" />
+
+    <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_marginStart="16.0px">
+        <ImageView android:background="@drawable/air_wind_level_small"
+            android:layout_gravity="center_vertical"
+            android:layout_width="wrap_content" android:layout_height="wrap_content" />
+        <com.android.systemui.statusbar.phone.WTFanSpeedBar android:id="@id/high_wind_level"
+            android:layout_width="wrap_content" android:layout_height="40.0px"
+            android:layout_gravity="center_vertical" android:layout_marginStart="10.0px" />
+        <ImageView android:background="@drawable/air_wind_level_big"
+            android:layout_gravity="center_vertical"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="10.0px" />
+    </LinearLayout>
+
+    <ImageView android:id="@id/high_cycle_mode" android:background="@drawable/air_circle_inside"
+        android:layout_width="48.0px" android:layout_height="48.0px"
+        android:layout_marginStart="16.0px" />
+
+    <View android:background="@color/cardeck_v2_hairline" android:layout_width="1.0px"
+        android:layout_height="40.0px" android:layout_marginStart="16.0px"
+        android:layout_marginEnd="16.0px" />
+
+    <LinearLayout android:orientation="horizontal" android:gravity="end|center_vertical"
+        android:layout_width="0.0px" android:layout_height="wrap_content"
+        android:layout_weight="1.0">
+        <TextView android:textSize="@dimen/cardeck_v2_text_value" android:fontFamily="sans-serif-light"
+            android:textColor="@color/cardeck_text_primary" android:id="@id/high_temp_r"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="@string/temp_wt" android:includeFontPadding="false" />
+        <TextView android:textSize="@dimen/cardeck_v2_text_caption"
+            android:textColor="@color/cardeck_v2_text_dim"
+            android:id="@id/celsius_r_high" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:text="@string/celsius"
+            android:layout_marginStart="4.0px" android:layout_marginTop="8.0px"
+            android:includeFontPadding="false" />
+    </LinearLayout>
+</LinearLayout>

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Smart-ventilate reminder: the shared 720 x 128 plate (same glass, radius, padding and
+  baseline as volume / A/C), car glyph + hairline + title + hint, tappable as a whole.
+-->
+<LinearLayout android:gravity="center_vertical" android:orientation="horizontal"
+    android:tag="frost_hud"
+    android:layout_width="@dimen/cardeck_v2_hud_width"
+    android:layout_height="@dimen/cardeck_v2_hud_height"
+    android:paddingStart="@dimen/cardeck_v2_hud_pad_x"
+    android:paddingEnd="@dimen/cardeck_v2_hud_pad_x"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+    <ImageView android:layout_width="48.0px" android:layout_height="48.0px"
+        android:src="@drawable/car" android:alpha="0.9" />
+    <View android:background="@color/cardeck_v2_hairline" android:layout_width="1.0px"
+        android:layout_height="40.0px" android:layout_marginStart="20.0px"
+        android:layout_marginEnd="20.0px" />
+    <LinearLayout android:orientation="vertical" android:gravity="center_vertical"
+        android:layout_width="0.0px" android:layout_height="wrap_content"
+        android:layout_weight="1.0">
+        <TextView android:textSize="@dimen/cardeck_v2_text_title" android:textColor="@color/cardeck_text_primary"
+            android:id="@id/smart_ventilate_title" android:tag="fg_primary" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:text="@string/smart_ventilate_title"
+            android:singleLine="true" />
+        <TextView android:textSize="@dimen/cardeck_v2_text_caption"
+            android:textColor="@color/cardeck_v2_text_dim"
+            android:id="@id/smart_ventilate_text" android:tag="fg_secondary" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:text="@string/smart_ventilate_text"
+            android:singleLine="true" android:layout_marginTop="4.0px" />
+    </LinearLayout>
+    <TextView android:textSize="@dimen/cardeck_v2_text_title" android:textColor="@color/cardeck_accent"
+        android:tag="fg_accent"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="@string/smart_ventilate_action" android:singleLine="true" />
+</LinearLayout>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="status_bar_recents_right_glow_margin">0.0px</dimen>
+    <dimen name="status_bar_recents_thumbnail_left_margin">0.0px</dimen>
+    <dimen name="status_bar_recents_text_description_padding">8.0px</dimen>
+    <dimen name="status_bar_recents_app_label_width">156.0px</dimen>
+    <dimen name="status_bar_recents_app_label_left_margin">12.0px</dimen>
+    <dimen name="status_bar_recents_item_padding">2.0px</dimen>
+    <dimen name="status_bar_recents_app_icon_left_margin">8.0px</dimen>
+    <dimen name="status_bar_recents_app_icon_top_margin">8.0px</dimen>
+    <item type="dimen" name="navigation_bar_size">0.0px</item>
+    <dimen name="quick_settings_cell_height">100.0px</dimen>
+    <dimen name="status_bar_recents_thumbnail_top_margin">28.0px</dimen>
+</resources>

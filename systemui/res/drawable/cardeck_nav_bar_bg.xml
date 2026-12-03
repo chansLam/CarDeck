@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Navigation bar plate: solid cockpit surface with a 1px hairline on top so the bar reads as a
+     dock rather than a floating strip. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_surface_raised" />
+        </shape>
+    </item>
+    <item android:gravity="top" android:height="1px">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_stroke" />
+        </shape>
+    </item>
+</layer-list>

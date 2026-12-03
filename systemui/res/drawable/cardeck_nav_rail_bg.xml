@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Left navigation rail plate: solid cockpit surface with a 1px hairline on the right edge so the
+     rail reads as a dock attached to the screen edge rather than a floating column. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_surface_raised" />
+        </shape>
+    </item>
+    <item android:gravity="right" android:width="1px">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/cardeck_stroke" />
+        </shape>
+    </item>
+</layer-list>

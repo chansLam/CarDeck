@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.android.systemui.SearchPanelView android:id="@id/search_panel_container" android:paddingBottom="0.0px" android:layout_width="fill_parent" android:layout_height="fill_parent"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <RelativeLayout android:id="@id/search_bg_protect" android:layout_width="fill_parent" android:layout_height="fill_parent" android:layout_marginBottom="0.0px">
+        <RelativeLayout android:id="@id/search_panel_container" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_alignParentBottom="true">
+            <com.android.internal.widget.multiwaveview.GlowPadView android:gravity="top" android:orientation="horizontal" android:id="@id/glow_pad_view" android:layout_width="fill_parent" android:layout_height="@dimen/navbar_search_panel_height" android:layout_alignParentBottom="true" />
+        </RelativeLayout>
+    </RelativeLayout>
+</com.android.systemui.SearchPanelView>
