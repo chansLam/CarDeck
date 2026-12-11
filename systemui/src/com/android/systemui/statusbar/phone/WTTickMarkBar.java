@@ -30,6 +30,7 @@ public class WTTickMarkBar extends ProgressBar {
     private int mProgressColor = 0xFF4A86B9;
     private int mAccentBright = 0xFF76A4CA;
     private int mRailColor = 0x33FFFFFF;
+    private boolean mThemeApplied;
     private boolean mShaderDirty = true;
 
     public WTTickMarkBar(Context context) {
@@ -49,6 +50,13 @@ public class WTTickMarkBar extends ProgressBar {
 
     public void applyTheme(CarDeckTheme.Palette palette) {
         if (palette == null) return;
+        if (mThemeApplied
+                && mProgressColor == palette.accent
+                && mAccentBright == palette.accentBright
+                && mRailColor == palette.markerInactive) {
+            return;
+        }
+        mThemeApplied = true;
         mProgressColor = palette.accent;
         mAccentBright = palette.accentBright;
         mRailColor = palette.markerInactive;
@@ -85,7 +93,7 @@ public class WTTickMarkBar extends ProgressBar {
         if (widthUsable <= 0) {
             return;
         }
-        float delta = (widthUsable - TICK_WIDTH) / Math.max(1, getMax());
+        float delta = (widthUsable - TICK_WIDTH) / (float) Math.max(1, getMax());
         float bottom = getHeight() - 1f;
         float top = bottom - TICK_HEIGHT;
         ensureShaders(top, bottom);
@@ -114,6 +122,9 @@ public class WTTickMarkBar extends ProgressBar {
     }
 
     public void setProgressColor(int progressColor) {
+        if (mProgressColor == progressColor) {
+            return;
+        }
         mProgressColor = progressColor;
         mShaderDirty = true;
         invalidate();

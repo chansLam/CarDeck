@@ -2,6 +2,30 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.0.0] - 2026-12-11
+
+`versionCode` 为 `20000000`，同时高于原厂 `S311WT_SystemUI` 的 `10001140`（`1.0.1.14.release`）与原厂桌面 `WT_Launcher` 的 `10817230`（`1.8.17.23.release`）。同包名安装时可直接覆盖 `/system/app` 里的原厂系统应用。四个发行包都会在开机后登记为默认主页。
+
+### 新增
+
+- **手势**：左缘内滑返回，底部上滑回桌面，底部按住打开最近任务。底部和顶部各有一条居中的短提示。手势挂在桌面进程里，不带 SystemUI 的包也能用。桌面在前台时顶部提示不接收触摸。
+- **在线更新与出厂回滚**：桌面设置支持 HTTPS 流式下载更新包，并在静默安装前校验包名、同证书签名与 SHA-256（安装结果经 `IPackageInstallObserver` 实测回传）。内置原厂 `SystemUI` / `WT_Launcher` 私有备份与一键恢复出厂版本流程。
+- **导航卡多源支持**：支持在桌面设置中选择高德或腾讯地图车机版（跨屏实时画面与小部件自动择优回落）。
+- **第三方音乐卡片联动**：新增通知桥接（`MediaNoticeHub`），支持在 Android 4.4 车机上显示与控制第三方车机播放器。
+- **空调与大灯 HUD 桥接**：新增 CAN 大灯高度桥接（`CanLightHeightBridge`）与空调弹出策略（`AcHudPolicy` / `AcHudTrigger`），减少无关弹窗。
+
+### 优化
+
+- **桌面导航卡低延迟**：高德 9.1 公众版跨屏探测失败后按版本号持久化，回桌面与重启后不再反复探测 `AutoSimilarWidgetService` / 挂底层 `TextureView`；取消高德无谓的 `updateAppWidgetOptions` 与回桌面强刷 `APPWIDGET_UPDATE`；首屏导航卡启动延迟由 4.5 秒缩短至 150 毫秒。
+- **i.MX6 / Android 4.4 性能与内存**：桌面切入后台（如全屏导航、CarPlay）时暂停媒体卡片定时器及各数据源高频轮询；`CarDeckBgPool` 核心线程提升至 4 消除阻塞饥饿；`CarDeckTheme` 与状态栏读取接入缓存；修复 `AppCell` 毛玻璃采样坐标；`RecentsActivity` 缩略图不再反向放大（峰值内存降为约四分之一）；HUD 滑条与进度条消除高频 Shader 重建；CarPlay USB OUT 传输改 `JNI_ABORT` 消除每包 16 KB 回拷，`lwIP` 线程改按 `sys_timeouts_sleeptime()` 动态唤醒；修复 `DiagnosticDownloadServer` 读头 O(N²) 内存抖动。
+- **桌面布局与 CarPlay 交互**：不替换系统界面时，左侧轨道收起，卡片从左侧 144 像素之后开始排，给原厂竖向导航留出空位，宽度按实机屏幕计算。CarPlay 连接后，下一曲和上一曲在后台也由 CarPlay 接管（车机本地音乐播放时不接管）；切源、音量、静音和语音仍留给车机；有线通话时音量条标题显示「通话」；支持有线接入时释放原厂 USB 占用（`UsbOwnerRelease`）。
+
+### 修复
+
+- **壁纸日间死循环与竞态**：修复 `WallpaperView` 日间模式使用自定义壁纸时每帧反复重建 1920×720 Bitmap 并写盘的死循环，消除后台合成线程并发修改 UI `Paint` 与 `Bitmap.recycle()` 竞态。
+- **Android 4.4 (API 19) 崩溃与泄漏**：修复 `UsbPermissionActivity` / `UsbConfirmActivity` 调用 API 21 `getProductName()` 必崩与 API 19 授权/UMS 签名不匹配；修复旧版通知 `Notification.extras == null` NPE、`RingtonePlayerService` Parcel 错位、`AcHudTrigger` `NaN != NaN` 误弹空调、`TvActivity` 异常路径泄漏硬件 VPU 解码器、`SyncUsbfsNcmIo` 返回 0 字节死循环、`AndroidMediaSink` 关闭后晚到音频包泄漏；修复多处 Binder `DeathRecipient`、`HomeActivity` Context、`AirConditionPanel` 旧布局与 `NavSource`/`TireSignalSource` 停止清理遗漏；`CarDeckIo.writeAtomic()` 改唯一临时文件 + `fsync` + 原子重命名。
+- **系统权限与通信安全加固**：收敛 `SystemUIService`（`exported="false"`）、`TakeScreenshotService`、`UsbStorageActivity`、`DessertCaseDream`、`RecentsPreloadReceiver` 及 `BootReceiver` 的导出与权限校验；OTA 与出厂备份目录迁出公共 `/sdcard` 并增加包名/签名/哈希校验；CarPlay `AirPlaySession` 未完成 `pair-verify` 前严格拦截控制指令与 `/auth-setup`，`ScreenStream` 拒绝未认证短帧，补充 `StreamBuffer`/`UsbMuxFrameBuffer`/并发连接上限及加密与 bplist 边界校验；修复 `lwip_ncm_direct.c` 销毁与活跃读线程 UAF 并以 `poll()` 替换 `FD_SET` 消除栈越界，修复 `chacha_jni.c` 整数溢出与空指针校验；`TvStreamProxy` 增加 128-bit 随机路径 Token、防回环 SSRF、M3U8 2 MB 上限与响应头换行过滤；`DiagnosticDownloadServer` 绑定具体局域网 IP 并升级 128-bit 常量时间 Token。
+
 ## [0.1.0] - 2026-12-03
 
 CarDeck 初始化版本（`versionCode = 1`）。此版本即项目基线，适配长安 CS75 Plus 2020 款车机，不保证兼容其它系统。基础是桌面、桌面设置和 CarPlay；SystemUI 与电视直播按需编入。

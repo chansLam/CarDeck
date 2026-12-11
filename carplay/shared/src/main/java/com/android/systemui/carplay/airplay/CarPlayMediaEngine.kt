@@ -394,6 +394,7 @@ class CarPlayMediaEngine(
                 session::logDebug,
                 expectedPeer = peer,
                 onData = ::noteDataReceived,
+                bindReference = session.localAddress,
             )
         } catch (error: Exception) {
             AppLog.w(TAG, "buffered audio listener failed", error)
@@ -438,7 +439,13 @@ class CarPlayMediaEngine(
             buffered.close()
             return null
         }
-        buffered.start()
+        try {
+            buffered.start()
+        } catch (error: Exception) {
+            AppLog.w(TAG, "buffered audio listener bind failed", error)
+            retireBuffered(session)
+            return null
+        }
         if (bufferedStreams[session] !== candidate) return null
         AppLog.i(TAG, "buffered audio stream client=${stream["clientID"]} rate=${format.sampleRate} port=${buffered.port}")
         session.registerTcpPort(buffered.port)

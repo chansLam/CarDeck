@@ -190,43 +190,58 @@ class CarPlayWirelessService : Service() {
                 val session = synchronized(this) {
                     if (!active.get() || generation != attachGeneration ||
                         (serverSocket !== server && additionalServers.none { it === server })) {
-                        socket.close()
+                        runCatching { socket.close() }
                         return
                     }
                     val current = attachment
                     if (current == null) {
-                        socket.close()
+                        runCatching { socket.close() }
                         return
                     }
-                    val internalPeer = isInternalAirPlayPeer(socket.inetAddress, socket.localAddress)
-                    current.listenerIdentity?.let { owner ->
-                        current.listener.onTcpAccepted(AirPlayTcpAccepted(
-                            owner, internalPeer, acceptedAtNanos,
-                        ))
+                    val activeCount = synchronized(sessionsLock) {
+                        sessions.removeAll { it.isClosed }
+                        sessions.size
                     }
-                    runCatching { current.listener.onDebugLog(
-                        "airplay TCP accepted family=${if (socket.inetAddress is Inet6Address) "IPv6" else "IPv4"}",
-                    ) }
-                    AirPlaySession(
-                        socket = socket,
-                        config = current.config,
-                        identity = current.identity,
-                        pairings = current.pairings,
-                        mfi = current.mfi,
-                        listener = object : AirPlaySessionListener by current.listener {
-                            override fun onSessionActive(session: AirPlaySession) {
-                                if (current.listenerIdentity == null || !internalPeer) current.listener.onSessionActive(session)
-                            }
+                    if (activeCount >= MAX_CONCURRENT_SESSIONS) {
+                        AppLog.w(
+                            TAG,
+                            "airplay connection rejected from ${socket.remoteSocketAddress}: " +
+                                "active session limit ($MAX_CONCURRENT_SESSIONS) reached",
+                        )
+                        runCatching { socket.close() }
+                        null
+                    } else {
+                        runCatching { socket.soTimeout = HANDSHAKE_TIMEOUT_MILLIS }
+                        val internalPeer = isInternalAirPlayPeer(socket.inetAddress, socket.localAddress)
+                        current.listenerIdentity?.let { owner ->
+                            current.listener.onTcpAccepted(AirPlayTcpAccepted(
+                                owner, internalPeer, acceptedAtNanos,
+                            ))
+                        }
+                        runCatching { current.listener.onDebugLog(
+                            "airplay TCP accepted family=${if (socket.inetAddress is Inet6Address) "IPv6" else "IPv4"}",
+                        ) }
+                        AirPlaySession(
+                            socket = socket,
+                            config = current.config,
+                            identity = current.identity,
+                            pairings = current.pairings,
+                            mfi = current.mfi,
+                            listener = object : AirPlaySessionListener by current.listener {
+                                override fun onSessionActive(session: AirPlaySession) {
+                                    if (current.listenerIdentity == null || !internalPeer) current.listener.onSessionActive(session)
+                                }
 
-                            override fun onSessionEnded(session: AirPlaySession) {
-                                removeSession(session)
-                                if (current.listenerIdentity == null || !internalPeer) current.listener.onSessionEnded(session)
-                            }
-                        },
-                        media = current.media,
-                    ).also(::addSession)
+                                override fun onSessionEnded(session: AirPlaySession) {
+                                    removeSession(session)
+                                    if (current.listenerIdentity == null || !internalPeer) current.listener.onSessionEnded(session)
+                                }
+                            },
+                            media = current.media,
+                        ).also(::addSession)
+                    }
                 }
-                session.start()
+                session?.start()
             }
         } catch (error: IOException) {
             if (active.get()) {
@@ -299,6 +314,8 @@ class CarPlayWirelessService : Service() {
 
     companion object {
         private const val TAG = "xcertplay-wireless"
+        internal const val MAX_CONCURRENT_SESSIONS = 4
+        private const val HANDSHAKE_TIMEOUT_MILLIS = 15_000
         const val ACTION_REMOTE_MESSENGER = "com.android.systemui.carplay.WIRELESS_REMOTE_MESSENGER"
         const val MSG_PING = 1
         const val MSG_PONG = 2

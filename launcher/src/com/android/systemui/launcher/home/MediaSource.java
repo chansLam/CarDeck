@@ -31,8 +31,7 @@ import android.util.Log;
 
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Executor;
 
 /**
  * Multi-source now-playing feed for the 媒体 card (verified against S311 firmware).
@@ -230,15 +229,17 @@ final class MediaSource {
     }
 
     private final Context mContext;
-    private final Listener mListener;
+    private volatile Listener mListener;
     private final Handler mMain = new Handler(Looper.getMainLooper());
     private final Object mStateLock = new Object();
-    private Handler mWorker;
+    private volatile Handler mWorker;
     private HandlerThread mThread;
-    private ExecutorService mCoverExecutor;
+    private final Executor mCoverExecutor =
+            com.android.systemui.perf.CarDeckBgPool.newSerialExecutor();
     private ContentObserver mObserver;
     private BroadcastReceiver mBroadcastReceiver;
     private volatile boolean mRunning;
+    private volatile boolean mPaused;
 
     // -- Source arbitration state --
     private IBinder mSourceBinder;
@@ -251,6 +252,7 @@ final class MediaSource {
     private boolean mWtBound;
     private ServiceConnection mWtConn;
     private IBinder mWtExpansion;
+    private IBinder.DeathRecipient mWtDeath;
     private Binder mWtMediaCb;
     private Binder mWtStateCb;
     private Binder mWtProgressCb;
@@ -270,6 +272,7 @@ final class MediaSource {
 
     // -- coagent.bluetooth state --
     private IBinder mBtBinder;
+    private IBinder.DeathRecipient mBtDeath;
     private Binder mBtCallback;
     private boolean mBtRegistered;
     private long mNextBtConnectAt;
@@ -284,6 +287,7 @@ final class MediaSource {
 
     // -- coagent.radio state --
     private IBinder mRadioBinder;
+    private IBinder.DeathRecipient mRadioDeath;
     private Binder mRadioCallback;
     private boolean mRadioRegistered;
     private long mNextRadioConnectAt;
@@ -293,7 +297,9 @@ final class MediaSource {
     // -- Legacy channels --
     private IBinder mHost;
     private IBinder mPlayback;
+    private IBinder.DeathRecipient mFactoryDeath;
     private IBinder mIncall;
+    private IBinder.DeathRecipient mIncallDeath;
     private Binder mIncallListener;
     private boolean mIncallRegistered;
     private boolean mIncallHasData;
@@ -331,7 +337,8 @@ final class MediaSource {
     };
 
     MediaSource(Context context, Listener listener) {
-        mContext = context;
+        mContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
         mListener = listener;
     }
 
@@ -344,7 +351,6 @@ final class MediaSource {
         mThread = new HandlerThread("cardeck-media", android.os.Process.THREAD_PRIORITY_BACKGROUND);
         mThread.start();
         mWorker = new Handler(mThread.getLooper());
-        mCoverExecutor = Executors.newSingleThreadExecutor();
         mObserver = new ContentObserver(mWorker) {
             @Override
             public void onChange(boolean selfChange) {
@@ -420,11 +426,27 @@ final class MediaSource {
         mWorker.post(mTick);
     }
 
+    void setPaused(boolean paused) {
+        if (mPaused == paused) {
+            return;
+        }
+        mPaused = paused;
+        Handler worker = mWorker;
+        if (worker == null || !mRunning) {
+            return;
+        }
+        worker.removeCallbacks(mTick);
+        if (!paused) {
+            worker.post(mTick);
+        }
+    }
+
     void stop() {
         if (!mRunning) {
             return;
         }
         mRunning = false;
+        mListener = null;
         com.android.systemui.core.perf.MainThreadAndObservers
                 .unregisterObserverSafe(mContext, mObserver);
         if (mBroadcastReceiver != null) {
@@ -432,13 +454,10 @@ final class MediaSource {
                     .unregisterReceiverSafe(mContext, mBroadcastReceiver);
             mBroadcastReceiver = null;
         }
-        final ExecutorService coverExec = mCoverExecutor;
-        mCoverExecutor = null;
-        if (coverExec != null) {
-            coverExec.shutdownNow();
-        }
         final HandlerThread thread = mThread;
         final Handler worker = mWorker;
+        mWorker = null;
+        mThread = null;
         if (worker != null) {
             worker.removeCallbacksAndMessages(null);
             worker.post(new Runnable() {
@@ -448,14 +467,35 @@ final class MediaSource {
                     unregisterBtLocked();
                     unregisterRadioLocked();
                     unregisterIncallLocked();
+                    unlinkFactoryLocked();
                     if (thread != null) {
                         thread.quit();
                     }
                 }
             });
+        } else if (thread != null) {
+            thread.quit();
         }
-        mWorker = null;
-        mThread = null;
+    }
+
+    private void unlinkFactoryLocked() {
+        if (mFactoryDeath != null) {
+            if (mHost != null) {
+                try {
+                    mHost.unlinkToDeath(mFactoryDeath, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (mPlayback != null) {
+                try {
+                    mPlayback.unlinkToDeath(mFactoryDeath, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+            mFactoryDeath = null;
+        }
+        mHost = null;
+        mPlayback = null;
     }
 
     // ------------------------------------------------------------------ actions
@@ -477,7 +517,7 @@ final class MediaSource {
                     callIncallVoid(TX_INCALL_PLAY_OR_PAUSE);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callVoid(playing ? TX_PAUSE : TX_PLAY);
-                } else if (origin == ORIGIN_SESSION && Build.VERSION.SDK_INT >= 21) {
+                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
                     SessionApi.playPause(mContext, playing);
                 } else if (origin == ORIGIN_BROADCAST) {
                     // Never hijack real playback into Settings.System demo playlist.
@@ -515,7 +555,7 @@ final class MediaSource {
                     callIncallVoid(forward ? TX_INCALL_NEXT : TX_INCALL_PREV);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callVoid(forward ? TX_NEXT : TX_PREV);
-                } else if (origin == ORIGIN_SESSION && Build.VERSION.SDK_INT >= 21) {
+                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
                     SessionApi.skip(mContext, forward);
                 } else if (origin == ORIGIN_BROADCAST || hasAnyRealChannel()) {
                     dispatchFallbackSkip(forward);
@@ -554,7 +594,7 @@ final class MediaSource {
                     Diag.data(mContext, "MEDIA.incall", "seek ignored ms=" + ms);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callSeek(ms);
-                } else if (origin == ORIGIN_SESSION && Build.VERSION.SDK_INT >= 21) {
+                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
                     SessionApi.seek(mContext, ms);
                 } else if (origin == ORIGIN_SIM && !hasAnyRealChannel()) {
                     Settings.System.putString(mContext.getContentResolver(), KEY_SIM_POS,
@@ -623,7 +663,7 @@ final class MediaSource {
 
     private void repollSoon() {
         Handler worker = mWorker;
-        if (worker != null) {
+        if (worker != null && !mPaused) {
             worker.removeCallbacks(mTick);
             worker.postDelayed(mTick, 300);
         }
@@ -632,7 +672,7 @@ final class MediaSource {
     // ------------------------------------------------------------------ worker thread arbitration
 
     private void refreshLocked() {
-        if (!mRunning) {
+        if (!mRunning || mPaused) {
             return;
         }
         Handler worker = mWorker;
@@ -656,7 +696,7 @@ final class MediaSource {
         Snapshot incall = readIncall();
         Snapshot factory = mPlayback != null && mPlayback.isBinderAlive() ? readFactory() : null;
         Snapshot bcast = readBroadcast();
-        Snapshot session = Build.VERSION.SDK_INT >= 21 ? SessionApi.read(mContext) : null;
+        Snapshot session = com.android.systemui.PlatformSdk.get() >= 21 ? SessionApi.read(mContext) : null;
 
         // 3. Arbitrate using coagent.source first, then playing state, then track availability.
         Snapshot chosen = selectSnapshot(mCurrentSource, wt, bt, radio, incall, factory, bcast, session);
@@ -680,8 +720,10 @@ final class MediaSource {
 
         mLast = chosen;
         publish(chosen);
-        boolean polled = hasAnyRealChannel() || Build.VERSION.SDK_INT >= 21;
-        worker.postDelayed(mTick, polled ? POLL_MS : RETRY_MS);
+        boolean polled = hasAnyRealChannel() || com.android.systemui.PlatformSdk.get() >= 21;
+        if (mRunning && !mPaused) {
+            worker.postDelayed(mTick, polled ? POLL_MS : RETRY_MS);
+        }
     }
 
     /**
@@ -893,13 +935,14 @@ final class MediaSource {
         }
         mWtExpansion = expansion;
         try {
-            expansion.linkToDeath(new IBinder.DeathRecipient() {
+            IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
                     post(new Runnable() {
                         @Override
                         public void run() {
                             mWtExpansion = null;
+                            mWtDeath = null;
                             mWtCallbacksRegistered = false;
                             mWtBound = false;
                             mNextWtBindAt = SystemClock.elapsedRealtime() + 3000L;
@@ -908,7 +951,9 @@ final class MediaSource {
                         }
                     });
                 }
-            }, 0);
+            };
+            expansion.linkToDeath(death, 0);
+            mWtDeath = death;
         } catch (Throwable ignored) {
             // best effort
         }
@@ -931,6 +976,13 @@ final class MediaSource {
     private void unbindWtMusicLocked() {
         IBinder expansion = mWtExpansion;
         mWtExpansion = null;
+        if (expansion != null && mWtDeath != null) {
+            try {
+                expansion.unlinkToDeath(mWtDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mWtDeath = null;
         if (expansion != null && mWtCallbacksRegistered) {
             if (mWtMediaCb != null) {
                 callWtRegister(expansion, TX_WT_UNREG_MEDIA, mWtMediaCb);
@@ -1259,12 +1311,11 @@ final class MediaSource {
     }
 
     private void fetchCoverAsync(final String url) {
-        ExecutorService exec = mCoverExecutor;
-        if (exec == null || exec.isShutdown() || url == null || url.length() == 0) {
+        if (!mRunning || url == null || url.length() == 0) {
             return;
         }
         try {
-            exec.execute(new Runnable() {
+            mCoverExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
                     if (!mRunning) {
@@ -1411,13 +1462,14 @@ final class MediaSource {
             mBtBinder = bt;
             mBtRegistered = true;
             try {
-                bt.linkToDeath(new IBinder.DeathRecipient() {
+                IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                     @Override
                     public void binderDied() {
                         post(new Runnable() {
                             @Override
                             public void run() {
                                 mBtBinder = null;
+                                mBtDeath = null;
                                 mBtRegistered = false;
                                 synchronized (mStateLock) {
                                     mBtConnected = false;
@@ -1430,7 +1482,9 @@ final class MediaSource {
                             }
                         });
                     }
-                }, 0);
+                };
+                bt.linkToDeath(death, 0);
+                mBtDeath = death;
             } catch (Throwable ignored) {
                 // best effort
             }
@@ -1450,6 +1504,13 @@ final class MediaSource {
         IBinder bt = mBtBinder;
         Binder cb = mBtCallback;
         mBtBinder = null;
+        if (bt != null && mBtDeath != null) {
+            try {
+                bt.unlinkToDeath(mBtDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mBtDeath = null;
         if (bt != null && cb != null && mBtRegistered) {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -1687,13 +1748,14 @@ final class MediaSource {
             mRadioBinder = radio;
             mRadioRegistered = true;
             try {
-                radio.linkToDeath(new IBinder.DeathRecipient() {
+                IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                     @Override
                     public void binderDied() {
                         post(new Runnable() {
                             @Override
                             public void run() {
                                 mRadioBinder = null;
+                                mRadioDeath = null;
                                 mRadioRegistered = false;
                                 synchronized (mStateLock) {
                                     mRadioInfo = null;
@@ -1703,7 +1765,9 @@ final class MediaSource {
                             }
                         });
                     }
-                }, 0);
+                };
+                radio.linkToDeath(death, 0);
+                mRadioDeath = death;
             } catch (Throwable ignored) {
                 // best effort
             }
@@ -1723,6 +1787,13 @@ final class MediaSource {
         IBinder radio = mRadioBinder;
         Binder cb = mRadioCallback;
         mRadioBinder = null;
+        if (radio != null && mRadioDeath != null) {
+            try {
+                radio.unlinkToDeath(mRadioDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mRadioDeath = null;
         if (radio != null && cb != null && mRadioRegistered) {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -1973,6 +2044,7 @@ final class MediaSource {
             };
             host.linkToDeath(death, 0);
             client.linkToDeath(death, 0);
+            mFactoryDeath = death;
         } catch (Throwable t) {
             Log.w(TAG, "linkToDeath failed: " + t);
             diagSvc("linkToDeath failed: " + t.getClass().getSimpleName());
@@ -2012,13 +2084,14 @@ final class MediaSource {
             data.writeStrongBinder(incallListener());
             binder.transact(TX_INCALL_ADD_DATA_LISTENER, data, reply, 0);
             reply.readException();
-            binder.linkToDeath(new IBinder.DeathRecipient() {
+            IBinder.DeathRecipient incallDeath = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
                     post(new Runnable() {
                         @Override
                         public void run() {
                             mIncall = null;
+                            mIncallDeath = null;
                             mIncallRegistered = false;
                             synchronized (mStateLock) {
                                 mIncallHasData = false;
@@ -2031,7 +2104,9 @@ final class MediaSource {
                         }
                     });
                 }
-            }, 0);
+            };
+            binder.linkToDeath(incallDeath, 0);
+            mIncallDeath = incallDeath;
             mIncall = binder;
             mIncallRegistered = true;
             mIncallReason = "registered, waiting MusicData";
@@ -2386,6 +2461,13 @@ final class MediaSource {
         IBinder binder = mIncall;
         Binder listener = mIncallListener;
         mIncall = null;
+        if (binder != null && mIncallDeath != null) {
+            try {
+                binder.unlinkToDeath(mIncallDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mIncallDeath = null;
         if (binder == null || listener == null || !mIncallRegistered) {
             return;
         }
@@ -2448,8 +2530,9 @@ final class MediaSource {
         mMain.post(new Runnable() {
             @Override
             public void run() {
-                if (mRunning) {
-                    mListener.onMediaSnapshot(snapshot);
+                Listener listener = mListener;
+                if (mRunning && listener != null) {
+                    listener.onMediaSnapshot(snapshot);
                 }
             }
         });
@@ -2478,7 +2561,7 @@ final class MediaSource {
 
     // ------------------------------------------------------------------ API 21+ fallback
 
-    /** Loaded only when {@code SDK_INT >= 21}; Dalvik never resolves it on the API 19 target. */
+    /** Loaded only when {@link com.android.systemui.PlatformSdk} is at least 21. */
     @TargetApi(21)
     private static final class SessionApi {
 

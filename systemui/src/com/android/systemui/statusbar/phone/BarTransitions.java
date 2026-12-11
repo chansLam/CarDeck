@@ -1,5 +1,6 @@
 package com.android.systemui.statusbar.phone;
 
+import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
@@ -48,7 +49,7 @@ public class BarTransitions {
             mBackground.setColor(target);
             return;
         }
-        mAnimator = ValueAnimator.ofInt(mBackground.getColor(), target);
+        mAnimator = ValueAnimator.ofObject(new ArgbEvaluator(), mBackground.getColor(), target);
         mAnimator.setDuration(250);
         mAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override

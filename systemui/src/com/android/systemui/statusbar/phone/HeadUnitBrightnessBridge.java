@@ -78,6 +78,7 @@ public final class HeadUnitBrightnessBridge {
     }
 
     private static HeadUnitBrightnessBridge sInstance;
+    private static final Object POWER_REFLECT_LOCK = new Object();
     private static volatile Method sPowerAsInterface;
     private static volatile Method sPowerSetTempOverride;
     private static volatile boolean sPowerReflectionTried;
@@ -157,7 +158,7 @@ public final class HeadUnitBrightnessBridge {
         if (listener == null || !mListeners.addIfAbsent(listener)) {
             return;
         }
-        CarDeckBgPool.execute(new Runnable() {
+        mAsyncExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 registerCallbackIfNeeded();
@@ -171,7 +172,7 @@ public final class HeadUnitBrightnessBridge {
         }
         mListeners.remove(listener);
         if (mListeners.isEmpty()) {
-            CarDeckBgPool.execute(new Runnable() {
+            mAsyncExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
                     unregisterCallback();
@@ -236,6 +237,9 @@ public final class HeadUnitBrightnessBridge {
     }
 
     private void unregisterCallback() {
+        if (!mListeners.isEmpty()) {
+            return;
+        }
         IBinder service = mCallbackService;
         if (service == null || mCallback == null) {
             return;
@@ -454,23 +458,34 @@ public final class HeadUnitBrightnessBridge {
                 return;
             }
             if (!sPowerReflectionTried) {
-                sPowerReflectionTried = true;
-                Class<?> stub = Class.forName("android.os.IPowerManager$Stub");
-                sPowerAsInterface = stub.getMethod("asInterface", IBinder.class);
-                Object pmInit = sPowerAsInterface.invoke(null, pmBinder);
-                if (pmInit != null) {
-                    sPowerSetTempOverride = pmInit.getClass()
-                            .getMethod("setTemporaryScreenBrightnessSettingOverride", int.class);
-                    sPowerSetTempOverride.invoke(pmInit, sysValue);
+                synchronized (POWER_REFLECT_LOCK) {
+                    if (!sPowerReflectionTried) {
+                        Method resolvedAs = null;
+                        Method resolvedSet = null;
+                        try {
+                            Class<?> stub = Class.forName("android.os.IPowerManager$Stub");
+                            resolvedAs = stub.getMethod("asInterface", IBinder.class);
+                            Object pmInit = resolvedAs.invoke(null, pmBinder);
+                            if (pmInit != null) {
+                                resolvedSet = pmInit.getClass().getMethod(
+                                        "setTemporaryScreenBrightnessSettingOverride", int.class);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        sPowerAsInterface = resolvedAs;
+                        sPowerSetTempOverride = resolvedSet;
+                        sPowerReflectionTried = true;
+                    }
                 }
+            }
+            Method asInterface = sPowerAsInterface;
+            Method setTempOverride = sPowerSetTempOverride;
+            if (asInterface == null || setTempOverride == null) {
                 return;
             }
-            if (sPowerAsInterface == null || sPowerSetTempOverride == null) {
-                return;
-            }
-            Object pm = sPowerAsInterface.invoke(null, pmBinder);
+            Object pm = asInterface.invoke(null, pmBinder);
             if (pm != null) {
-                sPowerSetTempOverride.invoke(pm, sysValue);
+                setTempOverride.invoke(pm, sysValue);
             }
         } catch (Throwable ignored) {
             // Best-effort fallback on stock Android ROMs without coagent.settings.

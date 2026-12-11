@@ -29,6 +29,7 @@ internal class BufferedAudioStream(
     private val nanoTime: () -> Long = System::nanoTime,
     private val expectedPeer: InetAddress = InetAddress.getLoopbackAddress(),
     private val onData: () -> Unit = {},
+    private val bindReference: InetAddress? = null,
 ) : Closeable {
     internal class Frame(val sequence: Int, val timestamp: Long, val rtp: ByteArray)
 
@@ -36,10 +37,13 @@ internal class BufferedAudioStream(
     private val closed = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
     private var cleanupStarted = false // guarded by lock; permits reentrant close without recursion
+    private var cleanupThread: Thread? = null // guarded by lock
+    private var deliveringThread: Thread? = null // guarded by lock; allows sink delivery outside lock
+    private var controlWaiters = 0 // guarded by lock; prioritizes waiting pause/flush/close over next feed
     @Volatile internal var outputCleanupComplete = false
         private set
-    private val server = ServerSocket(0)
-    private val boundPort = server.localPort
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var boundPort = 0
     @Volatile private var client: Socket? = null
     private val lock = Object()
     private val queue = ArrayDeque<Frame>()
@@ -63,21 +67,32 @@ internal class BufferedAudioStream(
     val port: Int get() = boundPort
 
     fun start() {
-        if (closed.get() || !started.compareAndSet(false, true)) return
-        Thread({ receive() }, "airplay-buffered-rx").apply { isDaemon = true; start() }
+        val bound: ServerSocket
+        synchronized(lock) {
+            if (closed.get() || !started.compareAndSet(false, true)) return
+            bound = try {
+                AirPlaySocketBinder.server(bindReference ?: expectedPeer, "AirPlay buffered audio")
+            } catch (error: Exception) {
+                started.set(false)
+                throw error
+            }
+            server = bound
+            boundPort = bound.localPort
+        }
+        Thread({ receive(bound) }, "airplay-buffered-rx").apply { isDaemon = true; start() }
         Thread({ feed() }, "airplay-buffered-feed").apply { isDaemon = true; start() }
     }
 
     private var bodyBuffer = ByteArray(2048)
     private val openNonce = ByteArray(12)
 
-    private fun receive() {
+    private fun receive(boundServer: ServerSocket) {
         var accepted: Socket? = null
         try {
-            val socket = acceptPeer() ?: return
+            val socket = acceptPeer(boundServer) ?: return
             accepted = socket
             // One stream has one TCP sender. Release the listening socket after ownership is set.
-            server.close()
+            runCatching { boundServer.close() }
             log("Buffered audio: connected")
             val input = DataInputStream(socket.getInputStream().buffered())
             var failures = 0
@@ -144,9 +159,9 @@ internal class BufferedAudioStream(
         }
     }
 
-    private fun acceptPeer(): Socket? {
+    private fun acceptPeer(boundServer: ServerSocket): Socket? {
         while (!closed.get()) {
-            val socket = server.accept()
+            val socket = boundServer.accept()
             val accepted = synchronized(lock) {
                 if (closed.get()) {
                     runCatching { socket.close() }
@@ -170,29 +185,54 @@ internal class BufferedAudioStream(
     private fun feed() {
         try {
             while (!closed.get()) {
+                var frame: Frame? = null
+                var generation = 0L
+                var needStart = false
                 synchronized(lock) {
                     if (closed.get()) return
                     retireFedLocked()
-                    if (rate == 0 || queue.isEmpty() || leadMillisLocked() >= LEAD_MILLIS) {
+                    if (controlWaiters > 0 || rate == 0 || queue.isEmpty() || leadMillisLocked() >= LEAD_MILLIS) {
                         lock.wait(FEED_POLL_MILLIS)
                     } else {
-                        queue.pollFirst()?.also { frame ->
-                            fed.addLast(frame)
-                            val generation = outputGeneration
+                        val next = queue.pollFirst()
+                        if (next != null) {
+                            fed.addLast(next)
+                            generation = outputGeneration
                             if (feedStartTimestamp == null) {
-                                feedStartTimestamp = frame.timestamp
+                                feedStartTimestamp = next.timestamp
                                 feedStartNs = nanoTime()
                                 fedSamples = 0
-                                sink.onAudioStarted(id, format, frame.timestamp.toInt())
+                                needStart = true
                             }
-                            // A sink may synchronously report state back to its owner. Respect a
-                            // reentrant pause/flush/close just as a control call on another thread.
-                            if (closed.get() || rate == 0 || generation != outputGeneration) return@synchronized
-                            fedSamples += SAMPLES_PER_FRAME
-                            // The same lock orders every sink callback against pause/flush/close.
-                            // Otherwise a stale RTP callback can recreate a renderer after stop.
-                            sink.onAudioRtp(id, format, frame.rtp, frame.timestamp.toInt())
+                            deliveringThread = Thread.currentThread()
+                            frame = next
                         }
+                    }
+                }
+                val delivery = frame ?: continue
+                try {
+                    if (needStart) {
+                        sink.onAudioStarted(id, format, delivery.timestamp.toInt())
+                    }
+                    // A sink may synchronously report state back to its owner. Respect a
+                    // reentrant pause/flush/close just as a control call on another thread.
+                    val deliverRtp = synchronized(lock) {
+                        if (closed.get() || rate == 0 || generation != outputGeneration) {
+                            false
+                        } else {
+                            fedSamples += SAMPLES_PER_FRAME
+                            true
+                        }
+                    }
+                    if (deliverRtp) {
+                        // Run blocking sink delivery outside [lock]; control calls wait on
+                        // deliveringThread so ordering against pause/flush/close is preserved.
+                        sink.onAudioRtp(id, format, delivery.rtp, delivery.timestamp.toInt())
+                    }
+                } finally {
+                    synchronized(lock) {
+                        deliveringThread = null
+                        lock.notifyAll()
                     }
                 }
             }
@@ -203,6 +243,25 @@ internal class BufferedAudioStream(
         } catch (error: Exception) {
             if (!closed.get()) AppLog.w(TAG, "buffered audio feed failed", error)
             close()
+        }
+    }
+
+    private fun awaitDeliveryLocked() {
+        val current = Thread.currentThread()
+        if (deliveringThread == null || deliveringThread === current) return
+        controlWaiters++
+        try {
+            while (deliveringThread != null && deliveringThread !== current) {
+                try {
+                    lock.wait()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        } finally {
+            controlWaiters--
+            if (controlWaiters == 0) lock.notifyAll()
         }
     }
 
@@ -217,6 +276,7 @@ internal class BufferedAudioStream(
      * [START_LATENCY_MILLIS] from [nowNtp]; rate 0 pauses where playback is. Returns the new anchor.
      */
     fun setRate(rtpTime: Long?, newRate: Int, nowNtp: BigInteger): Map<String, Any?>? = synchronized(lock) {
+        awaitDeliveryLocked()
         if (closed.get()) return@synchronized null
         if (newRate > 0) {
             val start = rtpTime ?: positionLocked() ?: queue.peekFirst()?.timestamp
@@ -242,6 +302,7 @@ internal class BufferedAudioStream(
 
     /** FLUSHBUFFERED: drop what was sent before [untilTimestamp] and restart the output there. */
     fun flush(untilTimestamp: Long?) = synchronized(lock) {
+        awaitDeliveryLocked()
         if (closed.get()) return@synchronized
         restoreFedLocked()
         if (untilTimestamp != null) dropBeforeLocked(untilTimestamp)
@@ -316,13 +377,27 @@ internal class BufferedAudioStream(
 
     override fun close() {
         closed.set(true)
-        runCatching { server.close() }
+        runCatching { server?.close() }
         synchronized(lock) {
+            awaitDeliveryLocked()
             // A second external closer must wait for the first one's sink cleanup, rather
             // than return just because closed was set while a delivery callback was active.
-            if (cleanupStarted) return
+            if (cleanupStarted) {
+                while (!outputCleanupComplete && Thread.currentThread() !== cleanupThread) {
+                    try {
+                        lock.wait()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                return
+            }
             cleanupStarted = true
+            cleanupThread = Thread.currentThread()
             try {
+                runCatching { server?.close() }
+                server = null
                 runCatching { client?.close() }
                 client = null
                 queue.forEach { AudioPacketBuffers.give(it.rtp) }
@@ -333,6 +408,7 @@ internal class BufferedAudioStream(
                 rate = 0
                 restartOutputLocked()
             } finally {
+                cleanupThread = null
                 outputCleanupComplete = true
                 lock.notifyAll()
             }

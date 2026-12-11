@@ -5,6 +5,7 @@ import android.os.IBinder;
 import android.util.Log;
 
 import java.lang.reflect.Method;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Reflective facade over the hidden {@code IStatusBarService} (binder "statusbar")
@@ -20,9 +21,17 @@ public final class StatusBarBridge {
     private static final String SERVICE_NAME = "statusbar";
     private static final String STUB_CLASS = "com.android.internal.statusbar.IStatusBarService$Stub";
 
-    private static Object sService;
-    private static Object sManager;
-    private static boolean sServiceResolved;
+    private static final Object LOCK = new Object();
+    private static volatile IBinder sServiceBinder;
+    private static volatile Object sService;
+    private static volatile Object sManager;
+    private static volatile Method sAsInterfaceMethod;
+    private static volatile boolean sAsInterfaceResolved;
+    private static volatile Method sDisableMethod;
+    private static final ConcurrentHashMap<String, Method> sServiceMethods =
+            new ConcurrentHashMap<String, Method>();
+    private static final ConcurrentHashMap<String, Method> sManagerMethods =
+            new ConcurrentHashMap<String, Method>();
 
     private StatusBarBridge() {}
 
@@ -31,34 +40,64 @@ public final class StatusBarBridge {
         if (sManager != null || context == null) {
             return;
         }
-        try {
-            sManager = context.getSystemService("statusbar");
-        } catch (Throwable t) {
-            Log.w(TAG, "getSystemService(statusbar) failed: " + t);
+        synchronized (LOCK) {
+            if (sManager != null) {
+                return;
+            }
+            try {
+                sManager = context.getSystemService("statusbar");
+            } catch (Throwable t) {
+                Log.w(TAG, "getSystemService(statusbar) failed: " + t);
+            }
         }
     }
 
     // ---------------------------------------------------------------- IStatusBarService
 
     private static Object service() {
-        if (sServiceResolved) {
-            return sService;
+        IBinder cachedBinder = sServiceBinder;
+        Object cachedSvc = sService;
+        if (cachedSvc != null && cachedBinder != null && cachedBinder.isBinderAlive()) {
+            return cachedSvc;
         }
-        sServiceResolved = true;
-        try {
-            IBinder binder = ServiceBridge.getService(SERVICE_NAME);
-            if (binder == null) {
-                Log.w(TAG, "statusbar service not registered");
+        synchronized (LOCK) {
+            cachedBinder = sServiceBinder;
+            cachedSvc = sService;
+            if (cachedSvc != null && cachedBinder != null && cachedBinder.isBinderAlive()) {
+                return cachedSvc;
+            }
+            if (!sAsInterfaceResolved) {
+                Method resolved = null;
+                try {
+                    Class<?> stub = Class.forName(STUB_CLASS);
+                    resolved = stub.getMethod("asInterface", IBinder.class);
+                } catch (Throwable t) {
+                    Log.w(TAG, "IStatusBarService$Stub unavailable: " + t);
+                }
+                sAsInterfaceMethod = resolved;
+                sAsInterfaceResolved = true;
+            }
+            Method asInterface = sAsInterfaceMethod;
+            if (asInterface == null) {
                 return null;
             }
-            Class<?> stub = Class.forName(STUB_CLASS);
-            Method asInterface = stub.getMethod("asInterface", IBinder.class);
-            sService = asInterface.invoke(null, binder);
-        } catch (Throwable t) {
-            Log.w(TAG, "IStatusBarService unavailable: " + t);
-            sService = null;
+            try {
+                IBinder binder = ServiceBridge.getService(SERVICE_NAME);
+                if (binder == null) {
+                    Log.w(TAG, "statusbar service not registered");
+                    return null;
+                }
+                Object svc = asInterface.invoke(null, binder);
+                if (svc != null) {
+                    sServiceBinder = binder;
+                    sService = svc;
+                }
+                return svc;
+            } catch (Throwable t) {
+                Log.w(TAG, "IStatusBarService unavailable: " + t);
+                return null;
+            }
         }
-        return sService;
     }
 
     public static boolean isServiceAvailable() {
@@ -71,7 +110,11 @@ public final class StatusBarBridge {
             return false;
         }
         try {
-            Method m = svc.getClass().getMethod(method);
+            Method m = sServiceMethods.get(method);
+            if (m == null) {
+                m = svc.getClass().getMethod(method);
+                sServiceMethods.put(method, m);
+            }
             m.invoke(svc);
             return true;
         } catch (Throwable t) {
@@ -98,7 +141,11 @@ public final class StatusBarBridge {
             return false;
         }
         try {
-            Method m = svc.getClass().getMethod("disable", int.class, IBinder.class, String.class);
+            Method m = sDisableMethod;
+            if (m == null) {
+                m = svc.getClass().getMethod("disable", int.class, IBinder.class, String.class);
+                sDisableMethod = m;
+            }
             m.invoke(svc, what, token, pkg);
             return true;
         } catch (Throwable t) {
@@ -110,12 +157,17 @@ public final class StatusBarBridge {
     // ---------------------------------------------------------------- StatusBarManager
 
     private static boolean managerCall(String name) {
-        if (sManager == null) {
+        Object mgr = sManager;
+        if (mgr == null) {
             return false;
         }
         try {
-            Method m = sManager.getClass().getMethod(name);
-            m.invoke(sManager);
+            Method m = sManagerMethods.get(name);
+            if (m == null) {
+                m = mgr.getClass().getMethod(name);
+                sManagerMethods.put(name, m);
+            }
+            m.invoke(mgr);
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "StatusBarManager." + name + " failed: " + t);

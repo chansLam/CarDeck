@@ -100,9 +100,14 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     private boolean mFirstFramePainted;
     private boolean mResumed;
     private ContentObserver mRailObserver;
+    private ContentObserver mIndicatorObserver;
     private ContentObserver mDesktopSettingsObserver;
     private BroadcastReceiver mRailReceiver;
+    private BroadcastReceiver mPackageReceiver;
+    /** Set when the tile list must be rebuilt as soon as HOME comes back (installer/removal). */
+    private boolean mForceRefreshOnResume;
     private Boolean mLastRailEnabled;
+    private Boolean mLastOemReserve;
     private String mLastAppearanceKey = "";
     private String mLastThemeKey = "";
     private int mLoadGeneration;
@@ -129,6 +134,10 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             applyGridSettingsIfChanged(true);
         }
     };
+    /** Debounce for package broadcasts: one installer pass fires several of them. */
+    private static final long PACKAGE_REFRESH_DELAY_MS = 220L;
+    private Runnable mPackageRefresh;
+    private int mPackageRefreshAttempts;
 
     private final int mPullZone;
     private final int mPullSlop;
@@ -314,13 +323,19 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         if (mRail == null || mPager == null || mIndicator == null) {
             return;
         }
-        boolean railOn = isNavRailEnabled();
-        boolean changed = mLastRailEnabled == null || mLastRailEnabled.booleanValue() != railOn;
+        boolean launcherOnlyReserve = !com.android.systemui.BuildConfig.HAS_SYSTEMUI
+                && LauncherOnlyChrome.reserveOemNav(getContext());
+        boolean railOn = !launcherOnlyReserve && isNavRailEnabled();
+        boolean changed = mLastRailEnabled == null || mLastRailEnabled.booleanValue() != railOn
+                || mLastOemReserve == null || mLastOemReserve.booleanValue() != launcherOnlyReserve;
         mLastRailEnabled = railOn;
+        mLastOemReserve = launcherOnlyReserve;
 
-        int contentLeft = resolveContentLeftPx(railOn);
+        int contentLeft = launcherOnlyReserve
+                ? LauncherOnlyChrome.OEM_NAV_PX
+                : resolveContentLeftPx(railOn);
         int totalW = getWidth() > 0 ? getWidth() : resolveTotalDisplayWidth();
-        int contentWidth = resolveContentWidthPx(totalW, railOn);
+        int contentWidth = Math.max(320, (totalW > 0 ? totalW : DISPLAY_WIDTH_PX) - contentLeft);
 
         mRail.setVisibility(railOn ? VISIBLE : GONE);
         updateLeftMargin(mPager, contentLeft);
@@ -409,13 +424,20 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         String previousThemeKey = mLastThemeKey;
         mLastThemeKey = themeKey;
         if (previousThemeKey.length() > 0 && !previousThemeKey.equals(themeKey)) {
-            boolean themeChanged = !previousThemeKey.startsWith(p.themeId + "|"
+            final boolean themeChanged = !previousThemeKey.startsWith(p.themeId + "|"
                     + (p.night ? 'N' : 'D'));
-            if (themeChanged) {
-                AppCatalog.invalidateDiskCache(ctx, "theme-change");
-                WarmCache.invalidateMetrics(ctx, "theme-change");
-            }
-            WarmCache.invalidateWallpaper(ctx, "theme-change");
+            final Context appCtx = ctx.getApplicationContext() != null
+                    ? ctx.getApplicationContext() : ctx;
+            CarDeckBgPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (themeChanged) {
+                        AppCatalog.invalidateDiskCache(appCtx, "theme-change");
+                        WarmCache.invalidateMetrics(appCtx, "theme-change");
+                    }
+                    WarmCache.invalidateWallpaper(appCtx, "theme-change");
+                }
+            });
         }
         mWallpaper.applyTheme(p);
         mIndicator.applyTheme(p);
@@ -463,6 +485,14 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         });
         mInitialLoadScheduled = true;
         postDelayed(mInitialAppsLoad, INITIAL_APPS_DELAY_MS);
+        mPager.setOnScrollActiveListener(new PagerView.OnScrollActiveListener() {
+            @Override
+            public void onScrollActiveChanged(boolean active) {
+                if (mWidgets != null) {
+                    mWidgets.setQuietWhileSwiping(active);
+                }
+            }
+        });
     }
 
     /** Rebuilds the app grid pages (page 1+) from {@link #mOrder}, preserving Page 0 widgets. */
@@ -703,7 +733,9 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     // ------------------------------------------------------------------ long-press menu
 
     private void showMenu(final CarApp entry, View cell) {
+        removeCallbacks(mMenuCleanup);
         dismissMenu();
+        removeCallbacks(mMenuCleanup);
         int[] cellLocation = new int[2];
         cell.getLocationInWindow(cellLocation);
         int[] selfLocation = new int[2];
@@ -747,17 +779,33 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     }
 
     private void dismissMenu() {
-        if (mMenu != null) {
-            mMenu.dismiss();
-            mMenu = null;
+        if (mMenu == null) {
+            return;
         }
+        mMenu.dismiss();
+        // The fade-out is cosmetic only: a full-screen scrim left attached swallows every later
+        // touch on the desktop (that is the "screen freezes after uninstalling" report), so the
+        // removal never waits on the animator, and it is retried once in case it was paused.
+        removeMenuView();
+        postDelayed(mMenuCleanup, 220L);
     }
 
-    private void removeMenuView() {
-        if (mMenu != null) {
-            removeView(mMenu);
-            mMenu = null;
+    private final Runnable mMenuCleanup = new Runnable() {
+        @Override
+        public void run() {
+            removeMenuView();
         }
+    };
+
+    private void removeMenuView() {
+        removeCallbacks(mMenuCleanup);
+        for (int i = getChildCount() - 1; i >= 0; i--) {
+            View child = getChildAt(i);
+            if (child instanceof AppMenuView) {
+                removeView(child);
+            }
+        }
+        mMenu = null;
     }
 
     private void pinToFront(CarApp entry) {
@@ -795,6 +843,9 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
 
     /** System-installer uninstall: no silent removal, the platform asks the user to confirm. */
     private void uninstall(String pkg, String label) {
+        // The installer takes over the screen; come back with a forced rescan so the removed icon
+        // cannot linger as a dead tile (tapping those used to do nothing at all).
+        mForceRefreshOnResume = true;
         try {
             Intent intent = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -803,6 +854,35 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         } catch (Throwable t) {
             Log.w(TAG, "uninstall failed for " + pkg + ": " + t);
         }
+    }
+
+    /** Hides a tile immediately when a package disappeared while HOME was in front. */
+    private void dropTilesForPackage(String pkg) {
+        boolean changed = false;
+        for (int i = mOrder.size() - 1; i >= 0; i--) {
+            CarApp app = mOrder.get(i);
+            if (app != null && pkg.equals(app.pkg)) {
+                mOrder.remove(i);
+                if (!mHidden.contains(app.id)) {
+                    mHidden.add(app.id);
+                }
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return;
+        }
+        mLoadGeneration++;
+        mLoadInFlight = false;
+        saveOrder();
+        saveHidden();
+        rebuildAppPages();
+        int page = mPager.getCurrentPage();
+        int maxPage = Math.max(0, mPager.getPageCount() - 1);
+        if (page > maxPage) {
+            mPager.smoothScrollToPage(maxPage);
+        }
+        Log.i(TAG, "package gone, tiles dropped " + pkg);
     }
 
     private boolean isInstalled(String pkg) {
@@ -833,8 +913,9 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w > 0 && w != oldw) {
-            boolean railOn = isNavRailEnabled();
-            mPager.setPageWidth(resolveContentWidthPx(w, railOn));
+            // Launcher-only builds reserve 144px for the factory rail even when our own rail
+            // is hidden. Reuse that policy instead of sizing the pager from the setting alone.
+            applyRailVisibility(false);
         }
     }
 
@@ -865,6 +946,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 CarDeckSettings.registerObserver(getContext(), KEY_NAV_RAIL, mRailObserver);
             } catch (Throwable t) {
                 Log.w(TAG, "register cardeck_nav_rail observer failed: " + t);
+                com.android.systemui.core.perf.MainThreadAndObservers
+                        .unregisterObserverSafe(getContext(), mRailObserver);
                 mRailObserver = null;
             }
         }
@@ -883,6 +966,51 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 mRailReceiver = null;
             }
         }
+        if (mIndicatorObserver == null) {
+            mIndicatorObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    applyPageIndicatorSetting();
+                }
+            };
+            try {
+                CarDeckSettings.registerObserver(getContext(),
+                        CarDeckSettings.KEY_PAGE_INDICATOR, mIndicatorObserver);
+            } catch (Throwable t) {
+                Log.w(TAG, "register page indicator observer failed: " + t);
+                com.android.systemui.core.perf.MainThreadAndObservers
+                        .unregisterObserverSafe(getContext(), mIndicatorObserver);
+                mIndicatorObserver = null;
+            }
+        }
+        if (mPackageReceiver == null) {
+            mPackageReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    String pkg = intent == null || intent.getData() == null
+                            ? null : intent.getData().getSchemeSpecificPart();
+                    String action = intent == null ? null : intent.getAction();
+                    if (pkg != null && Intent.ACTION_PACKAGE_REMOVED.equals(action)
+                            && !intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
+                        dropTilesForPackage(pkg);
+                    }
+                    schedulePackageRefresh();
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+            filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+            filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+            filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+            filter.addDataScheme("package");
+            try {
+                getContext().registerReceiver(mPackageReceiver, filter);
+            } catch (Throwable t) {
+                Log.w(TAG, "register package receiver failed: " + t);
+                mPackageReceiver = null;
+            }
+        }
+        applyPageIndicatorSetting();
         if (mFirstFramePainted && mDesktopSettingsObserver == null) {
             mDesktopSettingsObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
                 @Override
@@ -893,7 +1021,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 }
             };
             try {
-                android.content.ContentResolver cr = getContext().getContentResolver();
                 String[] keys = {
                         CarDeckSettings.KEY_GRID_COLS,
                         CarDeckSettings.KEY_GRID_ROWS,
@@ -911,6 +1038,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "register desktop settings observer failed: " + t);
+                com.android.systemui.core.perf.MainThreadAndObservers
+                        .unregisterObserverSafe(getContext(), mDesktopSettingsObserver);
                 mDesktopSettingsObserver = null;
             }
         }
@@ -924,6 +1053,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             try {
                 CarDeckSettings.registerObserver(getContext(), "cardeck_carplay_playing", mCarPlayPlayingObserver);
             } catch (Throwable ignored) {
+                com.android.systemui.core.perf.MainThreadAndObservers
+                        .unregisterObserverSafe(getContext(), mCarPlayPlayingObserver);
                 mCarPlayPlayingObserver = null;
             }
         }
@@ -954,6 +1085,53 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                     .unregisterReceiverSafe(getContext(), mRailReceiver);
             mRailReceiver = null;
         }
+        if (mPackageReceiver != null) {
+            com.android.systemui.core.perf.MainThreadAndObservers
+                    .unregisterReceiverSafe(getContext(), mPackageReceiver);
+            mPackageReceiver = null;
+        }
+        if (mIndicatorObserver != null) {
+            com.android.systemui.core.perf.MainThreadAndObservers
+                    .unregisterObserverSafe(getContext(), mIndicatorObserver);
+            mIndicatorObserver = null;
+        }
+        if (mPackageRefresh != null) {
+            removeCallbacks(mPackageRefresh);
+        }
+        removeCallbacks(mMenuCleanup);
+    }
+
+    /** Applies {@code cardeck_page_indicator} to the pager marker row. */
+    private void applyPageIndicatorSetting() {
+        if (mIndicator == null) {
+            return;
+        }
+        boolean on = CarDeckSettings.showPageIndicator(getContext());
+        if (mIndicator.isUserEnabled() != on) {
+            mIndicator.setUserEnabled(on);
+            Log.i(TAG, "page indicator " + (on ? "on" : "off"));
+        }
+    }
+
+    /** Coalesces the burst of package broadcasts an install/uninstall produces into one rescan. */
+    private void schedulePackageRefresh() {
+        if (mPackageRefresh == null) {
+            mPackageRefresh = new Runnable() {
+                @Override
+                public void run() {
+                    if (mLoadInFlight && mPackageRefreshAttempts < 5) {
+                        mPackageRefreshAttempts++;
+                        postDelayed(this, 200L);
+                        return;
+                    }
+                    mPackageRefreshAttempts = 0;
+                    mLastLoadCompleteMs = 0L;
+                    loadAppsAsync(true);
+                }
+            };
+        }
+        removeCallbacks(mPackageRefresh);
+        postDelayed(mPackageRefresh, PACKAGE_REFRESH_DELAY_MS);
     }
 
     /** Called by {@link com.android.systemui.launcher.HomeActivity} immediately after Frame 1 paints. */
@@ -1073,6 +1251,14 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
 
     /** Picks up installs/uninstalls made while the desktop was in the background. */
     private void refreshApps() {
+        if (mForceRefreshOnResume) {
+            mForceRefreshOnResume = false;
+            mLastLoadCompleteMs = 0L;
+            if (!mInitialLoadScheduled && !mLoadInFlight) {
+                loadAppsAsync(true);
+            }
+            return;
+        }
         if (mInitialLoadScheduled || mLoadInFlight) {
             return;
         }
@@ -1109,6 +1295,27 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         mResumeChromePending = false;
         if (mCluster != null) {
             mCluster.onPause();
+        }
+        if (mWidgets != null) {
+            mWidgets.onPause();
+        }
+    }
+
+    /** Releases wallpaper bitmaps and desktop watchers when the hosting Activity is destroyed. */
+    public void onDestroy() {
+        mResumed = false;
+        stopRailWatchers();
+        if (mThemeWatcher != null) {
+            mThemeWatcher.stop();
+        }
+        if (mCluster != null) {
+            mCluster.onPause();
+        }
+        if (mWidgets != null) {
+            mWidgets.onPause();
+        }
+        if (mWallpaper != null) {
+            mWallpaper.release();
         }
     }
 }

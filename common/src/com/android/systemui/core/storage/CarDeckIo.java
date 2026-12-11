@@ -104,25 +104,33 @@ public final class CarDeckIo {
         }
     }
 
-    /** Writes {@code data} atomically via {@code target.tmp} + rename, with direct-write fallback. */
+    /** Writes {@code data} atomically via a unique temp file + fsync + rename, with fallback. */
     public static void writeAtomic(File target, byte[] data) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) {
             parent.mkdirs();
         }
-        File tmp = new File(parent, target.getName() + ".tmp");
+        String suffix = ".tmp." + safePid() + "." + Thread.currentThread().getId()
+                + "." + System.nanoTime();
+        File tmp = new File(parent, target.getName() + suffix);
         FileOutputStream fos = null;
         try {
             fos = new FileOutputStream(tmp);
             fos.write(data);
             fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+                // Best-effort fsync (some virtual/test filesystems may reject sync).
+            }
             fos.close();
             fos = null;
-            if (target.exists()) {
-                target.delete();
-            }
             if (!tmp.renameTo(target)) {
-                writeBytes(target, data, false);
+                // Non-POSIX filesystems (e.g. FAT/Windows) reject rename over an existing target.
+                if (target.exists() && target.delete() && tmp.renameTo(target)) {
+                    return;
+                }
+                writeBytes(target, data, true);
                 tmp.delete();
             }
         } catch (IOException e) {
@@ -130,6 +138,14 @@ public final class CarDeckIo {
             throw e;
         } finally {
             closeQuietly(fos);
+        }
+    }
+
+    private static int safePid() {
+        try {
+            return android.os.Process.myPid();
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 

@@ -6,6 +6,7 @@ import android.content.ContextWrapper;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -51,6 +52,9 @@ public final class PhoneCard extends LinearLayout
     private static final String BUTTON_USB = "连接CarPlay";
     private static final String BUTTON_DISCONNECT = "断开连接";
     private static final long ERROR_HOLD_MS = 3000L;
+
+    /** 台架验收用：AVD 无 Apple USB 设备，置 1 可强制「连接中」画 USB 符文（真机不受影响）。 */
+    private static final String KEY_SIM_USB = "cardeck_sim_phone_usb";
     /** Defer Bluetooth/USB IPC until after the desktop first frame has painted. */
     private static final long SOURCE_START_DELAY_MS = 3000L;
     private static final int BUTTON_GHOST = 0x33FFFFFF;
@@ -190,8 +194,8 @@ public final class PhoneCard extends LinearLayout
                     return;
                 }
                 if (mUsb) {
-                    // USB 直连：先切「连接中」整卡视图，再发起连接。
-                    beginConnecting(null);
+                    // USB 直连：先切「连接中」整卡视图（屏内画 USB 符文），再发起连接。
+                    beginConnecting(null, true);
                     mSource.connectUsb();
                 } else {
                     openPicker();
@@ -210,7 +214,8 @@ public final class PhoneCard extends LinearLayout
         mPanel.setOnConnectRequested(new Runnable() {
             @Override
             public void run() {
-                beginConnecting(null);
+                // 这个入口只在未插 USB 的三模式面板里出现，按无线 CarPlay 画 Wi-Fi 符文。
+                beginConnecting(null, false);
                 mPanel.connectCarPlay(mSource.selectedPhoneAddress(), mSource.selectedPhoneName());
             }
         });
@@ -333,8 +338,11 @@ public final class PhoneCard extends LinearLayout
 
     // ------------------------------------------------------------------ 连接中
 
-    /** 切到「正在连接 CarPlay」整卡视图：隐藏旧三件套与状态 3 面板，显示动画 + 阶段文案 + 取消连接。 */
-    private void beginConnecting(String stage) {
+    /**
+     * 切到「正在连接 CarPlay」整卡视图：隐藏旧三件套与状态 3 面板，显示动画 + 阶段文案 + 取消连接。
+     * {@code usb} 决定屏内符文（有线→USB 三叉，无线→Wi-Fi 扇弧）。
+     */
+    private void beginConnecting(String stage, boolean usb) {
         removeCallbacks(mRevert);
         mBusy = true;
         mConnected = false;
@@ -346,8 +354,13 @@ public final class PhoneCard extends LinearLayout
         mOverlay.setVisibility(VISIBLE);
         mPanel.setVisibility(GONE);
         mConnecting.setVisibility(VISIBLE);
-        mConnecting.start(stage);
+        mConnecting.start(stage, usb || simUsbGlyph());
         setContentDescription("手机 正在连接 CarPlay");
+    }
+
+    /** 台架强制开关：见 {@link #KEY_SIM_USB}，真机默认 0 时不生效。 */
+    private boolean simUsbGlyph() {
+        return Settings.System.getInt(getContext().getContentResolver(), KEY_SIM_USB, 0) != 0;
     }
 
     /** 收起「连接中」视图（不决定后续形态，由 {@link #applyIdleState()} 或连接结果决定）。 */
@@ -433,7 +446,7 @@ public final class PhoneCard extends LinearLayout
             if (mConnecting.getVisibility() == VISIBLE) {
                 mConnecting.setStage(detail); // 同一次连接内的阶段推进，动画不重来
             } else {
-                beginConnecting(detail);
+                beginConnecting(detail, mUsb);
             }
             return;
         }

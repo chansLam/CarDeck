@@ -77,6 +77,11 @@ final class AcSource {
     static final String KEY_SIM_ELECTRIC = "cardeck_ac_sim_electric";
     /** Optional: acIonizerState 1/0 (default 0). */
     static final String KEY_SIM_IONIZER = "cardeck_ac_sim_ionizer";
+    /**
+     * Optional: CircleStatus for the emulator card — index 0..3 (INSIDE / OUTSIDE / AUTOIN /
+     * AUTOOUT) or the constant name (default unset = no 内/外循环 text).
+     */
+    static final String KEY_SIM_CIRCLE = "cardeck_ac_sim_circle";
 
     private static final String SERVICE_AC = "coagent.ac";
     private static final String AC_DESCRIPTOR = "com.incall.proxy.ac.IAirConditionInterface";
@@ -124,6 +129,8 @@ final class AcSource {
         float rightTemp = LO_TEMP;
         /** {@code AirConditionInfo.electricTemperature} — 电控空调档位. */
         int electricTemperature;
+        /** {@code AirConditionInfo.CircleStatus} constant name (INSIDE / OUTSIDE / AUTOIN / AUTOOUT). */
+        String circleStatus;
         /** {@code acIonizerState == Switch.ON} — factory {@code isPurifierOpen}. */
         boolean ionizerOn;
 
@@ -137,6 +144,7 @@ final class AcSource {
             s.ionizerOn = ionizerOn;
             s.windLevel = windLevel;
             s.windMode = windMode;
+            s.circleStatus = circleStatus;
             s.on = on;
             s.autoMode = autoMode;
             s.insideTemp = insideTemp;
@@ -151,16 +159,17 @@ final class AcSource {
     }
 
     private final Context mContext;
-    private final Listener mListener;
+    private volatile Listener mListener;
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private Handler mWorker;
+    private volatile Handler mWorker;
     private HandlerThread mThread;
     private ContentObserver mObserver;
-    private boolean mRunning;
+    private volatile boolean mRunning;
 
     // Worker-thread state.
     private final Snapshot mReal = new Snapshot();
     private IBinder mAc;
+    private IBinder.DeathRecipient mAcDeath;
     private IBinder mRegisteredOn;
     private IBinder mCallback;
     private boolean mLoggedMissing;
@@ -182,7 +191,8 @@ final class AcSource {
     };
 
     AcSource(Context context, Listener listener) {
-        mContext = context;
+        mContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
         mListener = listener;
         mReal.real = true;
     }
@@ -205,7 +215,7 @@ final class AcSource {
                 mContext, mObserver,
                 KEY_SIM_TEMP, KEY_SIM_WIND, KEY_SIM_MODE, KEY_SIM_ON,
                 KEY_SIM_INSIDE, KEY_SIM_AUTO, KEY_SIM_RIGHT_TEMP, KEY_SIM_ELECTRIC,
-                KEY_SIM_IONIZER);
+                KEY_SIM_IONIZER, KEY_SIM_CIRCLE);
         mWorker.post(mPull);
     }
 
@@ -214,23 +224,49 @@ final class AcSource {
             return;
         }
         mRunning = false;
+        mListener = null;
         com.android.systemui.core.perf.MainThreadAndObservers
                 .unregisterObserverSafe(mContext, mObserver);
-        mWorker.removeCallbacksAndMessages(null);
-        mThread.quit();
+        final Handler worker = mWorker;
+        final HandlerThread thread = mThread;
         mWorker = null;
         mThread = null;
+        if (worker != null) {
+            worker.removeCallbacksAndMessages(null);
+            worker.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (mAc != null && mAcDeath != null) {
+                        try {
+                            mAc.unlinkToDeath(mAcDeath, 0);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    mAcDeath = null;
+                    mAc = null;
+                    mRegisteredOn = null;
+                    if (thread != null) {
+                        thread.quit();
+                    }
+                }
+            });
+        } else if (thread != null) {
+            thread.quit();
+        }
     }
 
     /** {@code −} / {@code +}: applies the factory step rule to the current value and requests it. */
     void adjustTemp(final boolean up) {
-        Handler worker = mWorker;
+        final Handler worker = mWorker;
         if (worker == null) {
             return;
         }
         worker.post(new Runnable() {
             @Override
             public void run() {
+                if (!mRunning) {
+                    return;
+                }
                 Snapshot s = currentLocked();
                 if (!s.valid) {
                     return;
@@ -241,8 +277,11 @@ final class AcSource {
                 }
                 if (mAc != null && requestTempLocked(TYPE_FRONT_LEFT, next)) {
                     // The service answers with onACTempChanged; pull again in case it does not.
-                    mWorker.removeCallbacks(mPull);
-                    mWorker.postDelayed(mPull, 400);
+                    Handler w = mWorker;
+                    if (w != null) {
+                        w.removeCallbacks(mPull);
+                        w.postDelayed(mPull, 400);
+                    }
                 } else {
                     // No binder: write the simulated value; the observer reads it back.
                     Settings.System.putString(mContext.getContentResolver(), KEY_SIM_TEMP,
@@ -367,6 +406,39 @@ final class AcSource {
     }
 
     /**
+     * {@code AirConditionInfo.CircleStatus} → 中文, using the factory pairing from
+     * {@code AirConditionPanel.setWindOrCircle()}: AUTOIN / INSIDE draw {@code air_circle_inside},
+     * AUTOOUT / OUTSIDE draw {@code air_circle_outside}. INVALID / unknown → null (not shown).
+     */
+    static String circleLabel(Snapshot s) {
+        if (s == null || !s.valid || s.circleStatus == null) {
+            return null;
+        }
+        if ("INSIDE".equals(s.circleStatus) || "AUTOIN".equals(s.circleStatus)) {
+            return "内循环";
+        }
+        if ("OUTSIDE".equals(s.circleStatus) || "AUTOOUT".equals(s.circleStatus)) {
+            return "外循环";
+        }
+        return null;
+    }
+
+    /**
+     * Factory {@code AirConditionPanel.setWindOrCircle()} drawables for the same CircleStatus
+     * pairing; 0 = unknown, so the card hides the slot instead of showing a guessed icon.
+     */
+    static int circleIcon(Snapshot s) {
+        String label = circleLabel(s);
+        if ("内循环".equals(label)) {
+            return R.drawable.cardeck_circle_inside;
+        }
+        if ("外循环".equals(label)) {
+            return R.drawable.cardeck_circle_outside;
+        }
+        return 0;
+    }
+
+    /**
      * CarDeck rule (the factory SystemUI never shows the cabin temperature): shown only when reported,
      * i.e. not the parcel default {@code 0.0f}, not {@code -1}, and within −40..80 °C.
      */
@@ -387,13 +459,14 @@ final class AcSource {
     }
 
     private void refreshLocked() {
-        if (!mRunning) {
+        Handler worker = mWorker;
+        if (!mRunning || worker == null) {
             return;
         }
         boolean ok = connectLocked();
         if (!ok) {
-            mWorker.removeCallbacks(mRetry);
-            mWorker.postDelayed(mRetry, RETRY_MS);
+            worker.removeCallbacks(mRetry);
+            worker.postDelayed(mRetry, RETRY_MS);
         }
         publish(currentLocked());
     }
@@ -408,8 +481,10 @@ final class AcSource {
         String rawAuto = Settings.System.getString(cr, KEY_SIM_AUTO);
         String rawRight = Settings.System.getString(cr, KEY_SIM_RIGHT_TEMP);
         String rawElectric = Settings.System.getString(cr, KEY_SIM_ELECTRIC);
+        String rawCircle = Settings.System.getString(cr, KEY_SIM_CIRCLE);
         s.valid = rawTemp != null || rawWind != null || rawMode != null || rawOn != null
-                || rawAuto != null || rawRight != null || rawElectric != null;
+                || rawAuto != null || rawRight != null || rawElectric != null
+                || rawCircle != null;
         s.real = false;
         s.leftTemp = parseFloat(rawTemp, Float.NaN);
         s.windLevel = (int) parseFloat(rawWind, -1);
@@ -421,7 +496,24 @@ final class AcSource {
         s.rightTemp = parseFloat(rawRight, Float.NaN);
         s.electricTemperature = (int) parseFloat(rawElectric, -1);
         s.ionizerOn = parseFloat(Settings.System.getString(cr, KEY_SIM_IONIZER), 0) != 0f;
+        s.circleStatus = circleStatusName(rawCircle);
         return s;
+    }
+
+    /** CircleStatus by index (0..3) or by constant name; anything else → null. */
+    private static String circleStatusName(String raw) {
+        if (raw == null || raw.trim().length() == 0) {
+            return null;
+        }
+        String v = raw.trim().toUpperCase(Locale.US);
+        String[] names = {"INSIDE", "OUTSIDE", "AUTOIN", "AUTOOUT"};
+        for (String n : names) {
+            if (n.equals(v)) {
+                return n;
+            }
+        }
+        int index = (int) parseFloat(v, -1);
+        return index >= 0 && index < names.length ? names[index] : null;
     }
 
     /** WindMode by index ({@code WindMode.getByIndex}, unknown → ERROR) or by name. */
@@ -471,7 +563,7 @@ final class AcSource {
         }
         mLoggedMissing = false;
         try {
-            ac.linkToDeath(new IBinder.DeathRecipient() {
+            IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
                     Handler worker = mWorker;
@@ -481,6 +573,7 @@ final class AcSource {
                             public void run() {
                                 Log.w(TAG, SERVICE_AC + " died");
                                 mAc = null;
+                                mAcDeath = null;
                                 mRegisteredOn = null;
                                 synchronized (mReal) {
                                     mReal.valid = false;
@@ -490,7 +583,9 @@ final class AcSource {
                         });
                     }
                 }
-            }, 0);
+            };
+            ac.linkToDeath(death, 0);
+            mAcDeath = death;
         } catch (Throwable t) {
             Log.w(TAG, "linkToDeath failed: " + t);
             return false;
@@ -667,7 +762,7 @@ final class AcSource {
     private void parseInfo(Parcel in) {
         String frontMain = readEnumName(in);
         readEnumName(in); // refrigeration
-        readEnumName(in); // circleStatus
+        String circleStatus = readEnumName(in);
         readEnumName(in); // subregion
         in.readByte();    // isCompressorActive
         readEnumName(in); // frontSwitch
@@ -715,6 +810,7 @@ final class AcSource {
             mReal.valid = true;
             mReal.on = "ON".equals(frontMain);
             mReal.windMode = windMode;
+            mReal.circleStatus = circleStatus;
             mReal.outsideTemp = outside;
             mReal.insideTemp = inside;
             mReal.autoMode = autoMode;
@@ -760,13 +856,15 @@ final class AcSource {
                 + snapshot.rightTemp + " inside=" + snapshot.insideTemp + " outside="
                 + snapshot.outsideTemp + " wind=" + snapshot.windLevel + " windMode="
                 + snapshot.windMode + " auto=" + snapshot.autoMode
+                + " circle=" + snapshot.circleStatus
                 + " floatWin=" + snapshot.displayFloatWindow
                 + " electric=" + snapshot.electricTemperature);
         mMain.post(new Runnable() {
             @Override
             public void run() {
-                if (mRunning) {
-                    mListener.onAcSnapshot(snapshot);
+                Listener listener = mListener;
+                if (mRunning && listener != null) {
+                    listener.onAcSnapshot(snapshot);
                 }
             }
         });

@@ -40,7 +40,7 @@ internal class SyncUsbfsNcmIo(
                 )
                 result = writeBulk(chunk, count, timeoutMillis)
             }
-            if (result < 0) {
+            if (result <= 0) {
                 return NcmSubmit.Failed(
                     transferred = successBytes,
                     errno = if (result < -1) -result else 0,

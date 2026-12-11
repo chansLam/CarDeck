@@ -14,6 +14,8 @@ import android.view.View;
 import com.android.systemui.launcher.home.DesktopView;
 import com.android.systemui.ui.WallpaperView;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -30,6 +32,16 @@ import org.robolectric.util.ReflectionHelpers;
 @ConscryptMode(ConscryptMode.Mode.OFF)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class HomeBackgroundStartupTest {
+    @Before
+    public void setUp() {
+        WallpaperView.setSyncDecodeForTest(true);
+    }
+
+    @After
+    public void tearDown() {
+        WallpaperView.setSyncDecodeForTest(false);
+    }
+
     @Test
     public void wallpaperDrawPrecedesDesktopAndReusesItsComposite() {
         ActivityController<HomeActivity> controller = Robolectric.buildActivity(HomeActivity.class).create();

@@ -15,6 +15,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.android.systemui.R;
 import com.android.systemui.car.CarStateHub;
+import com.android.systemui.ui.CarDeckSettings;
 import com.android.systemui.ui.HomeMetrics;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -117,6 +118,15 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
     private int mLastBtRes = 0;
     private int mLastMuteVis = -1;
     private int mLastSignalRes = 0;
+    /** Enabled-state ink / disabled-state muted ink for the wifi, bluetooth and signal glyphs. */
+    private int mInkTint = 0xFFFFFFFF;
+    private int mMutedTint = 0xFF8A929B;
+    private int mLastWifiTint = -1;
+    private int mLastBtTint = -1;
+    private int mLastSignalTint = -1;
+    /** Last (type, level) actually painted, used only to pick the signal glyph's ink. */
+    private int mLastSignalType = 0;
+    private int mLastSignalLevel = 0;
     private final Date mClockNow = new Date();
     private final java.util.Calendar mClockCal = java.util.Calendar.getInstance();
     private SimpleDateFormat mFmt24;
@@ -148,7 +158,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
     private static final int AC_TEXT_SIZE = 14;
     private static final int AC_DIVIDER_MARGIN = 8;
 
-    private final AcSource mAc;
+    private AcSource mAc;
     private AcSource.Snapshot mAcSnapshot;
     private String mReflectedCarType;
     private boolean mCarTypeResolved;
@@ -170,13 +180,6 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
 
     public StatusClusterView(Context context) {
         super(context);
-        mAc = new AcSource(context, new AcSource.Listener() {
-            @Override
-            public void onAcSnapshot(AcSource.Snapshot snapshot) {
-                mAcSnapshot = snapshot;
-                refreshAc();
-            }
-        });
         mSignalSource = new SignalSource(new SignalSource.Listener() {
             @Override
             public void onSignal(int type, int level) {
@@ -240,10 +243,15 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
         tintIcon(mAcPurifier, iconTint);
         tintIcon(mUsb, iconTint);
         tintIcon(mDvr, iconMutedTint);
-        tintIcon(mWifi, iconTint);
-        tintIcon(mBluetooth, iconTint);
+        // Wi-Fi / Bluetooth / signal: factory PNGs are dark grey, which reads as "disabled" on the
+        // glass bar. Enabled → same white ink as the other status glyphs; off / no signal → muted.
+        mInkTint = iconTint;
+        mMutedTint = iconMutedTint;
+        mLastWifiTint = -1;
+        mLastBtTint = -1;
+        mLastSignalTint = -1;
+        applySignalTints();
         tintIcon(mMute, iconTint);
-        tintIcon(mSignal, iconMutedTint);
         if (mAcTemp != null) {
             mAcTemp.setTextColor(palette.statusInk);
             mAcTemp.setShadowLayer(0f, 0f, 0f, 0);
@@ -261,6 +269,26 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
     private static void tintIcon(ImageView view, int color) {
         if (view != null) {
             view.setColorFilter(color, android.graphics.PorterDuff.Mode.SRC_IN);
+        }
+    }
+
+    /** Enabled glyphs take the white status ink, disabled / no-signal glyphs stay muted grey. */
+    private void applySignalTints() {
+        int wifi = mLastWifiVis == VISIBLE ? mInkTint : mMutedTint;
+        if (mWifi != null && wifi != mLastWifiTint) {
+            mLastWifiTint = wifi;
+            tintIcon(mWifi, wifi);
+        }
+        int bt = mLastBtVis == VISIBLE ? mInkTint : mMutedTint;
+        if (mBluetooth != null && bt != mLastBtTint) {
+            mLastBtTint = bt;
+            tintIcon(mBluetooth, bt);
+        }
+        boolean phoneSignal = mLastSignalType > 0 && mLastSignalLevel > 0;
+        int signal = phoneSignal ? mInkTint : mMutedTint;
+        if (mSignal != null && signal != mLastSignalTint) {
+            mLastSignalTint = signal;
+            tintIcon(mSignal, signal);
         }
     }
 
@@ -388,7 +416,6 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
         }
         mCarState.addListener(this);
         mCarState.start();
-        android.content.ContentResolver cr = getContext().getContentResolver();
         com.android.systemui.core.perf.MainThreadAndObservers.registerSystemObserversSafe(
                 getContext(), mCarTypeObserver, KEY_SIM_CARTYPE);
         com.android.systemui.core.perf.MainThreadAndObservers.registerSystemObserversSafe(
@@ -396,13 +423,22 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
                 KEY_SIM_CAMERA, KEY_SIM_WIFI, KEY_SIM_BT, KEY_SIM_MUTE, KEY_SIM_SIGNAL);
         // S311DvrImpl.initDvrStatus() + initReceiver().
         try {
-            mDvrStatus = Settings.System.getInt(cr, KEY_CAMERA_STATUS, DVR_DEFAULT);
+            mDvrStatus = CarDeckSettings.getInt(getContext(), KEY_CAMERA_STATUS, DVR_DEFAULT);
         } catch (Throwable t) {
             mDvrStatus = DVR_DEFAULT;
         }
         if (!mDvrReceiverRegistered) {
             mDvrReceiverRegistered = com.android.systemui.core.perf.MainThreadAndObservers
                     .registerReceiverSafe(getContext(), mDvrReceiver, new IntentFilter(ACTION_DVR_CAMERA));
+        }
+        if (mAc == null) {
+            mAc = new AcSource(getContext(), new AcSource.Listener() {
+                @Override
+                public void onAcSnapshot(AcSource.Snapshot snapshot) {
+                    mAcSnapshot = snapshot;
+                    refreshAc();
+                }
+            });
         }
         mAc.start();
         mSignalSource.start();
@@ -418,7 +454,10 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
             return;
         }
         mHardwareBound = false;
-        mAc.stop();
+        if (mAc != null) {
+            mAc.stop();
+            mAc = null;
+        }
         mSignalSource.stop();
         if (mDvrReceiverRegistered) {
             com.android.systemui.core.perf.MainThreadAndObservers
@@ -453,6 +492,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
 
     @Override
     protected void onDetachedFromWindow() {
+        onPause();
         super.onDetachedFromWindow();
         if (mClockAttached) {
             com.android.systemui.core.perf.MainThreadAndObservers
@@ -554,41 +594,59 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
         scaleX = Math.max(CLOCK_SCALE_MIN, Math.min(CLOCK_SCALE_MAX, scaleX));
         mClockDate.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
         mClockDate.setTextScaleX(scaleX);
-        if (android.os.Build.VERSION.SDK_INT >= 21) {
-            mClockDate.setLetterSpacing(0f);
-        }
     }
 
     /** Factory {@code AirConditionView.updatViews()}. */
     private void refreshAc() {
         AcSource.Snapshot s = mAcSnapshot;
-        mAcOff.setVisibility(GONE);
-        mAcLevelIcon.setVisibility(GONE);
-        mAcPurifier.setVisibility(GONE);
-        mAcDivider.setVisibility(GONE);
-        mAcTemp.setVisibility(GONE);
-        mAcFan.setVisibility(GONE);
         if (!isAcOpen(s)) {
-            mAcOff.setVisibility(VISIBLE);
+            setVisibilityIfChanged(mAcOff, VISIBLE);
+            setVisibilityIfChanged(mAcLevelIcon, GONE);
+            setVisibilityIfChanged(mAcPurifier, GONE);
+            setVisibilityIfChanged(mAcDivider, GONE);
+            setVisibilityIfChanged(mAcTemp, GONE);
+            setVisibilityIfChanged(mAcFan, GONE);
             return;
         }
-        mAcFan.setVisibility(VISIBLE);
-        mAcFan.setText(String.valueOf(s.windLevel));
-        mAcTemp.setVisibility(VISIBLE);
-        mAcDivider.setVisibility(VISIBLE);
+        String fanText = String.valueOf(s.windLevel);
         String carType = carType(s);
+        String tempText;
+        int levelVis = GONE;
+        int purifierVis = GONE;
         if (CARTYPE_DOUBLE.equals(carType)) {
             // hasDoubleAirCondition(): float concatenation exactly like the factory ("25.0~26.0℃").
-            mAcTemp.setText(factoryTemp(s.leftTemp) + "~" + factoryTemp(s.rightTemp) + DEGREE);
-            mAcPurifier.setVisibility(s.ionizerOn ? VISIBLE : GONE);
-            return;
+            tempText = factoryTemp(s.leftTemp) + "~" + factoryTemp(s.rightTemp) + DEGREE;
+            purifierVis = s.ionizerOn ? VISIBLE : GONE;
+        } else if (isAutoAirCondition(carType)) {
+            tempText = factoryTemp(s.leftTemp) + DEGREE;
+        } else {
+            levelVis = VISIBLE;
+            // 0 on this channel means "no electric level", never a real gear.
+            tempText = s.electricTemperature > 0
+                    ? s.electricTemperature + ELECTRIC_LEVEL : OFF_TEXT;
         }
-        if (isAutoAirCondition(carType)) {
-            mAcTemp.setText(factoryTemp(s.leftTemp) + DEGREE);
-            return;
+        setVisibilityIfChanged(mAcOff, GONE);
+        setVisibilityIfChanged(mAcFan, VISIBLE);
+        setTextIfChanged(mAcFan, fanText);
+        setVisibilityIfChanged(mAcTemp, VISIBLE);
+        setTextIfChanged(mAcTemp, tempText);
+        setVisibilityIfChanged(mAcDivider, VISIBLE);
+        setVisibilityIfChanged(mAcLevelIcon, levelVis);
+        setVisibilityIfChanged(mAcPurifier, purifierVis);
+    }
+
+    private static void setVisibilityIfChanged(android.view.View view, int visibility) {
+        if (view != null && view.getVisibility() != visibility) {
+            view.setVisibility(visibility);
         }
-        mAcLevelIcon.setVisibility(VISIBLE);
-        mAcTemp.setText(s.electricTemperature + ELECTRIC_LEVEL);
+    }
+
+    private static void setTextIfChanged(TextView view, String text) {
+        if (view == null) return;
+        CharSequence cur = view.getText();
+        if (cur == null || !text.contentEquals(cur)) {
+            view.setText(text);
+        }
     }
 
     /**
@@ -600,7 +658,10 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
             return false;
         }
         boolean windOpen = s.windLevel > 0 && s.windLevel != 255;
-        return windOpen && (s.real || s.on);
+        if (windOpen && (s.real || s.on)) {
+            return true;
+        }
+        return s.on && s.real;
     }
 
     /** {@code -1} → 17.5, {@code -2} → 32.5 (getAirConditionValue / onACTempChanged). */
@@ -629,7 +690,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
      * simulated.
      */
     private String carType(AcSource.Snapshot s) {
-        String sim = Settings.System.getString(getContext().getContentResolver(), KEY_SIM_CARTYPE);
+        String sim = CarDeckSettings.getString(getContext(), KEY_SIM_CARTYPE);
         if (sim != null && sim.trim().length() > 0) {
             return sim.trim();
         }
@@ -714,6 +775,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
             mMute.setVisibility(muteVis);
         }
 
+        applySignalTints();
         refreshSignal();
     }
 
@@ -747,10 +809,28 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
         if (mSignal.getVisibility() != VISIBLE) {
             mSignal.setVisibility(VISIBLE);
         }
+        mLastSignalType = type;
+        mLastSignalLevel = level;
+        applySignalTints();
+        mSignal.setContentDescription(signalDescription(type, level));
+        if (mBluetooth != null) {
+            mBluetooth.setContentDescription(mBluetooth.getVisibility() == VISIBLE
+                    ? (mLastBtRes == R.drawable.jg_ic_bt ? "蓝牙已连接" : "蓝牙未连接")
+                    : "蓝牙已关闭");
+        }
+    }
+
+    /** Spoken / hovered meaning for the factory signal glyph, which is otherwise just grey bars. */
+    private static String signalDescription(int type, int level) {
+        String kind = type <= 0 ? "无网络" : type == 1 ? "2G" : type == 2 ? "3G" : "4G";
+        if (type <= 0 && level <= 0) {
+            return "无移动信号";
+        }
+        return kind + " 信号 " + Math.max(0, level) + " 格";
     }
 
     private int[] simSignal() {
-        String value = Settings.System.getString(getContext().getContentResolver(), KEY_SIM_SIGNAL);
+        String value = CarDeckSettings.getString(getContext(), KEY_SIM_SIGNAL);
         if (value == null) {
             return null;
         }
@@ -771,7 +851,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
     }
 
     private int simInt(String key, int fallback) {
-        String value = Settings.System.getString(getContext().getContentResolver(), key);
+        String value = CarDeckSettings.getString(getContext(), key);
         if (value == null || value.trim().length() == 0) {
             return fallback;
         }

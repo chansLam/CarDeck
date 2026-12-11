@@ -9,7 +9,6 @@ import com.android.systemui.ui.PagerView;
 import com.android.systemui.ui.WallpaperView;
 import com.android.systemui.net.RootCertManager;
 import com.android.systemui.perf.DiskCacheStore;
-import com.android.systemui.tv.TvM3uParser;
 import com.android.systemui.ui.CarDeckSettings;
 import com.android.systemui.ui.CarDeckTheme;
 
@@ -24,7 +23,6 @@ import org.robolectric.annotation.ConscryptMode;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -163,24 +161,6 @@ public class HardwareAuditOptimizationTest {
         assertEquals(1776, page0.getLayoutParams().width);
         assertEquals(1776, page1.getLayoutParams().width);
         assertEquals(0, pager.getJank200Count());
-    }
-
-    @Test
-    public void tvM3uParser_precompiledRegexAndSearchKey() {
-        String m3u = "#EXTM3U\n"
-                + "#EXTINF:-1 group-title=\"央视\",CCTV-1 综合 [Not 24/7]\n"
-                + "http://192.168.1.10/cctv1.m3u8\n"
-                + "#EXTINF:-1 group-title=\"公告\",2026-11-28 01:00:00\n"
-                + "http://192.168.1.10/meta.m3u8\n"
-                + "#EXTINF:-1 group-title=\"港澳台\",翡翠台 [Geo-blocked]\n"
-                + "http://192.168.1.10/tvb.m3u8\n";
-        List<TvM3uParser.Channel> channels = TvM3uParser.parse(m3u, null);
-        assertEquals(2, channels.size());
-        assertEquals("CCTV-1 综合", channels.get(0).name);
-        assertTrue(channels.get(0).searchKey.contains("cctv-1"));
-        assertTrue(channels.get(0).searchKey.contains("央视"));
-        assertEquals("翡翠台", channels.get(1).name);
-        assertTrue(channels.get(1).searchKey.contains("翡翠台"));
     }
 
     private static void deleteRecursive(File f) {

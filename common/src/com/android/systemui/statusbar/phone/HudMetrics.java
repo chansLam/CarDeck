@@ -41,6 +41,27 @@ public final class HudMetrics {
     /** In/out motion: fade + a short vertical slide, identical for every HUD. */
     public static final long ANIM_MS = 150;
 
+    // ------------------------------------------------- factory plate boxes (1:1 with the stock
+    // S311WT_SystemUI dialogs). The volume plate and the A/C plates are drawn exactly where the
+    // factory drew them: the driver compares the overlay against the stock unit, and a plate that
+    // sits 20-90 px off reads as a bug. Values come from the decompiled panels themselves:
+    // WTVolumePanel (862x172 @ 494), AirConditionPanel (848/744 x 172 @ 486).
+
+    /** Volume plate width for every channel (media / phone / navi / tts). */
+    public static final int FACTORY_VOLUME_W = 862;
+    /** Volume plate height. */
+    public static final int FACTORY_VOLUME_H = 172;
+    /** Volume plate top edge, as the factory sets {@code lp.y}. */
+    public static final int FACTORY_VOLUME_TOP = 494;
+    /** A/C plate top edge (all three layouts). */
+    public static final int FACTORY_AC_TOP = 486;
+    /** A/C dual-zone (high match) plate width. */
+    public static final int FACTORY_AC_HIGH_W = 848;
+    /** A/C single-zone and electric (medium / low match) plate width. */
+    public static final int FACTORY_AC_MED_W = 744;
+    /** A/C plate height (all three layouts). */
+    public static final int FACTORY_AC_H = 172;
+
     // ------------------------------------------------------------- recents (task switcher)
     // The full-screen switcher is built in code (RecentsActivity), so its card geometry lives
     // here next to the plate geometry; design_tokens mirrors the same numbers for the layouts.

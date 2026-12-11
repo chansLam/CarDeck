@@ -217,13 +217,14 @@ public final class AppCell extends LinearLayout {
     }
 
     /** Per-cell card backed by the shared GlassSurface app-grid drawing style. */
-    private static final class CellBackdrop extends Drawable {
+    private static final class CellBackdrop extends Drawable implements Drawable.Callback {
 
         private final GlassSurface mGlass;
         private boolean mPressed;
 
         CellBackdrop(com.android.systemui.ui.CarDeckTheme.Palette palette, float cornerRadius) {
             mGlass = GlassSurface.forAppCell(palette, cornerRadius);
+            mGlass.setCallback(this);
         }
 
         void applyTheme(com.android.systemui.ui.CarDeckTheme.Palette palette) {
@@ -261,15 +262,32 @@ public final class AppCell extends LinearLayout {
 
         @Override
         public void setAlpha(int alpha) {
+            mGlass.setAlpha(alpha);
         }
 
         @Override
         public void setColorFilter(ColorFilter cf) {
+            mGlass.setColorFilter(cf);
         }
 
         @Override
         public int getOpacity() {
             return PixelFormat.TRANSLUCENT;
+        }
+
+        @Override
+        public void invalidateDrawable(Drawable who) {
+            invalidateSelf();
+        }
+
+        @Override
+        public void scheduleDrawable(Drawable who, Runnable what, long when) {
+            scheduleSelf(what, when);
+        }
+
+        @Override
+        public void unscheduleDrawable(Drawable who, Runnable what) {
+            unscheduleSelf(what);
         }
     }
 }

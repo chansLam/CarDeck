@@ -7,10 +7,9 @@ import android.util.Log;
 
 import com.android.systemui.net.LegacyTls;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -20,6 +19,8 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -37,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
 import okhttp3.Dns;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -71,8 +73,13 @@ public final class TvStreamProxy {
 
     private static final String TAG = "CarDeck.TvProxy";
     private static final String DEFAULT_UA = "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36";
+    private static final int MAX_M3U8_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_HEADER_LINES = 64;
+    private static final int MAX_HEADER_LINE_BYTES = 8 * 1024;
+    private static final int MAX_ACCEPT_ERRORS = 10;
 
     private final Context mContext;
+    private final String mToken;
     private volatile boolean mRunning;
     private ServerSocket mServer;
     private int mPort;
@@ -83,6 +90,23 @@ public final class TvStreamProxy {
 
     public TvStreamProxy(Context context) {
         mContext = context.getApplicationContext();
+        mToken = generateToken();
+    }
+
+    String getTokenForTest() {
+        return mToken;
+    }
+
+    private static String generateToken() {
+        byte[] bytes = new byte[16];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(32);
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            if (v < 16) sb.append('0');
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
     }
 
     public String getTlsSummary() {
@@ -125,9 +149,15 @@ public final class TvStreamProxy {
         Thread acceptThread = new Thread(new Runnable() {
             @Override
             public void run() {
+                int consecutiveErrors = 0;
                 while (mRunning) {
                     try {
-                        final Socket client = mServer.accept();
+                        ServerSocket server = mServer;
+                        if (server == null || server.isClosed()) {
+                            break;
+                        }
+                        final Socket client = server.accept();
+                        consecutiveErrors = 0;
                         ExecutorService pool = mPool;
                         if (pool == null) {
                             try { client.close(); } catch (Throwable ignored) {}
@@ -145,8 +175,21 @@ public final class TvStreamProxy {
                             try { client.close(); } catch (Throwable ignored) {}
                         }
                     } catch (IOException e) {
-                        if (mRunning) {
-                            Log.w(TAG, "accept error: " + e.getMessage());
+                        if (!mRunning) break;
+                        consecutiveErrors++;
+                        Log.w(TAG, "accept error (" + consecutiveErrors + "): " + e.getMessage());
+                        ServerSocket server = mServer;
+                        if (server == null || server.isClosed()
+                                || consecutiveErrors >= MAX_ACCEPT_ERRORS) {
+                            Log.e(TAG, "stopping proxy accept loop after repeated errors");
+                            mRunning = false;
+                            break;
+                        }
+                        try {
+                            Thread.sleep(Math.min(500L, 50L * consecutiveErrors));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
                         }
                     }
                 }
@@ -170,6 +213,17 @@ public final class TvStreamProxy {
             mPool.shutdownNow();
             mPool = null;
         }
+        if (mClient != null) {
+            try {
+                mClient.connectionPool().evictAll();
+            } catch (Throwable ignored) {
+            }
+            try {
+                mClient.dispatcher().executorService().shutdown();
+            } catch (Throwable ignored) {
+            }
+            mClient = null;
+        }
     }
 
     /**
@@ -189,7 +243,8 @@ public final class TvStreamProxy {
      */
     public String wrapUrl(String rawUrl, String userAgent, String referer) {
         if (TextUtils.isEmpty(rawUrl)) return rawUrl;
-        boolean needProxy = needsProxy(rawUrl, userAgent, referer, Build.VERSION.SDK_INT);
+        boolean needProxy = needsProxy(rawUrl, userAgent, referer,
+                com.android.systemui.PlatformSdk.get());
         if (!needProxy) {
             return rawUrl;
         }
@@ -201,7 +256,7 @@ public final class TvStreamProxy {
                 return rawUrl;
             }
         }
-        return buildProxyUrl(mPort, rawUrl, userAgent, referer);
+        return buildProxyUrl(mPort, mToken, rawUrl, userAgent, referer);
     }
 
     public static boolean needsProxy(String url, String ua, String ref, int sdkInt) {
@@ -224,10 +279,15 @@ public final class TvStreamProxy {
     }
 
     public static String buildProxyUrl(int port, String rawUrl, String ua, String ref) {
+        return buildProxyUrl(port, null, rawUrl, ua, ref);
+    }
+
+    public static String buildProxyUrl(int port, String token, String rawUrl, String ua, String ref) {
         try {
             // Preserve .m3u8 hint in path when applicable: Stagefright on API 19 inspects the
             // URL path extension in addition to Content-Type to select NuPlayer / HLS demuxer.
-            String path = looksLikePlaylistUrl(rawUrl) ? "/stream.m3u8" : "/stream";
+            String suffix = looksLikePlaylistUrl(rawUrl) ? "/stream.m3u8" : "/stream";
+            String path = !TextUtils.isEmpty(token) ? ("/" + token + suffix) : suffix;
             StringBuilder sb = new StringBuilder();
             sb.append("http://127.0.0.1:").append(port)
                     .append(path).append("?u=").append(URLEncoder.encode(rawUrl, "UTF-8"));
@@ -241,6 +301,55 @@ public final class TvStreamProxy {
         } catch (Throwable t) {
             return rawUrl;
         }
+    }
+
+    /**
+     * Validates upstream stream URLs: strictly http/https and never loopback (127.0.0.0/8, ::1,
+     * localhost, 0.0.0.0) to prevent SSRF and self-proxy recursion.
+     */
+    public static boolean isAllowedUpstreamUrl(String rawUrl) {
+        if (TextUtils.isEmpty(rawUrl)) return false;
+        HttpUrl parsed = HttpUrl.parse(rawUrl.trim());
+        if (parsed == null) return false;
+        String scheme = parsed.scheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+        String host = parsed.host();
+        if (TextUtils.isEmpty(host)) return false;
+        return !isLoopbackHost(host);
+    }
+
+    static boolean isLoopbackHost(String host) {
+        if (TextUtils.isEmpty(host)) return true;
+        String h = host.trim().toLowerCase(Locale.US);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        while (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        if (h.isEmpty()) return true;
+        if ("localhost".equals(h) || h.endsWith(".localhost")) return true;
+        if ("::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h) || "::".equals(h) || "0.0.0.0".equals(h)) {
+            return true;
+        }
+        if (h.startsWith("127.") || h.startsWith("::ffff:127.") || h.startsWith("0:0:0:0:0:ffff:127.")) {
+            return true;
+        }
+        return false;
+    }
+
+    static String sanitizeHeaderValue(String value, String fallback) {
+        if (value == null) return fallback;
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') continue;
+            sb.append(c);
+        }
+        String cleaned = sb.toString().trim();
+        return cleaned.isEmpty() ? fallback : cleaned;
     }
 
     private static boolean looksLikePlaylistUrl(String url) {
@@ -321,6 +430,12 @@ public final class TvStreamProxy {
      */
     public static String rewriteM3u8Manifest(String manifest, String baseUrl, int proxyPort,
                                              String ua, String ref, boolean lowestVariantOnly) {
+        return rewriteM3u8Manifest(manifest, baseUrl, proxyPort, ua, ref, lowestVariantOnly, null);
+    }
+
+    public static String rewriteM3u8Manifest(String manifest, String baseUrl, int proxyPort,
+                                             String ua, String ref, boolean lowestVariantOnly,
+                                             String token) {
         if (TextUtils.isEmpty(manifest)) return "";
         if (lowestVariantOnly && manifest.contains("#EXT-X-STREAM-INF")) {
             String variant = pickLowestVariant(manifest, baseUrl);
@@ -330,7 +445,7 @@ public final class TvStreamProxy {
                 StringBuilder master = new StringBuilder(128);
                 master.append("#EXTM3U\n");
                 master.append("# generated: lowest variant only\n");
-                master.append(buildProxyUrl(proxyPort, variant, ua, ref)).append('\n');
+                master.append(buildProxyUrl(proxyPort, token, variant, ua, ref)).append('\n');
                 return master.toString();
             }
         }
@@ -346,7 +461,8 @@ public final class TvStreamProxy {
                 // Rewrite all URI="..." attributes inside #EXT-X-KEY / #EXT-X-MEDIA /
                 // #EXT-X-MAP / #EXT-X-I-FRAME-STREAM-INF / #EXT-X-SESSION-KEY tags.
                 if (trimmed.contains("URI=\"")) {
-                    out.append(rewriteUriAttribute(trimmed, baseUrl, proxyPort, ua, ref)).append('\n');
+                    out.append(rewriteUriAttribute(trimmed, baseUrl, proxyPort, ua, ref, token))
+                            .append('\n');
                 } else {
                     out.append(trimmed).append('\n');
                 }
@@ -356,7 +472,7 @@ public final class TvStreamProxy {
                 // HTTP->HTTPS redirects, IPv4-first DNS, and custom headers remain intact.
                 String lower = resolved.toLowerCase(Locale.US);
                 if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                    out.append(buildProxyUrl(proxyPort, resolved, ua, ref)).append('\n');
+                    out.append(buildProxyUrl(proxyPort, token, resolved, ua, ref)).append('\n');
                 } else {
                     out.append(resolved).append('\n');
                 }
@@ -366,7 +482,7 @@ public final class TvStreamProxy {
     }
 
     private static String rewriteUriAttribute(String line, String baseUrl, int port,
-                                              String ua, String ref) {
+                                              String ua, String ref, String token) {
         int searchFrom = 0;
         StringBuilder sb = new StringBuilder(line.length() + 96);
         while (true) {
@@ -386,7 +502,7 @@ public final class TvStreamProxy {
             String resolved = resolveUri(baseUrl, orig);
             String lower = resolved.toLowerCase(Locale.US);
             if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                sb.append(buildProxyUrl(port, resolved, ua, ref));
+                sb.append(buildProxyUrl(port, token, resolved, ua, ref));
             } else {
                 sb.append(orig);
             }
@@ -409,27 +525,50 @@ public final class TvStreamProxy {
     }
 
     private void handleClient(Socket socket) {
+        boolean headersSent = false;
         try {
             socket.setSoTimeout(15_000);
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(socket.getInputStream(), "US-ASCII"));
-            String requestLine = reader.readLine();
+            InputStream clientIn = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            String requestLine = readLineBounded(clientIn, MAX_HEADER_LINE_BYTES);
             if (requestLine == null) return;
             String rangeHeader = null;
+            int headerCount = 0;
             String hdr;
-            while ((hdr = reader.readLine()) != null && !hdr.isEmpty()) {
+            while ((hdr = readLineBounded(clientIn, MAX_HEADER_LINE_BYTES)) != null && !hdr.isEmpty()) {
+                headerCount++;
+                if (headerCount > MAX_HEADER_LINES) {
+                    headersSent = true;
+                    sendError(out, 431, "Request Header Fields Too Large");
+                    return;
+                }
                 if (hdr.toLowerCase(Locale.US).startsWith("range:")) {
-                    rangeHeader = hdr.substring(6).trim();
+                    rangeHeader = sanitizeHeaderValue(hdr.substring(6), null);
                 }
             }
             String[] parts = requestLine.split(" ");
-            if (parts.length < 2) return;
+            if (parts.length < 2) {
+                headersSent = true;
+                sendError(out, 400, "Bad Request");
+                return;
+            }
             String method = parts[0].toUpperCase(Locale.US);
             boolean isHead = "HEAD".equals(method);
+            if (!"GET".equals(method) && !isHead) {
+                headersSent = true;
+                sendError(out, 405, "Method Not Allowed");
+                return;
+            }
             String pathAndQuery = parts[1];
             int qIdx = pathAndQuery.indexOf('?');
-            if (qIdx < 0) return;
-
+            if (qIdx < 0) {
+                headersSent = true;
+                sendError(out, 403, "Forbidden");
+                return;
+            }
+            String reqPath = pathAndQuery.substring(0, qIdx);
+            String pathToken = extractPathToken(reqPath);
+            String queryToken = "";
             String targetUrl = "";
             String ua = "";
             String rf = "";
@@ -439,11 +578,19 @@ public final class TvStreamProxy {
                 String k = kv.substring(0, eq);
                 String v = URLDecoder.decode(kv.substring(eq + 1), "UTF-8");
                 if ("u".equals(k)) targetUrl = v;
-                else if ("ua".equals(k)) ua = v;
-                else if ("rf".equals(k)) rf = v;
+                else if ("ua".equals(k)) ua = sanitizeHeaderValue(v, "");
+                else if ("rf".equals(k)) rf = sanitizeHeaderValue(v, "");
+                else if ("t".equals(k)) queryToken = v;
             }
-            if (TextUtils.isEmpty(targetUrl)) {
-                sendError(socket.getOutputStream(), 400, "Bad Request");
+            String suppliedToken = !TextUtils.isEmpty(pathToken) ? pathToken : queryToken;
+            if (!constantTimeTokenEquals(mToken, suppliedToken)) {
+                headersSent = true;
+                sendError(out, 403, "Forbidden");
+                return;
+            }
+            if (!isAllowedUpstreamUrl(targetUrl)) {
+                headersSent = true;
+                sendError(out, 403, "Forbidden");
                 return;
             }
 
@@ -464,14 +611,19 @@ public final class TvStreamProxy {
 
             Response resp = client.newCall(req.build()).execute();
             try {
-                OutputStream out = socket.getOutputStream();
                 ResponseBody body = resp.body();
                 if (!resp.isSuccessful() || (!isHead && body == null)) {
-                    sendError(out, resp.code(), resp.message());
+                    headersSent = true;
+                    sendError(out, resp.code(), sanitizeHeaderValue(resp.message(), "Error"));
                     return;
                 }
-                String ct = resp.header("Content-Type", "application/octet-stream");
+                String ct = sanitizeHeaderValue(resp.header("Content-Type"), "application/octet-stream");
                 String finalUrl = resp.request().url().toString();
+                if (!isAllowedUpstreamUrl(finalUrl)) {
+                    headersSent = true;
+                    sendError(out, 403, "Forbidden");
+                    return;
+                }
                 boolean isM3u8 = isPlaylistResponse(ct, finalUrl);
 
                 if (isHead) {
@@ -484,6 +636,7 @@ public final class TvStreamProxy {
                     }
                     h.append("Accept-Ranges: bytes\r\n");
                     h.append("Connection: close\r\n\r\n");
+                    headersSent = true;
                     out.write(h.toString().getBytes("US-ASCII"));
                     out.flush();
                     return;
@@ -493,21 +646,21 @@ public final class TvStreamProxy {
                 // and extension-less URLs (e.g. /live/play?id=cctv1). Sniff the first 64 bytes for
                 // #EXTM3U so we never miss rewriting HTTPS segments inside extension-less playlists.
                 if (isM3u8) {
-                    String text = body.string();
+                    if (body.contentLength() > MAX_M3U8_BYTES) {
+                        headersSent = true;
+                        sendError(out, 502, "Playlist Too Large");
+                        return;
+                    }
+                    String text = readBoundedUtf8(body.byteStream(), null, 0, MAX_M3U8_BYTES);
+                    headersSent = true;
                     writeRewrittenPlaylist(out, text, finalUrl, ua, rf);
                 } else {
                     InputStream in = body.byteStream();
                     byte[] firstBuf = new byte[16 * 1024];
                     int firstRead = in.read(firstBuf);
                     if (firstRead > 0 && looksLikeM3u8Prefix(firstBuf, firstRead)) {
-                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(8192);
-                        baos.write(firstBuf, 0, firstRead);
-                        byte[] tmp = new byte[8192];
-                        int r;
-                        while (mRunning && baos.size() < 2 * 1024 * 1024 && (r = in.read(tmp)) >= 0) {
-                            baos.write(tmp, 0, r);
-                        }
-                        String text = new String(baos.toByteArray(), "UTF-8");
+                        String text = readBoundedUtf8(in, firstBuf, firstRead, MAX_M3U8_BYTES);
+                        headersSent = true;
                         writeRewrittenPlaylist(out, text, finalUrl, ua, rf);
                     } else {
                         StringBuilder h = new StringBuilder();
@@ -518,11 +671,12 @@ public final class TvStreamProxy {
                         if (len >= 0) {
                             h.append("Content-Length: ").append(len).append("\r\n");
                         }
-                        String cr = resp.header("Content-Range");
+                        String cr = sanitizeHeaderValue(resp.header("Content-Range"), null);
                         if (!TextUtils.isEmpty(cr)) {
                             h.append("Content-Range: ").append(cr).append("\r\n");
                         }
                         h.append("Connection: close\r\n\r\n");
+                        headersSent = true;
                         out.write(h.toString().getBytes("US-ASCII"));
                         if (firstRead > 0) {
                             out.write(firstBuf, 0, firstRead);
@@ -542,9 +696,11 @@ public final class TvStreamProxy {
             if (mRunning) {
                 Log.w(TAG, "proxy stream error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             }
-            try {
-                sendError(socket.getOutputStream(), 502, "Upstream TLS/IO Error");
-            } catch (Throwable ignored) {
+            if (!headersSent) {
+                try {
+                    sendError(socket.getOutputStream(), 502, "Upstream TLS/IO Error");
+                } catch (Throwable ignored) {
+                }
             }
         } finally {
             try {
@@ -554,12 +710,77 @@ public final class TvStreamProxy {
         }
     }
 
+    private static String extractPathToken(String path) {
+        if (TextUtils.isEmpty(path) || !path.startsWith("/")) return "";
+        int secondSlash = path.indexOf('/', 1);
+        if (secondSlash <= 1) return "";
+        String suffix = path.substring(secondSlash);
+        if (!"/stream".equals(suffix) && !"/stream.m3u8".equals(suffix)) {
+            return "";
+        }
+        return path.substring(1, secondSlash);
+    }
+
+    private static boolean constantTimeTokenEquals(String expected, String actual) {
+        if (expected == null || actual == null) return false;
+        try {
+            return MessageDigest.isEqual(expected.getBytes("UTF-8"), actual.getBytes("UTF-8"));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String readLineBounded(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                break;
+            }
+            if (baos.size() >= maxBytes) {
+                throw new IOException("HTTP header line exceeds " + maxBytes + " bytes");
+            }
+            baos.write(b);
+        }
+        if (b == -1 && baos.size() == 0) {
+            return null;
+        }
+        byte[] raw = baos.toByteArray();
+        int len = raw.length;
+        if (len > 0 && raw[len - 1] == '\r') {
+            len--;
+        }
+        return new String(raw, 0, len, "US-ASCII");
+    }
+
+    private String readBoundedUtf8(InputStream in, byte[] prefix, int prefixLen, int maxBytes)
+            throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+        if (prefix != null && prefixLen > 0) {
+            if (prefixLen > maxBytes) {
+                throw new IOException("playlist exceeds " + maxBytes + " bytes");
+            }
+            baos.write(prefix, 0, prefixLen);
+        }
+        byte[] tmp = new byte[8192];
+        int r;
+        while (mRunning && (r = in.read(tmp)) >= 0) {
+            if (r == 0) continue;
+            if (baos.size() + r > maxBytes) {
+                throw new IOException("playlist exceeds " + maxBytes + " bytes");
+            }
+            baos.write(tmp, 0, r);
+        }
+        return new String(baos.toByteArray(), "UTF-8");
+    }
+
     private void writeRewrittenPlaylist(OutputStream out, String text, String finalUrl,
                                         String ua, String rf) throws IOException {
         // API < 24 (the shipping head unit) gets the lowest rendition only; see
         // rewriteM3u8Manifest(...) for the 64 KB access-unit limit this works around.
-        boolean lowestVariantOnly = Build.VERSION.SDK_INT < 24;
-        String rewritten = rewriteM3u8Manifest(text, finalUrl, mPort, ua, rf, lowestVariantOnly);
+        boolean lowestVariantOnly = com.android.systemui.PlatformSdk.get() < 24;
+        String rewritten = rewriteM3u8Manifest(
+                text, finalUrl, mPort, ua, rf, lowestVariantOnly, mToken);
         byte[] bytes = rewritten.getBytes("UTF-8");
         String header = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: application/vnd.apple.mpegurl\r\n"
@@ -597,7 +818,8 @@ public final class TvStreamProxy {
 
     private static void sendError(OutputStream out, int code, String msg) {
         try {
-            String resp = "HTTP/1.1 " + code + " " + (msg == null ? "Error" : msg)
+            String safeMsg = sanitizeHeaderValue(msg, "Error");
+            String resp = "HTTP/1.1 " + code + " " + safeMsg
                     + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             out.write(resp.getBytes("US-ASCII"));
             out.flush();
@@ -620,7 +842,7 @@ public final class TvStreamProxy {
                 .protocols(Arrays.asList(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .connectionPool(new ConnectionPool(6, 2, TimeUnit.MINUTES))
                 .followRedirects(true)
-                .followSslRedirects(true)
+                .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
@@ -628,7 +850,21 @@ public final class TvStreamProxy {
                 .dns(new Dns() {
                     @Override
                     public List<InetAddress> lookup(String hostname) throws UnknownHostException {
-                        List<InetAddress> addrs = new ArrayList<InetAddress>(Dns.SYSTEM.lookup(hostname));
+                        if (isLoopbackHost(hostname)) {
+                            throw new UnknownHostException("loopback target blocked: " + hostname);
+                        }
+                        List<InetAddress> resolved = Dns.SYSTEM.lookup(hostname);
+                        List<InetAddress> addrs = new ArrayList<InetAddress>(resolved.size());
+                        for (int i = 0; i < resolved.size(); i++) {
+                            InetAddress a = resolved.get(i);
+                            if (a.isLoopbackAddress() || a.isAnyLocalAddress()) {
+                                continue;
+                            }
+                            addrs.add(a);
+                        }
+                        if (addrs.isEmpty()) {
+                            throw new UnknownHostException("loopback target blocked: " + hostname);
+                        }
                         Collections.sort(addrs, new Comparator<InetAddress>() {
                             @Override
                             public int compare(InetAddress a, InetAddress b) {

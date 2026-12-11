@@ -48,6 +48,7 @@ public class KeyButtonView extends ImageView {
     private boolean mHadLongPress;
 
     private ValueAnimator mGlowAnimator;
+    private ValueAnimator mGlowScaleAnimator;
 
     private final Runnable mCheckLongPress = new Runnable() {
         @Override
@@ -138,6 +139,20 @@ public class KeyButtonView extends ImageView {
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        mHandler.removeCallbacks(mCheckLongPress);
+        if (mGlowAnimator != null) {
+            mGlowAnimator.cancel();
+            mGlowAnimator = null;
+        }
+        if (mGlowScaleAnimator != null) {
+            mGlowScaleAnimator.cancel();
+            mGlowScaleAnimator = null;
+        }
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     public boolean performClick() {
         return super.performClick();
     }
@@ -190,16 +205,19 @@ public class KeyButtonView extends ImageView {
     }
 
     private void animateGlowScale(float target) {
-        ValueAnimator anim = ValueAnimator.ofFloat(mGlowScale, target);
-        anim.setDuration(150);
-        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+        if (mGlowScaleAnimator != null) {
+            mGlowScaleAnimator.cancel();
+        }
+        mGlowScaleAnimator = ValueAnimator.ofFloat(mGlowScale, target);
+        mGlowScaleAnimator.setDuration(150);
+        mGlowScaleAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
                 mGlowScale = (Float) animation.getAnimatedValue();
                 invalidate();
             }
         });
-        anim.start();
+        mGlowScaleAnimator.start();
     }
 
     void sendEvent(int action, int flags) {

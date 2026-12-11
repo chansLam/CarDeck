@@ -34,6 +34,7 @@ public class WTFanSpeedBar extends View {
     private int mActiveColor = 0xFF4A86B9;
     private int mAccentBright = 0xFF76A4CA;
     private int mRailColor = 0x33FFFFFF;
+    private boolean mThemeApplied;
     private int mMax = 8;
     private int mProgress = 3;
     private boolean mShaderDirty = true;
@@ -55,6 +56,13 @@ public class WTFanSpeedBar extends View {
 
     public void applyTheme(CarDeckTheme.Palette palette) {
         if (palette == null) return;
+        if (mThemeApplied
+                && mActiveColor == palette.accent
+                && mAccentBright == palette.accentBright
+                && mRailColor == palette.markerInactive) {
+            return;
+        }
+        mThemeApplied = true;
         mActiveColor = palette.accent;
         mAccentBright = palette.accentBright;
         mRailColor = palette.markerInactive;

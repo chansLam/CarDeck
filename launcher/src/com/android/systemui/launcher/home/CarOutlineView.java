@@ -159,14 +159,20 @@ public final class CarOutlineView extends View {
                 try {
                     final Bitmap bitmap = decodeArtwork(resource, sourceRegion,
                             themeId == CarDeckTheme.THEME_SIMPLE);
+                    if (bitmap == null) {
+                        return;
+                    }
                     MainThreadAndObservers.mainHandler().post(new Runnable() {
                         @Override
                         public void run() {
+                            if (bitmap.isRecycled()) {
+                                return;
+                            }
                             mArtworkCache[themeId] = bitmap;
                             invalidate();
                         }
                     });
-                } catch (IOException | RuntimeException e) {
+                } catch (Throwable e) {
                     Log.w("CarDeck.TpmsArt", "Unable to decode car artwork for theme " + themeId, e);
                 }
             }
@@ -177,11 +183,17 @@ public final class CarOutlineView extends View {
     private Bitmap decodeArtwork(int resource, Rect sourceRegion, boolean simple) throws IOException {
         try (InputStream stream = getResources().openRawResource(resource)) {
             BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(stream, false);
+            if (decoder == null) {
+                return null;
+            }
             try {
                 BitmapFactory.Options options = new BitmapFactory.Options();
                 options.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 options.inScaled = false;
                 Bitmap bitmap = decoder.decodeRegion(sourceRegion, options);
+                if (bitmap == null) {
+                    return null;
+                }
                 if (simple) {
                     Bitmap masked = maskSimpleArtwork(bitmap, sourceRegion);
                     bitmap.recycle();

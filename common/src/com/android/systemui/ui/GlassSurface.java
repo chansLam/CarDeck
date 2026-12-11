@@ -1004,13 +1004,14 @@ public class GlassSurface extends Drawable {
         float h = mBoundsRect.height();
         if (w <= 0f || h <= 0f) return;
         float radius = effectiveRadius(w, h);
-        long drawStartMs = android.os.SystemClock.uptimeMillis();
+        boolean measureStartup = sStartupDrawMs < 0L;
+        long drawStartMs = measureStartup ? android.os.SystemClock.uptimeMillis() : 0L;
         try {
             drawInternal(canvas, bounds, w, h, radius);
         } catch (Throwable ignored) {
             // Never allow transient Canvas/Shader/Bitmap errors to crash SystemUI or Launcher.
         } finally {
-            if (sStartupDrawMs < 0L) {
+            if (measureStartup && sStartupDrawMs < 0L) {
                 sStartupDrawMs = Math.max(0L, android.os.SystemClock.uptimeMillis() - drawStartMs);
                 android.util.Log.i(com.android.systemui.CarDeckApplication.TAG,
                         "PERF.home.phase.glass_shader_compile=" + sStartupDrawMs + "ms");

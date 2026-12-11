@@ -21,7 +21,7 @@ internal class HostChrome(private val activity: CarPlayHostActivity) {
     fun buildSystemAppsMenu(apps: List<CarAppCatalog.App>): View =
         CarPlayAppPanels.buildAppsPopup(
             activity,
-            CarPlayAppPanels.shownApps(activity, apps),
+            apps,
             onLaunch = { app ->
                 closeSystemAppsMenu()
                 activity.launchHeadUnitApp(app)
@@ -43,19 +43,24 @@ internal class HostChrome(private val activity: CarPlayHostActivity) {
         activity.controller?.sendTouch(emptyList())
         activity.systemAppsOpen = true
         activity.gestureOverlay?.visibility = View.GONE
-        val cached = CarAppCatalog.peek()
-        if (cached != null) replaceSystemAppsMenu(cached)
+        val cached = CarAppCatalog.cachedDesktopApps()
+        CarAppCatalog.logDesktopApps(activity, cached, if (cached == null) "desktop-pending" else "desktop-cache")
+        if (cached != null) replaceSystemAppsMenu(cached.apps)
         activity.systemAppsMenu?.visibility = View.VISIBLE
         activity.syncFullscreenChrome()
         updateDebugOverlays()
         val loadId = ++activity.appsMenuLoadGeneration
-        if (cached != null && !CarAppCatalog.isStale()) return
         activity.appsCatalogExecutor.execute {
-            val apps = runCatching { CarAppCatalog.enumerate(activity.applicationContext, forceRefresh = true) }
-                .getOrElse { emptyList() }
+            val snapshot = CarAppCatalog.loadDesktopApps(activity)
+            val source = when {
+                snapshot == null -> "desktop-unavailable"
+                snapshot === cached -> "desktop-fallback"
+                else -> "desktop"
+            }
+            CarAppCatalog.logDesktopApps(activity, snapshot, source)
             activity.runOnUiThread {
                 if (loadId != activity.appsMenuLoadGeneration || !activity.systemAppsOpen || activity.shuttingDown.get()) return@runOnUiThread
-                replaceSystemAppsMenu(apps)
+                if (snapshot != null) replaceSystemAppsMenu(snapshot.apps)
                 activity.systemAppsMenu?.visibility = View.VISIBLE
                 activity.syncFullscreenChrome()
                 updateDebugOverlays()

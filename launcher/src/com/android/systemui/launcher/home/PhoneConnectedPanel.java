@@ -100,7 +100,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
     private final Runnable mRefreshRunnable = new Runnable() {
         @Override
         public void run() {
-            refresh();
+            if (mAttached) {
+                refresh();
+            }
         }
     };
 
@@ -282,6 +284,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
             @Override
             public void onResult(boolean ok, String diagnostic) {
                 mAutoHotspotInFlight = false;
+                if (!mAttached) {
+                    return;
+                }
                 rebuildMiddle();
                 if (!ok && !mWifi.isHotspotEnabled()) {
                     showError("热点打开失败");
@@ -343,6 +348,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
             @Override
             public void run() {
                 mAutoHotspotInFlight = false;
+                if (!mAttached) {
+                    return;
+                }
                 refresh();
                 if (WirelessHotspotMode.MANUAL == mode && !mWifi.isHotspotEnabled()) {
                     showError("热点打开失败");
@@ -394,6 +402,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
                         mWifi.enableWifiAsync(new PhoneWifiSource.ResultCallback() {
                             @Override
                             public void onResult(boolean ok) {
+                                if (!mAttached) {
+                                    return;
+                                }
                                 refresh();
                                 if (!ok) {
                                     showError("打开 Wi-Fi 失败");
@@ -445,6 +456,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
                             new PhoneWifiSource.DetailedResultCallback() {
                                 @Override
                                 public void onResult(boolean ok, String diagnostic) {
+                                    if (!mAttached) {
+                                        return;
+                                    }
                                     refresh();
                                     if (!ok && !mWifi.isHotspotEnabled()) {
                                         showError("热点打开失败");
@@ -529,6 +543,9 @@ public final class PhoneConnectedPanel extends LinearLayout {
                         mWifi.saveHotspot(newSsid, newPass, new PhoneWifiSource.ResultCallback() {
                             @Override
                             public void onResult(boolean ok) {
+                                if (!mAttached) {
+                                    return;
+                                }
                                 refresh();
                                 if (!ok) {
                                     showError("热点重启失败");

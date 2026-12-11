@@ -32,8 +32,18 @@ public final class UnitConfig {
 
     private static volatile String sCarType;
     private static volatile boolean sCarTypeRead;
+    private static final long RETRY_MS = 5000L;
+    /** Reprobe gate while {@code coagent.settings} is still missing. */
+    private static volatile long sNextRetryMs;
 
     private UnitConfig() {
+    }
+
+    /** Drops the cached car type so the next read follows a late {@code coagent} ready. */
+    public static void invalidate() {
+        sCarTypeRead = false;
+        sCarType = null;
+        sNextRetryMs = 0L;
     }
 
     /** Warms up {@link #carType(Context)} on a background thread so first shade open never blocks. */
@@ -56,9 +66,15 @@ public final class UnitConfig {
         if (sCarTypeRead) {
             return sCarType;
         }
-        sCarTypeRead = true;
+        // A missing binder at boot is not an answer: retry on demand (spaced out) so a late
+        // coagent.settings still upgrades the plate from the signal heuristic to the real variant.
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now < sNextRetryMs) {
+            return sCarType;
+        }
         IBinder binder = com.android.systemui.core.ipc.HiddenApiBridge.getService(SERVICE_NAME);
         if (binder == null) {
+            sNextRetryMs = now + RETRY_MS;
             Diag.data(context, "UNIT.carType", SERVICE_NAME + " missing");
             return null;
         }
@@ -70,9 +86,11 @@ public final class UnitConfig {
             reply.readException();
             String value = reply.readString();
             sCarType = value;
+            sCarTypeRead = true;
             Diag.data(context, "UNIT.carType", "getCurCarType=" + value);
             return value;
         } catch (Throwable t) {
+            sNextRetryMs = now + RETRY_MS;
             Log.w(TAG, "getCurCarType failed: " + t);
             Diag.data(context, "UNIT.carType", "read failed: " + t.getClass().getSimpleName());
             return null;
@@ -90,16 +108,23 @@ public final class UnitConfig {
         return airVariantFor(carType(context));
     }
 
+    /**
+     * Factory layout key for the car type. Verbatim {@code PhoneStatusBar.initACAndBrightness()}:
+     * substring match in this exact order ({@code 10} first), otherwise null.
+     */
     public static String airVariantFor(String carType) {
-        if (carType == null || carType.trim().isEmpty()) {
+        if (carType == null) {
             return null;
         }
         String t = carType.trim();
+        if (t.length() == 0) {
+            return null;
+        }
         if (t.contains("10")) {
             return "high";
         }
-        if (t.contains("4") || t.contains("5") || t.contains("7") || t.contains("8")
-                || t.contains("9")) {
+        if (t.contains("4") || t.contains("5") || t.contains("7")
+                || t.contains("8") || t.contains("9")) {
             return "medium";
         }
         if (t.contains("1") || t.contains("2") || t.contains("3") || t.contains("6")) {

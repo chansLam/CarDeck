@@ -28,7 +28,8 @@ import com.android.systemui.ui.CarDeckTheme;
  * CAN module reports {@code Option_SmartVentilate == ON}. v2 moves it onto the shared
  * 720 x 128 {@link HudMetrics} plate and the common baseline like every other HUD.
  *
- * <p>CarDeck reads the same intent through {@code Settings.System.smart_ventilate} (1 = ON).
+ * <p>The live trigger is the CAN callback {@code Option_SmartVentilate=ON}
+ * ({@link CanLightHeightBridge}). {@code Settings.System.smart_ventilate} remains the debug key.
  */
 public class SmartVentilatePanel {
     private static final String TAG = "SmartVentilatePanel";
@@ -67,7 +68,23 @@ public class SmartVentilatePanel {
 
     private SmartVentilatePanel(Context context) {
         mContext = context;
-        mRoot = LayoutInflater.from(context).inflate(R.layout.smart_ventilate_panel, null);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ensureBuilt();
+        } else {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    ensureBuilt();
+                }
+            });
+        }
+    }
+
+    private void ensureBuilt() {
+        if (mDialog != null) {
+            return;
+        }
+        mRoot = LayoutInflater.from(mContext).inflate(R.layout.smart_ventilate_panel, null);
         Frost.bindAll(mRoot);
         mText = (TextView) mRoot.findViewById(R.id.smart_ventilate_text);
         initDialog();
@@ -140,6 +157,26 @@ public class SmartVentilatePanel {
     }
 
     public void show() {
+        showInternal(false);
+    }
+
+    /** Emulator inspection: show and hold the card until dismiss() is called. */
+    public void showForDebug() {
+        showInternal(true);
+    }
+
+    private void showInternal(final boolean holdForDebug) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    showInternal(holdForDebug);
+                }
+            });
+            return;
+        }
+        ensureBuilt();
+        mHoldForDebug = holdForDebug;
         PlateGate.showOnly(PlateGate.VENTILATE);
         mHandler.removeCallbacks(mTimeout);
         CarDeckTheme.Palette palette = CarDeckTheme.current(mContext);
@@ -166,10 +203,22 @@ public class SmartVentilatePanel {
     }
 
     public void dismiss() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    dismiss();
+                }
+            });
+            return;
+        }
+        mHoldForDebug = false;
         mHandler.removeCallbacks(mTimeout);
         if (mDialog != null && mDialog.isShowing()) {
             try {
-                HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                if (mDialog.getWindow() != null) {
+                    HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                }
                 mDialog.dismiss();
             } catch (Throwable t) {
                 Log.w(TAG, "dismiss failed: " + t);
@@ -178,21 +227,27 @@ public class SmartVentilatePanel {
     }
 
     public void onConfigurationChanged() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    onConfigurationChanged();
+                }
+            });
+            return;
+        }
         if (mText != null) {
             mText.setText(R.string.smart_ventilate_text);
         }
     }
 
-    /** Emulator inspection: show and hold the card until dismiss() is called. */
-    public void showForDebug() {
-        mHoldForDebug = true;
-        show();
-        mHandler.removeCallbacks(mTimeout);
-    }
-
     public void onDestroy() {
         dismiss();
-        sInstance = null;
+        synchronized (SmartVentilatePanel.class) {
+            if (sInstance == this) {
+                sInstance = null;
+            }
+        }
     }
 
     /** Dialogs need FLAG_ALT_FOCUSABLE_IM (privateFlags 0x20); the field is hidden since SDK 30. */

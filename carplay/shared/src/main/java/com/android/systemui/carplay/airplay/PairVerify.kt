@@ -41,11 +41,13 @@ class PairVerify(
 
     private fun m2(tlv: Map<Int, ByteArray>): ByteArray {
         val clientEphemeralPublicKey = tlv[TYPE_PUBLIC_KEY] ?: return err(2)
+        if (clientEphemeralPublicKey.size != X25519_KEY_BYTES) return err(2)
         val pair = AirPlayCrypto.x25519Generate()
+        val shared = AirPlayCrypto.x25519Shared(pair.privateKey, clientEphemeralPublicKey)
+        if (shared.size != X25519_KEY_BYTES || shared.all { it == 0.toByte() }) return err(2)
+
         ephemeralPublicKey = pair.publicKey
         this.clientEphemeralPublicKey = clientEphemeralPublicKey
-
-        val shared = AirPlayCrypto.x25519Shared(pair.privateKey, clientEphemeralPublicKey)
         sharedSecret = shared
         val encryptionKey = AirPlayCrypto.hkdfSha512(shared, VERIFY_ENCRYPT_SALT.asciiBytes(), VERIFY_ENCRYPT_INFO.asciiBytes())
         this.encryptionKey = encryptionKey
@@ -115,6 +117,7 @@ class PairVerify(
         const val TYPE_STATE = 0x06
         const val TYPE_ERROR = 0x07
         const val TYPE_SIGNATURE = 0x0a
+        const val X25519_KEY_BYTES = 32
         const val ERROR_AUTHENTICATION = 2
         const val VERIFY_ENCRYPT_SALT = "Pair-Verify-Encrypt-Salt"
         const val VERIFY_ENCRYPT_INFO = "Pair-Verify-Encrypt-Info"

@@ -1,6 +1,5 @@
 package com.android.systemui.carplay.connect
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.Inet4Address
@@ -8,9 +7,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Short-lived local HTTP server serving a single diagnostic report over LAN/hotspot with a
@@ -26,6 +29,11 @@ class DiagnosticDownloadServer private constructor(
 ) {
     @Volatile private var closed = false
     private val downloadCompleted = AtomicBoolean(false)
+    private val invalidTokenProbes = AtomicInteger(0)
+    private val activeClients = AtomicInteger(0)
+    private val clientExecutor = Executors.newFixedThreadPool(MAX_CONCURRENT_CLIENTS) { task ->
+        Thread(task, "cardeck-report-http-client").apply { isDaemon = true }
+    }
 
     val port: Int get() = socket.localPort
 
@@ -37,20 +45,22 @@ class DiagnosticDownloadServer private constructor(
                 } catch (_: IOException) {
                     break
                 }
+                if (closed || activeClients.incrementAndGet() > MAX_CONCURRENT_CLIENTS) {
+                    activeClients.decrementAndGet()
+                    runCatching { client.close() }
+                    continue
+                }
                 try {
-                    client.soTimeout = 4_000
-                    val request = readHead(client.getInputStream())
-                    val reply = diagnosticHttpReply(request, body, fileName, token)
-                    val out = client.getOutputStream()
-                    out.write(reply.header)
-                    if (reply.body != null) out.write(reply.body)
-                    out.flush()
-                    if (reply.completedDownload && downloadCompleted.compareAndSet(false, true)) {
-                        runCatching { onDownloaded() }
-                        close()
+                    clientExecutor.execute {
+                        try {
+                            handleClient(client)
+                        } finally {
+                            activeClients.decrementAndGet()
+                            runCatching { client.close() }
+                        }
                     }
-                } catch (_: IOException) {
-                } finally {
+                } catch (_: Exception) {
+                    activeClients.decrementAndGet()
                     runCatching { client.close() }
                 }
             }
@@ -68,15 +78,41 @@ class DiagnosticDownloadServer private constructor(
         }, "cardeck-report-http-limit").apply { isDaemon = true; start() }
     }
 
+    private fun handleClient(client: Socket) {
+        try {
+            client.soTimeout = CLIENT_TIMEOUT_MILLIS
+            val deadlineNanos = System.nanoTime() + CLIENT_HEAD_DEADLINE_NANOS
+            val request = readHead(client.getInputStream(), deadlineNanos)
+            val reply = diagnosticHttpReply(request, body, fileName, token)
+            val out = client.getOutputStream()
+            out.write(reply.header)
+            if (reply.body != null) out.write(reply.body)
+            out.flush()
+            if (reply.completedDownload && downloadCompleted.compareAndSet(false, true)) {
+                runCatching { onDownloaded() }
+                close()
+            } else if (reply.invalidToken && invalidTokenProbes.incrementAndGet() >= MAX_INVALID_TOKEN_PROBES) {
+                close()
+            }
+        } catch (_: IOException) {
+        }
+    }
+
     fun close() {
         if (closed) return
         closed = true
         runCatching { socket.close() }
+        runCatching { clientExecutor.shutdownNow() }
     }
 
     companion object {
         private const val LIFETIME_NANOS = 180_000_000_000L
         private const val PREFERRED_PORT = 18765
+        private const val TOKEN_BYTES = 16
+        private const val CLIENT_TIMEOUT_MILLIS = 4_000
+        private const val CLIENT_HEAD_DEADLINE_NANOS = 4_000_000_000L
+        private const val MAX_CONCURRENT_CLIENTS = 4
+        internal const val MAX_INVALID_TOKEN_PROBES = 20
 
         @JvmStatic
         @JvmOverloads
@@ -88,24 +124,25 @@ class DiagnosticDownloadServer private constructor(
         ): DiagnosticDownloadServer? {
             val host = advertise ?: selectLanIpv4(localIpv4())?.hostAddress ?: return null
             val token = token()
-            val socket = bind()
+            val socket = bind(host)
             val port = socket.localPort
             return DiagnosticDownloadServer(socket, body, fileName, token, "http://$host:$port/d/$token", onDownloaded)
         }
 
-        private fun bind(): ServerSocket {
+        private fun bind(host: String): ServerSocket {
+            val bindAddress = InetAddress.getByName(host)
             val preferred = ServerSocket()
             try {
-                preferred.bind(InetSocketAddress(PREFERRED_PORT))
+                preferred.bind(InetSocketAddress(bindAddress, PREFERRED_PORT))
                 return preferred
             } catch (_: IOException) {
                 runCatching { preferred.close() }
             }
-            return ServerSocket(0)
+            return ServerSocket(0, 50, bindAddress)
         }
 
         private fun token(): String {
-            val bytes = ByteArray(8)
+            val bytes = ByteArray(TOKEN_BYTES)
             SecureRandom().nextBytes(bytes)
             return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
         }
@@ -116,6 +153,7 @@ class DiagnosticHttpReply(
     val header: ByteArray,
     val body: ByteArray?,
     val completedDownload: Boolean = false,
+    val invalidToken: Boolean = false,
 )
 
 fun diagnosticHttpReply(request: String, body: ByteArray, fileName: String, token: String): DiagnosticHttpReply {
@@ -125,7 +163,9 @@ fun diagnosticHttpReply(request: String, body: ByteArray, fileName: String, toke
     val method = parts[0]
     if (method != "GET" && method != "HEAD") return httpStatus(405, "Method Not Allowed")
     val path = parts[1].substringBefore('?')
-    if (path != "/d/$token") return httpStatus(404, "Not Found")
+    val expected = "/d/$token".toByteArray(Charsets.UTF_8)
+    val actual = path.toByteArray(Charsets.UTF_8)
+    if (!MessageDigest.isEqual(expected, actual)) return httpStatus(404, "Not Found", invalidToken = true)
     val safeName = fileName.filter { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }.ifEmpty { "report.txt" }
     val header = buildString {
         append("HTTP/1.1 200 OK\r\n")
@@ -171,24 +211,36 @@ private fun rankLanIpv4(address: Inet4Address): Int {
     }
 }
 
-private fun httpStatus(code: Int, reason: String): DiagnosticHttpReply {
+private fun httpStatus(code: Int, reason: String, invalidToken: Boolean = false): DiagnosticHttpReply {
     val text = reason.toByteArray(Charsets.US_ASCII)
     val header = "HTTP/1.1 $code $reason\r\nContent-Type: text/plain\r\nContent-Length: ${text.size}\r\nConnection: close\r\n\r\n"
         .toByteArray(Charsets.US_ASCII)
-    return DiagnosticHttpReply(header, text)
+    return DiagnosticHttpReply(header, text, invalidToken = invalidToken)
 }
 
-private fun readHead(input: InputStream): String {
-    val buf = ByteArrayOutputStream()
-    while (buf.size() < 8192) {
+private const val MAX_HEAD_BYTES = 8192
+
+internal fun readHead(input: InputStream, deadlineNanos: Long = Long.MAX_VALUE): String {
+    val buf = ByteArray(MAX_HEAD_BYTES)
+    var len = 0
+    var matched = 0
+    while (len < buf.size) {
+        if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() > deadlineNanos) {
+            throw IOException("HTTP header read timed out")
+        }
         val value = input.read()
         if (value < 0) break
-        buf.write(value)
-        val raw = buf.toByteArray()
-        val n = raw.size
-        if (n >= 4 && raw[n - 4] == '\r'.code.toByte() && raw[n - 3] == '\n'.code.toByte() &&
-            raw[n - 2] == '\r'.code.toByte() && raw[n - 1] == '\n'.code.toByte()
-        ) break
+        val b = value.toByte()
+        buf[len++] = b
+        matched = when {
+            matched == 0 && b == '\r'.code.toByte() -> 1
+            matched == 1 && b == '\n'.code.toByte() -> 2
+            matched == 2 && b == '\r'.code.toByte() -> 3
+            matched == 3 && b == '\n'.code.toByte() -> 4
+            b == '\r'.code.toByte() -> 1
+            else -> 0
+        }
+        if (matched == 4) break
     }
-    return buf.toByteArray().toString(Charsets.ISO_8859_1)
+    return String(buf, 0, len, Charsets.ISO_8859_1)
 }

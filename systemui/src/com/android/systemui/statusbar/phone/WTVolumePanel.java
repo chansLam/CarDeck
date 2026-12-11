@@ -8,6 +8,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -38,6 +39,12 @@ import com.android.systemui.ui.CarDeckTheme;
 public class WTVolumePanel {
     private static final String TAG = "CarDeck.WTVolumePanel";
     private static final long TIMEOUT_MS = 2000L;
+    /**
+     * Factory navigation channel: {@code WTVolumePanel} keeps navigation on Android stream 10 and
+     * never assumes a scale — it reads {@code getStreamMaxVolume(10)} / {@code getStreamVolume(10)}
+     * and writes back with {@code setStreamVolume(10, value, 4)}.
+     */
+    private static final int NAVI_STREAM = 10;
 
     private static WTVolumePanel sInstance;
 
@@ -151,6 +158,19 @@ public class WTVolumePanel {
 
     /** Seek-bar drag: the HUD may be on the MCU 0..40 scale, so follow whichever it shows. */
     private void applySeek(int progress) {
+        if (mExternalIndex == SettingVolumeContract.INDEX_NAVI && mAudioManager != null) {
+            // Factory: the navi plate drives stream 10 directly, so the seek range is the stream's
+            // own range instead of the MCU 0..40 media scale.
+            int max = mAudioManager.getStreamMaxVolume(NAVI_STREAM);
+            int value = Math.max(0, Math.min(max > 0 ? max : progress, progress));
+            try {
+                mAudioManager.setStreamVolume(NAVI_STREAM, value, 4);
+            } catch (Throwable t) {
+                Log.w(TAG, "navi setStreamVolume failed: " + t);
+            }
+            mExternalVolume = value;
+            return;
+        }
         if (mHeadUnitRead || mExternalIndex >= 0) {
             HeadUnitVolumeBridge bridge = HeadUnitVolumeBridge.get(mContext);
             bridge.setVolumeSlipAsync(mExternalIndex, progress);
@@ -175,20 +195,22 @@ public class WTVolumePanel {
         lp.token = null;
         lp.type = 2010; // factory WTVolumePanel uses 2010 (TYPE_KEYGUARD_DIALOG on KitKat)
         lp.format = android.graphics.PixelFormat.TRANSLUCENT;
-        lp.width = HudMetrics.HUD_WIDTH;
-        lp.height = HudMetrics.HUD_HEIGHT;
+        // Factory box, 1:1: WTVolumePanel sets 862 x 172 at y = 494. Every channel (media,
+        // phone, navi, tts) shares this one plate; only the title changes.
+        lp.width = HudMetrics.FACTORY_VOLUME_W;
+        lp.height = HudMetrics.FACTORY_VOLUME_H;
         lp.x = 0;
-        lp.y = HudMetrics.HUD_TOP;
+        lp.y = HudMetrics.FACTORY_VOLUME_TOP;
         // PRIVATE_FLAG_LAYOUT_CHILD_WINDOW_IN_PARENT_FRAME (0x20) is a hidden field.
         applyPrivateFlag(lp, 0x20);
         window.setAttributes(lp);
         window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-        Diag.data(mContext, "PANEL VOLUME", "w=" + HudMetrics.HUD_WIDTH
-                + " h=" + HudMetrics.HUD_HEIGHT
-                + " x=" + HudMetrics.centeredX(mContext, HudMetrics.HUD_WIDTH) + " y=" + lp.y
-                + " radius=20 bottom=" + HudMetrics.HUD_BOTTOM);
+        Diag.data(mContext, "PANEL VOLUME", "w=" + HudMetrics.FACTORY_VOLUME_W
+                + " h=" + HudMetrics.FACTORY_VOLUME_H
+                + " x=" + HudMetrics.centeredX(mContext, HudMetrics.FACTORY_VOLUME_W)
+                + " y=" + lp.y + " radius=20 factory=1:1");
     }
 
     private static void applyPrivateFlag(WindowManager.LayoutParams lp, int flag) {
@@ -299,12 +321,14 @@ public class WTVolumePanel {
         if (mProgressText != null) {
             mProgressText.setTextColor(palette.textPrimary);
         }
+        boolean callAudible = carPlayCallAudible();
         if (mHeadUnitRead && mExternalIndex < 0) {
             boolean silent = mHeadUnitMuted || mHeadUnitMedia == 0;
             mSeekBar.setMax(HeadUnitVolumeBridge.MAX_VOLUME);
             int clamped = Math.max(0, Math.min(HeadUnitVolumeBridge.MAX_VOLUME, mHeadUnitMedia));
             mSeekBar.setProgress(clamped);
-            mTitle.setText(silent ? R.string.mute : R.string.vol_multimedia);
+            mTitle.setText(silent ? R.string.mute
+                    : SettingVolumeContract.titleRes(SettingVolumeContract.INDEX_MEDIA, false, callAudible));
             mProgressText.setText(String.valueOf(mHeadUnitMedia));
             setIconRes(silent ? R.drawable.mute_dialog_image : R.drawable.volume_dialog_image);
             Diag.data(mContext, "VOLUME.hud", "hw media=" + mHeadUnitMedia + "/"
@@ -313,16 +337,33 @@ public class WTVolumePanel {
         }
         boolean muted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
         if (mExternalIndex >= 0 && mExternalVolume >= 0) {
-            mSeekBar.setMax(40);
-            int clamped = Math.max(0, Math.min(40, mExternalVolume));
+            int shown = mExternalVolume;
+            int max = HeadUnitVolumeBridge.MAX_VOLUME;
+            if (mExternalIndex == SettingVolumeContract.INDEX_NAVI) {
+                // Factory reads the platform navi stream, so neither the ceiling nor the value is
+                // the MCU 0..40 media scale: max = getStreamMaxVolume(10), value =
+                // getStreamVolume(10).
+                int naviMax = mAudioManager.getStreamMaxVolume(NAVI_STREAM);
+                if (naviMax > 0) {
+                    max = naviMax;
+                }
+                int naviVol = mAudioManager.getStreamVolume(NAVI_STREAM);
+                if (naviVol >= 0) {
+                    shown = naviVol;
+                }
+                Diag.data(mContext, "VOLUME.navi", "reported=" + mExternalVolume
+                        + " stream=" + NAVI_STREAM + " vol=" + naviVol + " max=" + naviMax);
+            }
+            mSeekBar.setMax(max);
+            int clamped = Math.max(0, Math.min(max, shown));
             mSeekBar.setProgress(clamped);
-            mProgressText.setText(String.valueOf(mExternalVolume));
+            mProgressText.setText(String.valueOf(clamped));
             mTitle.setText(SettingVolumeContract.titleRes(
-                    mExternalIndex, muted || mExternalVolume == 0));
-            setIconRes(muted || mExternalVolume == 0
+                    mExternalIndex, muted || clamped == 0, callAudible));
+            setIconRes(muted || clamped == 0
                     ? R.drawable.mute_dialog_image : R.drawable.volume_dialog_image);
             Diag.data(mContext, "VOLUME.hud", "extIdx=" + mExternalIndex
-                    + " vol=" + mExternalVolume + " muted=" + muted);
+                    + " vol=" + clamped + " reported=" + mExternalVolume + " muted=" + muted);
             return;
         }
         int max = Math.max(1, mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
@@ -330,11 +371,21 @@ public class WTVolumePanel {
         mSeekBar.setMax(max);
         int clamped = Math.max(0, Math.min(max, current));
         mSeekBar.setProgress(clamped);
-        mTitle.setText(muted ? R.string.mute : R.string.vol_multimedia);
+        mTitle.setText(muted ? R.string.mute
+                : SettingVolumeContract.titleRes(SettingVolumeContract.INDEX_MEDIA, false, callAudible));
         mProgressText.setText(String.valueOf(current));
         setIconRes(muted ? R.drawable.mute_dialog_image : R.drawable.volume_dialog_image);
         Diag.data(mContext, "VOLUME.hud", "stream=MUSIC vol=" + current + "/" + max
                 + " muted=" + muted + " hwRead=" + mHeadUnitReadTried);
+    }
+
+    private boolean carPlayCallAudible() {
+        try {
+            return Settings.System.getInt(mContext.getContentResolver(),
+                    SettingVolumeContract.CALL_AUDIBLE_SETTING, 0) != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void setIconRes(int resId) {
@@ -384,6 +435,12 @@ public class WTVolumePanel {
         ensureBuilt();
         PlateGate.showOnly(PlateGate.VOLUME);
         resetTimeout();
+        // Factory {@code WTVolumePanel.show()} is gated on mIsValidated (2 s after construction):
+        // a volume key press during boot must not flash the plate.
+        if (!AcHudPolicy.isReady(mContext)) {
+            Log.i(TAG, "show skipped: HUD not ready yet");
+            return;
+        }
         if (mDialog == null || mDialog.isShowing()) {
             return;
         }
@@ -407,8 +464,14 @@ public class WTVolumePanel {
         }
         mHandler.removeCallbacks(mTimeout);
         if (mDialog != null && mDialog.isShowing()) {
-            HudMetrics.animateOut(mDialog.getWindow().getDecorView());
-            mDialog.dismiss();
+            try {
+                if (mDialog.getWindow() != null) {
+                    HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                }
+                mDialog.dismiss();
+            } catch (Throwable t) {
+                Log.w(TAG, "dismiss volume dialog failed: " + t);
+            }
         }
     }
 

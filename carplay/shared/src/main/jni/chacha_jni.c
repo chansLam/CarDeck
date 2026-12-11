@@ -5,6 +5,9 @@
 
 #include "chacha/aead.h"
 
+#define MAX_AEAD_PLAIN_LEN ((size_t)(8u * 1024u * 1024u))
+#define MAX_AEAD_SEALED_LEN (MAX_AEAD_PLAIN_LEN + 16u)
+
 /* airplay_chacha: IETF ChaCha20-Poly1305 for the media path. Tag failure returns NULL
  * so Kotlin can throw without naming AEADBadTagException (that class fails Dalvik
  * verification on API 19). */
@@ -67,11 +70,19 @@ static jbyteArray open_arrays(JNIEnv *env, jbyteArray key, jbyteArray nonce, jby
     uint8_t key_bytes[32];
     uint8_t nonce_bytes[12];
     if (copy_fixed(env, key, key_bytes, 32) != 0 || copy_fixed(env, nonce, nonce_bytes, 12) != 0) return NULL;
+    if (sealed == NULL) return NULL;
+    jsize sealed_arr_len = (*env)->GetArrayLength(env, sealed);
+    if (sealed_arr_len < 16 || (size_t)sealed_arr_len > MAX_AEAD_SEALED_LEN) return NULL;
+    if (aad != NULL) {
+        jsize aad_arr_len = (*env)->GetArrayLength(env, aad);
+        if (aad_arr_len < 0 || (size_t)aad_arr_len > MAX_AEAD_SEALED_LEN) return NULL;
+    }
     jsize aad_len = 0;
     jsize sealed_len = 0;
     uint8_t *aad_bytes = bytes_of(env, aad, &aad_len);
+    if (aad != NULL && aad_len > 0 && aad_bytes == NULL) return NULL;
     uint8_t *sealed_bytes = bytes_of(env, sealed, &sealed_len);
-    if ((aad != NULL && aad_len > 0 && aad_bytes == NULL) || sealed_bytes == NULL || sealed_len < 16) {
+    if (sealed_bytes == NULL || sealed_len < 16 || (size_t)sealed_len > MAX_AEAD_SEALED_LEN) {
         free(aad_bytes);
         free(sealed_bytes);
         return NULL;
@@ -82,7 +93,10 @@ static jbyteArray open_arrays(JNIEnv *env, jbyteArray key, jbyteArray nonce, jby
     if ((plain_len == 0 || out != NULL) &&
         aead_open(key_bytes, nonce_bytes, aad_bytes, (size_t)aad_len, sealed_bytes, (size_t)sealed_len, out) == 0) {
         result = (*env)->NewByteArray(env, (jsize)plain_len);
-        if (result != NULL && plain_len != 0) (*env)->SetByteArrayRegion(env, result, 0, (jsize)plain_len, (const jbyte *)out);
+        if (result != NULL && plain_len != 0) {
+            (*env)->SetByteArrayRegion(env, result, 0, (jsize)plain_len, (const jbyte *)out);
+            if ((*env)->ExceptionCheck(env)) result = NULL;
+        }
     }
     free(aad_bytes);
     free(sealed_bytes);
@@ -144,13 +158,24 @@ Java_com_android_systemui_carplay_airplay_NativeChaCha_nativeOpenRange(
     uint8_t nonce_bytes[12];
     if (copy_fixed(env, key, key_bytes, 32) != 0 || copy_fixed(env, nonce, nonce_bytes, 12) != 0) return NULL;
     if (aad_length < 0 || sealed_length < 16 || aad_offset < 0 || sealed_offset < 0) return NULL;
-    if (aad != NULL && aad_offset + aad_length > (*env)->GetArrayLength(env, aad)) return NULL;
-    if (sealed == NULL || sealed_offset + sealed_length > (*env)->GetArrayLength(env, sealed)) return NULL;
+    if ((size_t)sealed_length > MAX_AEAD_SEALED_LEN || (size_t)aad_length > MAX_AEAD_SEALED_LEN) return NULL;
+    if (aad_length > 0) {
+        if (aad == NULL) return NULL;
+        jsize aad_arr_len = (*env)->GetArrayLength(env, aad);
+        if (aad_length > aad_arr_len || aad_offset > aad_arr_len - aad_length) return NULL;
+    }
+    if (sealed == NULL) return NULL;
+    jsize sealed_arr_len = (*env)->GetArrayLength(env, sealed);
+    if (sealed_length > sealed_arr_len || sealed_offset > sealed_arr_len - sealed_length) return NULL;
     uint8_t *aad_bytes = NULL;
     if (aad_length > 0) {
         aad_bytes = (uint8_t *)malloc((size_t)aad_length);
         if (aad_bytes == NULL) return NULL;
         (*env)->GetByteArrayRegion(env, aad, aad_offset, aad_length, (jbyte *)aad_bytes);
+        if ((*env)->ExceptionCheck(env)) {
+            free(aad_bytes);
+            return NULL;
+        }
     }
     uint8_t *sealed_bytes = (uint8_t *)malloc((size_t)sealed_length);
     if (sealed_bytes == NULL) {
@@ -169,7 +194,10 @@ Java_com_android_systemui_carplay_airplay_NativeChaCha_nativeOpenRange(
     if ((plain_len == 0 || out != NULL) &&
         aead_open(key_bytes, nonce_bytes, aad_bytes, (size_t)aad_length, sealed_bytes, (size_t)sealed_length, out) == 0) {
         result = (*env)->NewByteArray(env, (jsize)plain_len);
-        if (result != NULL && plain_len != 0) (*env)->SetByteArrayRegion(env, result, 0, (jsize)plain_len, (const jbyte *)out);
+        if (result != NULL && plain_len != 0) {
+            (*env)->SetByteArrayRegion(env, result, 0, (jsize)plain_len, (const jbyte *)out);
+            if ((*env)->ExceptionCheck(env)) result = NULL;
+        }
     }
     free(aad_bytes);
     free(sealed_bytes);
@@ -191,11 +219,21 @@ Java_com_android_systemui_carplay_airplay_NativeChaCha_nativeOpenRangeInto(
     if (copy_fixed(env, key, key_bytes, 32) != 0 || copy_fixed(env, nonce, nonce_bytes, 12) != 0) return -1;
     if (aad_length < 0 || aad_length > 64 || sealed_length < 16 || sealed_length > 4096 ||
         aad_offset < 0 || sealed_offset < 0 || destination_offset < 0 || destination == NULL) return -1;
-    if (aad != NULL && aad_offset + aad_length > (*env)->GetArrayLength(env, aad)) return -1;
-    if (sealed == NULL || sealed_offset + sealed_length > (*env)->GetArrayLength(env, sealed)) return -1;
+    if (aad_length > 0) {
+        if (aad == NULL) return -1;
+        jsize aad_arr_len = (*env)->GetArrayLength(env, aad);
+        if (aad_length > aad_arr_len || aad_offset > aad_arr_len - aad_length) return -1;
+    }
+    if (sealed == NULL) return -1;
+    jsize sealed_arr_len = (*env)->GetArrayLength(env, sealed);
+    if (sealed_length > sealed_arr_len || sealed_offset > sealed_arr_len - sealed_length) return -1;
     jsize plain_len = sealed_length - 16;
-    if (destination_offset > (*env)->GetArrayLength(env, destination) - plain_len) return -1;
-    if (aad_length > 0) (*env)->GetByteArrayRegion(env, aad, aad_offset, aad_length, (jbyte *)aad_stack);
+    jsize dest_arr_len = (*env)->GetArrayLength(env, destination);
+    if (plain_len > dest_arr_len || destination_offset > dest_arr_len - plain_len) return -1;
+    if (aad_length > 0) {
+        (*env)->GetByteArrayRegion(env, aad, aad_offset, aad_length, (jbyte *)aad_stack);
+        if ((*env)->ExceptionCheck(env)) return -1;
+    }
     (*env)->GetByteArrayRegion(env, sealed, sealed_offset, sealed_length, (jbyte *)sealed_stack);
     if ((*env)->ExceptionCheck(env)) return -1;
     uint8_t plain_stack[4096];

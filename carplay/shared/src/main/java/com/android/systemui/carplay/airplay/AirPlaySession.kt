@@ -518,6 +518,7 @@ class AirPlaySession(
                     if (cipher == null && pairVerify.controlKeys != null) {
                         val keys = pairVerify.controlKeys!!
                         cipher = ControlCipher(keys.readKey, keys.writeKey)
+                        runCatching { socket.soTimeout = 0 }
                         debugLog("airplay control encryption enabled")
                     }
                 }
@@ -561,6 +562,26 @@ class AirPlaySession(
     }
 
     private fun handle(request: RtspMessage.Request): RtspMessage.Response {
+        val path = request.path.substringBefore('?').lowercase()
+        val authenticated = cipher != null && pairVerify.isVerified
+        if (!authenticated) {
+            return when {
+                path.endsWith("/pair-setup") -> RtspMessage.Response(
+                    headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
+                    body = pairSetup.handle(request.body),
+                )
+                path.endsWith("/pair-verify") -> RtspMessage.Response(
+                    headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
+                    body = pairVerify.handle(request.body),
+                )
+                request.method == "GET" && path.endsWith("/info") -> handleInfo(request)
+                else -> {
+                    debugLog("airplay rejected unauthenticated ${request.method} ${request.path}")
+                    RtspMessage.Response(status = 401, statusText = "Unauthorized")
+                }
+            }
+        }
+
         when (request.method) {
             "SETUP" -> return handleSetup(request)
             "RECORD" -> {
@@ -583,7 +604,6 @@ class AirPlaySession(
             )
         }
 
-        val path = request.path.lowercase()
         return when {
             path.endsWith("/pair-setup") -> RtspMessage.Response(
                 headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
@@ -598,28 +618,7 @@ class AirPlaySession(
                 if (body == null) RtspMessage.Response(status = 400)
                 else RtspMessage.Response(headers = mapOf("Content-Type" to OCTET_CONTENT_TYPE), body = body)
             }
-            path.endsWith("/info") -> {
-                val info = AirPlayInfoPlist.build(config)
-                if (request.body.isNotEmpty()) {
-                    val requestInfo = try {
-                        BplistCodec.decode(request.body).toString()
-                    } catch (_: Exception) {
-                        "<unparseable ${request.body.size} bytes>"
-                    }
-                    debugLog("airplay /info request=$requestInfo")
-                }
-                AppLog.i(
-                    TAG,
-                    "airplay /info features=${info["features"]} " +
-                        "audioFormats=${(info["audioFormats"] as? List<*>)?.size ?: 0} " +
-                        "audioLatencies=${(info["audioLatencies"] as? List<*>)?.size ?: 0}",
-                )
-                debugLog("airplay /info displays=${info["displays"]}")
-                RtspMessage.Response(
-                    headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE),
-                    body = BplistCodec.encode(info),
-                )
-            }
+            path.endsWith("/info") -> handleInfo(request)
             request.method == "POST" && path.endsWith("/command") -> handleCommand(request)
             request.method == "POST" && path.endsWith("/feedback") -> {
                 val body = media.onFeedback(this)
@@ -634,6 +633,29 @@ class AirPlaySession(
             }
             else -> RtspMessage.Response(status = 200)
         }
+    }
+
+    private fun handleInfo(request: RtspMessage.Request): RtspMessage.Response {
+        val info = AirPlayInfoPlist.build(config)
+        if (request.body.isNotEmpty()) {
+            val requestInfo = try {
+                BplistCodec.decode(request.body).toString()
+            } catch (_: Exception) {
+                "<unparseable ${request.body.size} bytes>"
+            }
+            debugLog("airplay /info request=$requestInfo")
+        }
+        AppLog.i(
+            TAG,
+            "airplay /info features=${info["features"]} " +
+                "audioFormats=${(info["audioFormats"] as? List<*>)?.size ?: 0} " +
+                "audioLatencies=${(info["audioLatencies"] as? List<*>)?.size ?: 0}",
+        )
+        debugLog("airplay /info displays=${info["displays"]}")
+        return RtspMessage.Response(
+            headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE),
+            body = BplistCodec.encode(info),
+        )
     }
 
     private fun notifySetupResponseSent() {

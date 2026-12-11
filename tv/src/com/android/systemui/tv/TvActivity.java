@@ -257,6 +257,12 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         }
         mMain.removeCallbacksAndMessages(null);
         releasePlayer();
+        if (mSurfaceView != null) {
+            try {
+                mSurfaceView.getHolder().removeCallback(this);
+            } catch (Throwable ignored) {
+            }
+        }
         if (mSourceDialog != null && mSourceDialog.isShowing()) {
             try {
                 mSourceDialog.dismiss();
@@ -948,16 +954,28 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         mPlayer = null;
         if (mp != null) {
             try {
-                mp.setOnPreparedListener(null);
-                mp.setOnErrorListener(null);
-                mp.setOnInfoListener(null);
-                mp.setOnVideoSizeChangedListener(null);
-                if (mp.isPlaying()) {
-                    mp.stop();
+                try {
+                    mp.setOnPreparedListener(null);
+                    mp.setOnErrorListener(null);
+                    mp.setOnInfoListener(null);
+                    mp.setOnVideoSizeChangedListener(null);
+                } catch (Throwable ignored) {
                 }
-                mp.reset();
-                mp.release();
-            } catch (Throwable ignored) {
+                try {
+                    if (mp.isPlaying()) {
+                        mp.stop();
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    mp.reset();
+                } catch (Throwable ignored) {
+                }
+            } finally {
+                try {
+                    mp.release();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -1008,6 +1026,12 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         if (mFilteredChannels.isEmpty()) return;
         int idx = mCurrentChannel != null ? mFilteredChannels.indexOf(mCurrentChannel) : -1;
         int next = idx < 0 ? 0 : (idx + delta + mFilteredChannels.size()) % mFilteredChannels.size();
+        if (next >= mVisibleChannelCount) {
+            mVisibleChannelCount = Math.min(mFilteredChannels.size(), next + 1);
+            if (mAdapter != null) {
+                mAdapter.notifyDataSetChanged();
+            }
+        }
         playChannel(mFilteredChannels.get(next), 0);
         mChannelListView.smoothScrollToPosition(next);
     }

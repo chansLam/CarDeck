@@ -26,26 +26,26 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.WindowManager;
 
-import com.android.systemui.bridge.InputBridge;
 import com.android.systemui.bridge.StatusBarBridge;
 import com.android.systemui.bridge.WindowTypes;
 import com.android.systemui.carplay.host.CoagentAcBridge;
 import com.android.systemui.gesture.GestureNavigation;
 import com.android.systemui.gesture.ThreeFingerScreenshot;
 import com.android.systemui.screenshot.ScreenshotTaker;
-import com.android.systemui.recent.RecentsActivity;
 import com.android.systemui.notification.NotificationRecord;
 import com.android.systemui.notification.NotificationStack;
 import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.perf.MemoryBudgetMonitor;
+import com.android.systemui.statusbar.phone.AcHudPolicy;
 import com.android.systemui.statusbar.phone.AcSignalBridge;
 import com.android.systemui.statusbar.phone.AirConditionPanel;
 import com.android.systemui.statusbar.phone.BrightnessHud;
+import com.android.systemui.statusbar.phone.CanLightHeightBridge;
+import com.android.systemui.statusbar.phone.CarStatusBar;
 import com.android.systemui.statusbar.phone.HudMetrics;
 import com.android.systemui.statusbar.phone.OptionLightPanel;
 import com.android.systemui.statusbar.phone.PlateGate;
@@ -64,15 +64,14 @@ import com.android.systemui.ui.CarDeckTheme;
 /**
  * Hosts the SystemUI overlay windows.
  *
- * <p>Neither a status bar window nor a {@code TYPE_NAVIGATION_BAR} window is created here: the
- * launcher owns both its top status cluster and its embedded left rail ({@code DesktopRailView}),
- * so {@code PhoneWindowManager} reserves zero navigation inset and every process sees the full
- * 1920x720 display metrics. What remains here is the pull-down shade, HUDs, heads-up banner, and
- * edge gesture navigation.
+ * <p>The navigation rail is not a {@code TYPE_NAVIGATION_BAR} window: the launcher owns
+ * {@code DesktopRailView}, so {@code PhoneWindowManager} reserves zero navigation inset.
+ * A status-bar strip is added only while the desktop is not the foreground activity, so it
+ * does not cover the launcher's own cluster. The pull-down shade, HUDs and heads-up banner stay
+ * here. Edge gesture strips live in the launcher process.
  */
 public class SystemUIService extends Service implements PhoneStatusBarView.PanelGestureListener {
     private static final String TAG = "CarDeck.SystemUIService";
-    private static final java.util.concurrent.Executor KEY_INJECTOR = CarDeckBgPool.newSerialExecutor();
     private static final long PANEL_TIMEOUT_MS = 8000L;
     /** Drop-down panel command, used by the desktop process (the bar exists only outside HOME). */
     public static final String ACTION_PANEL = CarDeckActions.ACTION_PANEL;
@@ -158,25 +157,30 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
     };
 
     private WindowManager mWindowManager;
+    private ColorDrawable mShadeScrimDrawable;
+    private volatile boolean mDestroyed;
     /** Emits {@code RAIL.nonhome} once on the first non-HOME reconciliation to confirm inset = 0. */
     private boolean mNonHomeDiagLogged;
     private HeadsUpNotificationView mHeadsUpView;
     private ContentObserver mVolumeObserver;
     private BroadcastReceiver mVolumeReceiver;
+    private BroadcastReceiver mProtocolReceiver;
     private volatile IBinder mSettingService;
     private volatile IBinder mSettingCallback;
+    private volatile IBinder.DeathRecipient mSettingDeathRecipient;
     private static final long VOLUME_CALLBACK_RETRY_MS = 1000L;
     private boolean mVolumeCallbackRetryScheduled;
     private final Runnable mVolumeCallbackRetry = new Runnable() {
         @Override
         public void run() {
             mVolumeCallbackRetryScheduled = false;
-            attachCoagentSettingVolumeCallback();
+            if (!mDestroyed) {
+                attachCoagentSettingVolumeCallback();
+            }
         }
     };
     private ContentObserver mCarHudObserver;
     private ContentObserver mNavModeObserver;
-    private GestureNavigation mGestureNavigation;
     private ThreeFingerScreenshot mThreeFingerScreenshot;
     private ContentObserver mThreeFingerObserver;
     private BroadcastReceiver mSwcVolumeReceiver;
@@ -197,6 +201,8 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
 
     /** Lightweight self-healing watchdog interval (30s, never < 10s). */
     static final long WATCHDOG_INTERVAL_MS = 30_000L;
+    /** Factory HUD silence window after boot: {@code WTVolumePanel.mIsValidated} is 2000 ms. */
+    private static final long HUD_READY_DELAY_MS = 2000L;
     private boolean mWatchdogScheduled;
     private boolean mWatchdogRebuildFailed;
     private final Runnable mWatchdogRunnable = new Runnable() {
@@ -215,16 +221,8 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
     };
 
     private void runWatchdogCheck() {
-        boolean gesturesEnabled = true;
-        try {
-            gesturesEnabled = com.android.systemui.ui.CarDeckSettings.getInt(this, "cardeck_gesture_nav", 1) != 0;
-        } catch (Throwable ignored) {
-        }
-        boolean gestureMissing = gesturesEnabled
-                && (mGestureNavigation == null || !mGestureNavigation.isAttached()
-                || !mGestureNavigation.isLeftStripAttached());
         boolean panelDetached = mSettingsPanel != null && mSettingsPanel.getParent() == null;
-        if (!gestureMissing && !panelDetached) {
+        if (!panelDetached) {
             mWatchdogRebuildFailed = false;
             return;
         }
@@ -234,21 +232,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         }
         boolean rebuiltAny = false;
         boolean failedAny = false;
-        if (gestureMissing) {
-            Log.w(TAG, "watchdog: gesture navigation missing/detached, rebuilding once");
-            try {
-                detachGestureNavigation();
-                attachGestureNavigation();
-                if (mGestureNavigation != null && mGestureNavigation.isAttached()) {
-                    rebuiltAny = true;
-                } else {
-                    failedAny = true;
-                }
-            } catch (Throwable t) {
-                failedAny = true;
-                Log.w(TAG, "watchdog: rebuild gesture navigation failed: " + t);
-            }
-        }
         if (panelDetached) {
             Log.w(TAG, "watchdog: settings panel detached, resetting anchor");
             try {
@@ -281,6 +264,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         ProcessCrashLog.install(this, ProcessCrashLog.FILE_SYSTEMUI);
         long createStartMs = SystemClock.uptimeMillis();
         super.onCreate();
+        mDestroyed = false;
         logStartupPhase("super", SystemClock.uptimeMillis() - createStartMs);
         CarDeckApplication.clearMultiDexBlockedMarkerOnSystemUiAlive();
         Log.i(CarDeckApplication.TAG, "SystemUIService onCreate multidex="
@@ -334,9 +318,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                     + (newConfig != null ? (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK) : -1));
             hideSettingsPanel();
             detachHeadsUp();
-            detachGestureNavigation();
             reconcileRailState(false);
-            attachGestureNavigation();
         } catch (Throwable t) {
             Log.w(TAG, "onConfigurationChanged failed: " + t);
         }
@@ -411,6 +393,11 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             } else if ("ventilate".equals(what)) {
                 PlateGate.showOnly(PlateGate.VENTILATE);
                 SmartVentilatePanel.getInstance(this).showForDebug();
+            } else if ("home".equals(what)) {
+                // Field diagnostic: re-run the HOME takeover without rebooting, and report what
+                // the platform resolves for the home key afterwards.
+                boolean ok = com.android.systemui.car.HomeRole.takeOver(this);
+                android.util.Log.i(TAG, "demo HomeRole.takeOver ok=" + ok);
             }
             return START_STICKY;
         }
@@ -480,10 +467,24 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             mWatchdogRebuildFailed = false;
             mHandler.postDelayed(mWatchdogRunnable, WATCHDOG_INTERVAL_MS);
         }
+        // Factory {@code mIsValidated = true} 2000 ms after the HUD is built: no volume/AC plate
+        // may pop during boot. The same delay now guards every panel that honours AcHudPolicy.
+        mHandler.postDelayed(mReadyRunnable, HUD_READY_DELAY_MS);
         return START_STICKY;
     }
 
-    /** Ensures nav-mode observer, rail state, and edge gesture navigation are always registered. */
+    private final Runnable mReadyRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                AcHudPolicy.markReady(SystemUIService.this);
+            } catch (Throwable t) {
+                Log.w(TAG, "markReady failed: " + t);
+            }
+        }
+    };
+
+    /** Ensures the nav-mode observer and rail state are registered. Edge strips belong to the launcher. */
     private void ensureCoreNavAndGestures() {
         try {
             attachNavModeObserver();
@@ -495,10 +496,94 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         } catch (Throwable t) {
             Log.w(TAG, "reconcileRailState failed: " + t);
         }
+        // The systemui status bar strip is gone by design: the desktop paints its own top-right
+        // cluster, and every other surface is meant to be full-bleed. Never create the window; if a
+        // previous build left one behind, tear it down here.
         try {
-            attachGestureNavigation();
+            CarStatusBar.stop();
         } catch (Throwable t) {
-            Log.w(TAG, "attachGestureNavigation failed: " + t);
+            Log.w(TAG, "CarStatusBar.stop failed: " + t);
+        }
+        // ...but the factory pull-down gesture lived on that strip, so keep it as an invisible
+        // top-edge band that works over any surface (apps, navigation, CarPlay).
+        try {
+            com.android.systemui.statusbar.phone.ShadeSwipeStrip.start(this);
+        } catch (Throwable t) {
+            Log.w(TAG, "ShadeSwipeStrip.start failed: " + t);
+        }
+        try {
+            attachFactoryProtocol();
+        } catch (Throwable t) {
+            Log.w(TAG, "attachFactoryProtocol failed: " + t);
+        }
+        try {
+            com.android.systemui.usb.StorageNotifier.start(this);
+        } catch (Throwable t) {
+            Log.w(TAG, "StorageNotifier.start failed: " + t);
+        }
+        try {
+            com.android.systemui.media.RingtonePlayerService.start(this);
+        } catch (Throwable t) {
+            Log.w(TAG, "RingtonePlayerService.start failed: " + t);
+        }
+        try {
+            startMossApplets();
+        } catch (Throwable t) {
+            Log.w(TAG, "startMossApplets failed: " + t);
+        }
+    }
+
+    /**
+     * Factory {@code PhoneStatusBar} broadcasts: speech retracts the shade, and
+     * {@code com.coagent.intent.action.READY} rebuilds the air-conditioner and brightness path
+     * once coagent is up.
+     */
+    private void attachFactoryProtocol() {
+        if (mProtocolReceiver != null) {
+            return;
+        }
+        mProtocolReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) {
+                    return;
+                }
+                String action = intent.getAction();
+                if ("com.android.ciryosphantom.RETRACT_STATUS_BAR".equals(action)) {
+                    hideSettingsPanel();
+                } else if ("com.coagent.intent.action.READY".equals(action)) {
+                    Log.i(TAG, "coagent ready");
+                    UnitConfig.invalidate();
+                    UnitConfig.prefetchAsync(SystemUIService.this);
+                    ensureVendorBridgesAttached("coagent-ready");
+                    AcSignalBridge.get().nudge();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction("com.android.ciryosphantom.RETRACT_STATUS_BAR");
+        filter.addAction("com.coagent.intent.action.READY");
+        com.android.systemui.core.perf.MainThreadAndObservers
+                .registerReceiverSafe(this, mProtocolReceiver, filter);
+    }
+
+    /** Factory {@code SystemUIApplication.startApplets}: bring up Tencent Moss. */
+    private void startMossApplets() {
+        String[] packages = new String[] {
+                "com.tencent.moss",
+                com.autopai.apps.launcher2x_apps.model.config.AppsConfig.APPS_TENCENT_APPLET
+        };
+        for (int i = 0; i < packages.length; i++) {
+            try {
+                Intent intent = new Intent();
+                intent.setClassName(packages[i], "com.tencent.moss.shell.service.MossService");
+                intent.putExtra("MossIntent", "MossInit");
+                intent.putExtra("MossSpeechRegister", true);
+                startService(intent);
+                Log.i(TAG, "moss start " + packages[i]);
+            } catch (Throwable t) {
+                Log.i(TAG, "moss skipped " + packages[i] + ": " + t.getClass().getSimpleName());
+            }
         }
     }
 
@@ -764,6 +849,11 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             mVolumeObserver = new ContentObserver(mHandler) {
                 @Override
                 public void onChange(boolean selfChange) {
+                    // Pinning STREAM_MUSIC to max rewrites this setting. Re-reading the MCU
+                    // here flashes the previous level over the value showLevel() just drew.
+                    if (HeadUnitVolumeBridge.get(SystemUIService.this).isAvailable()) {
+                        return;
+                    }
                     Diag.data(SystemUIService.this, "VOLUME.obs", "volume_music changed");
                     WTVolumePanel.getInstance(SystemUIService.this).onVolumeChanged();
                 }
@@ -778,7 +868,8 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                     String action = intent == null ? null : intent.getAction();
                     if ("android.media.VOLUME_CHANGED_ACTION".equals(action)) {
                         int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1);
-                        if (stream == AudioManager.STREAM_MUSIC) {
+                        if (stream == AudioManager.STREAM_MUSIC
+                                && !HeadUnitVolumeBridge.get(SystemUIService.this).isAvailable()) {
                             Diag.data(SystemUIService.this, "VOLUME.bcast",
                                     "stream=" + stream + " val="
                                             + intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1));
@@ -789,18 +880,21 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                         int index = intent.getIntExtra(SettingVolumeContract.EXTRA_INDEX,
                                 SettingVolumeContract.INDEX_NAVI);
                         int volume = intent.getIntExtra(SettingVolumeContract.EXTRA_VOLUME, -1);
+                        if (volume < 0) {
+                            volume = intent.getIntExtra("naviVolume", -1);
+                        }
+                        HeadUnitVolumeBridge.Snapshot snap =
+                                HeadUnitVolumeBridge.get(SystemUIService.this).snapshot();
+                        int channel = snap == null ? -1
+                                : (index == SettingVolumeContract.INDEX_PHONE ? snap.phone
+                                : index == SettingVolumeContract.INDEX_NAVI ? snap.navi
+                                : snap.media);
+                        volume = SettingVolumeContract.displayVolume(index, volume, channel);
                         WTVolumePanel panel = WTVolumePanel.getInstance(SystemUIService.this);
-                        if (volume >= 0) {
+                        if (snap != null || volume >= 0) {
                             panel.onExternalVolumeChanged(index, volume, true);
                         } else {
-                            HeadUnitVolumeBridge.Snapshot snap =
-                                    HeadUnitVolumeBridge.get(SystemUIService.this).snapshot();
-                            if (snap != null && snap.navi >= 0) {
-                                panel.onExternalVolumeChanged(
-                                        SettingVolumeContract.INDEX_NAVI, snap.navi, true);
-                            } else {
-                                panel.onVolumeChanged();
-                            }
+                            panel.onVolumeChanged();
                         }
                     }
                 }
@@ -815,21 +909,31 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
     }
 
     private void attachCoagentSettingVolumeCallback() {
-        if (mSettingService != null && mSettingService.isBinderAlive()) {
+        if (mDestroyed) {
+            return;
+        }
+        IBinder current = mSettingService;
+        if (current != null && current.isBinderAlive()) {
             return;
         }
         CarDeckBgPool.execute(new Runnable() {
             @Override
             public void run() {
+                if (mDestroyed) {
+                    return;
+                }
                 try {
-                    IBinder svc = com.android.systemui.core.ipc.HiddenApiBridge.getService("coagent.settings");
+                    final IBinder svc = com.android.systemui.core.ipc.HiddenApiBridge.getService("coagent.settings");
                     if (svc == null) {
                         scheduleVolumeCallbackRetry();
                         return;
                     }
+                    if (mDestroyed) {
+                        return;
+                    }
                     final String ifaceDesc = "com.coagent.proxy.binder.service.ISettingInterface";
                     final String cbDesc = "com.coagent.proxy.binder.callback.ISettingCallBackInterface";
-                    Binder cb = new Binder() {
+                    final Binder cb = new Binder() {
                         @Override
                         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                                 throws android.os.RemoteException {
@@ -841,10 +945,30 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                                 if (reply != null) {
                                     reply.writeNoException();
                                 }
-                                Diag.data(SystemUIService.this, "VOLUME.coagent",
-                                        "idx=" + index + " vol=" + volume + " show=" + needShow);
-                                WTVolumePanel.getInstance(SystemUIService.this)
-                                        .onExternalVolumeChanged(index, volume, needShow);
+                                if (mDestroyed) {
+                                    return true;
+                                }
+                                // Reply before any further binder call. snapshot() transacts back
+                                // into coagent.settings, and this callback is already on that thread.
+                                mHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (mDestroyed) {
+                                            return;
+                                        }
+                                        int shown = volume;
+                                        if (index == SettingVolumeContract.INDEX_NAVI && volume < 0) {
+                                            HeadUnitVolumeBridge.Snapshot snap =
+                                                    HeadUnitVolumeBridge.get(SystemUIService.this).snapshot();
+                                            shown = SettingVolumeContract.displayVolume(index, volume,
+                                                    snap == null ? -1 : snap.navi);
+                                        }
+                                        Diag.data(SystemUIService.this, "VOLUME.coagent",
+                                                "idx=" + index + " vol=" + volume + " show=" + needShow);
+                                        WTVolumePanel.getInstance(SystemUIService.this)
+                                                .onExternalVolumeChanged(index, shown, needShow);
+                                    }
+                                });
                                 return true;
                             }
                             if (code >= 1 && code <= 10) {
@@ -865,13 +989,46 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                         data.writeStrongBinder(cb);
                         svc.transact(25, data, reply, 0); // registerCallBack
                         reply.readException();
-                        mSettingService = svc;
-                        mSettingCallback = cb;
-                        Diag.data(SystemUIService.this, "VOLUME.svc", "coagent.settings registered");
                     } finally {
                         reply.recycle();
                         data.recycle();
                     }
+                    if (mDestroyed) {
+                        unregisterCoagentSettingCallback(svc, cb);
+                        return;
+                    }
+                    final IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
+                        @Override
+                        public void binderDied() {
+                            if (mSettingService == svc) {
+                                mSettingService = null;
+                                mSettingCallback = null;
+                                mSettingDeathRecipient = null;
+                            }
+                            Log.w(TAG, "coagent.settings binder died; scheduling reconnect");
+                            scheduleVolumeCallbackRetry();
+                        }
+                    };
+                    try {
+                        svc.linkToDeath(death, 0);
+                    } catch (Throwable linkErr) {
+                        Log.w(TAG, "coagent.settings linkToDeath failed: " + linkErr);
+                        unregisterCoagentSettingCallback(svc, cb);
+                        scheduleVolumeCallbackRetry();
+                        return;
+                    }
+                    IBinder prevSvc = mSettingService;
+                    IBinder.DeathRecipient prevDeath = mSettingDeathRecipient;
+                    if (prevSvc != null && prevDeath != null) {
+                        try {
+                            prevSvc.unlinkToDeath(prevDeath, 0);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    mSettingService = svc;
+                    mSettingCallback = cb;
+                    mSettingDeathRecipient = death;
+                    Diag.data(SystemUIService.this, "VOLUME.svc", "coagent.settings registered");
                 } catch (Throwable t) {
                     Log.w(TAG, "coagent.settings volume callback failed: " + t);
                     scheduleVolumeCallbackRetry();
@@ -880,12 +1037,37 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         });
     }
 
-    private void scheduleVolumeCallbackRetry() {
-        if (mVolumeCallbackRetryScheduled) {
+    private static void unregisterCoagentSettingCallback(IBinder svc, IBinder cb) {
+        if (svc == null || cb == null) {
             return;
         }
-        mVolumeCallbackRetryScheduled = true;
-        mHandler.postDelayed(mVolumeCallbackRetry, VOLUME_CALLBACK_RETRY_MS);
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("com.coagent.proxy.binder.service.ISettingInterface");
+            data.writeStrongBinder(cb);
+            svc.transact(26, data, reply, 0); // unregisterCallBack
+        } catch (Throwable ignored) {
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void scheduleVolumeCallbackRetry() {
+        if (mDestroyed) {
+            return;
+        }
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (mDestroyed || mVolumeCallbackRetryScheduled) {
+                    return;
+                }
+                mVolumeCallbackRetryScheduled = true;
+                mHandler.postDelayed(mVolumeCallbackRetry, VOLUME_CALLBACK_RETRY_MS);
+            }
+        });
     }
 
     private void detachVolumeObserver() {
@@ -903,23 +1085,21 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         }
         final IBinder svc = mSettingService;
         final IBinder cb = mSettingCallback;
+        final IBinder.DeathRecipient death = mSettingDeathRecipient;
         mSettingService = null;
         mSettingCallback = null;
+        mSettingDeathRecipient = null;
+        if (svc != null && death != null) {
+            try {
+                svc.unlinkToDeath(death, 0);
+            } catch (Throwable ignored) {
+            }
+        }
         if (svc != null && cb != null) {
             CarDeckBgPool.execute(new Runnable() {
                 @Override
                 public void run() {
-                    Parcel data = Parcel.obtain();
-                    Parcel reply = Parcel.obtain();
-                    try {
-                        data.writeInterfaceToken("com.coagent.proxy.binder.service.ISettingInterface");
-                        data.writeStrongBinder(cb);
-                        svc.transact(26, data, reply, 0); // unregisterCallBack
-                    } catch (Throwable ignored) {
-                    } finally {
-                        reply.recycle();
-                        data.recycle();
-                    }
+                    unregisterCoagentSettingCallback(svc, cb);
                 }
             });
         }
@@ -964,6 +1144,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         com.android.systemui.core.perf.MainThreadAndObservers.registerSystemObserversSafe(
                 this, mCarHudObserver,
                 OptionLightPanel.SETTING_KEY, SmartVentilatePanel.SETTING_KEY);
+        CanLightHeightBridge.start(this);
     }
 
     private void detachCarHudObservers() {
@@ -973,22 +1154,25 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         com.android.systemui.core.perf.MainThreadAndObservers
                 .unregisterObserverSafe(this, mCarHudObserver);
         mCarHudObserver = null;
+        CanLightHeightBridge.stop();
         try {
-            OptionLightPanel.getInstance(this).dismiss();
+            OptionLightPanel.dismissIfCreated();
         } catch (Throwable ignored) {
         }
         try {
-            SmartVentilatePanel.getInstance(this).dismiss();
+            SmartVentilatePanel.dismissIfCreated();
         } catch (Throwable ignored) {
         }
     }
 
     @Override
     public void onDestroy() {
+        mDestroyed = true;
         mHandler.removeCallbacks(mPanelTimeout);
         mHandler.removeCallbacks(mHideSettingsCommit);
         mHandler.removeCallbacks(mWindowDiagRunnable);
         mHandler.removeCallbacks(mWatchdogRunnable);
+        mHandler.removeCallbacks(mReadyRunnable);
         mVendorBridgesAttached = false;
         mWindowDiagScheduled = false;
         mWatchdogScheduled = false;
@@ -999,14 +1183,21 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         } catch (Throwable ignored) {
         }
         if (mAirConditionPanel != null) {
-            AirConditionPanel.dismissIfCreated();
+            AirConditionPanel.destroyIfCreated();
             AcSignalBridge.get().stop();
             mAirConditionPanel = null;
         }
         NotificationStack.get().removeListener(mNotificationListener);
+        CarStatusBar.stop();
+        com.android.systemui.statusbar.phone.ShadeSwipeStrip.stop();
+        com.android.systemui.usb.StorageNotifier.stop(this);
+        if (mProtocolReceiver != null) {
+            com.android.systemui.core.perf.MainThreadAndObservers
+                    .unregisterReceiverSafe(this, mProtocolReceiver);
+            mProtocolReceiver = null;
+        }
         detachHeadsUp();
         detachSettingsPanel();
-        detachGestureNavigation();
         detachThreeFingerScreenshot();
         if (mSwcVolumeReceiver != null) {
             com.android.systemui.core.perf.MainThreadAndObservers
@@ -1087,8 +1278,12 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         mHeadsUpView.post(new Runnable() {
             @Override
             public void run() {
+                HeadsUpNotificationView v = mHeadsUpView;
+                if (v == null) {
+                    return;
+                }
                 Diag.data(SystemUIService.this, "PANEL HEADSUP",
-                        "w=" + mHeadsUpView.getWidth() + " h=" + mHeadsUpView.getHeight()
+                        "w=" + v.getWidth() + " h=" + v.getHeight()
                                 + " radius=16 card=760");
             }
         });
@@ -1186,8 +1381,15 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         // underneath is pressed down first. Without it (API 19 has no real blur) the widget cards'
         // own text ghosted through the plates and collided with the Control Center labels.
         CarDeckTheme.Palette shadePalette = CarDeckTheme.current(this);
-        panel.setBackground(new ColorDrawable(
-                shadePalette != null && shadePalette.night ? 0x40000000 : 0x4D000000));
+        int scrimColor = shadePalette != null && shadePalette.night ? 0x40000000 : 0x4D000000;
+        if (mShadeScrimDrawable == null) {
+            mShadeScrimDrawable = new ColorDrawable(scrimColor);
+        } else {
+            mShadeScrimDrawable.setColor(scrimColor);
+        }
+        if (panel.getBackground() != mShadeScrimDrawable) {
+            panel.setBackground(mShadeScrimDrawable);
+        }
         panel.setVisibility(View.VISIBLE);
         panel.refreshOnShow();
         panel.post(new Runnable() {
@@ -1326,7 +1528,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
      * Reconciles SystemUI-side state for the desktop-embedded rail without ever creating or
      * touching a {@code TYPE_NAVIGATION_BAR} window:
      * <ol>
-     *   <li>Syncs left-edge swipe-back gating ({@link #syncLeftEdgeBack()}).</li>
      *   <li>Optionally broadcasts {@link #ACTION_RAIL_CHANGED} to {@code :launcher} when
      *       {@code cardeck_nav_rail} toggles.</li>
      *   <li>Emits {@code RAIL none-window windowPresent=false display metrics=...} diagnostics,
@@ -1337,7 +1538,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         try {
             boolean home = isHomeForeground();
             boolean railPref = isNavRailEnabled();
-            syncLeftEdgeBack();
             if (notifyLauncher) {
                 notifyLauncherRailChanged(railPref);
             }
@@ -1368,92 +1568,14 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         }
     }
 
-    // ---------------------------------------------------------------- gesture navigation
-
-    private void attachGestureNavigation() {
-        try {
-            if (mGestureNavigation != null) {
-                syncLeftEdgeBack();
-                return;
-            }
-            if (com.android.systemui.ui.CarDeckSettings.getInt(this, "cardeck_gesture_nav", 1) == 0) {
-                Log.i(TAG, "gesture nav disabled (cardeck_gesture_nav=0)");
-                return;
-            }
-            WindowManager wm = mWindowManager != null
-                    ? mWindowManager
-                    : (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            if (wm == null) {
-                Log.w(TAG, "attachGestureNavigation skipped: WindowManager null");
-                return;
-            }
-            mGestureNavigation = new GestureNavigation(this, wm, new GestureNavigation.Callback() {
-                @Override
-                public void onGestureHome() {
-                    injectKey(KeyEvent.KEYCODE_HOME);
-                }
-
-                @Override
-                public void onGestureBack() {
-                    injectKey(KeyEvent.KEYCODE_BACK);
-                }
-
-                @Override
-                public void onGestureRecents() {
-                    openRecents();
-                }
-
-                @Override
-                public void onGesturePanel() {
-                    showSettingsPanel();
-                }
-            });
-            mGestureNavigation.attach();
-            syncLeftEdgeBack();
-        } catch (Throwable t) {
-            Log.w(TAG, "attachGestureNavigation failed: " + t);
-        }
-    }
-
-    /**
-     * Keeps left-edge swipe-right Back active whenever gesture navigation is enabled, regardless of
-     * nav bar / IME / home-foreground state. The 32 px edge grab zone sits cleanly beside the
-     * desktop rail icons so it never blocks rail clicks and always triggers {@code KEYCODE_BACK}.
-     */
-    private void syncLeftEdgeBack() {
-        if (mGestureNavigation == null) {
-            return;
-        }
-        try {
-            boolean gesturesOn = com.android.systemui.ui.CarDeckSettings.getInt(this, "cardeck_gesture_nav", 1) != 0;
-            mGestureNavigation.setLeftEdgeEnabled(gesturesOn);
-            mGestureNavigation.setTopEdgeEnabled(gesturesOn && !isHomeForeground());
-        } catch (Throwable t) {
-            Log.w(TAG, "syncLeftEdgeBack failed: " + t);
-        }
-    }
-
-    /** Exposed for unit tests to inspect the active gesture navigation controller. */
+    /** Edge strips live in the launcher process. This stays for tests that assert SystemUI does not add a second set. */
     public GestureNavigation getGestureNavigationForTest() {
-        return mGestureNavigation;
+        return null;
     }
 
     /** Exposed for unit tests to trigger one watchdog health-check pass deterministically. */
     void runWatchdogCheckForTest() {
         runWatchdogCheck();
-    }
-
-    private void detachGestureNavigation() {
-        if (mGestureNavigation == null) {
-            return;
-        }
-        try {
-            mGestureNavigation.detach();
-        } catch (Throwable t) {
-            Log.w(TAG, "detachGestureNavigation failed: " + t);
-        } finally {
-            mGestureNavigation = null;
-        }
     }
 
     // ---------------------------------------------------------- three-finger screenshot
@@ -1469,12 +1591,42 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
      * <p>{@code cardeck_three_finger=0} turns it off (an observer restarts it live).
      */
     private void attachThreeFingerScreenshot() {
-        if (mThreeFingerScreenshot != null) {
-            return;
+        if (mThreeFingerObserver == null) {
+            mThreeFingerObserver = new ContentObserver(mHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    Log.i(TAG, "cardeck_three_finger changed");
+                    applyThreeFingerEnabled();
+                }
+            };
+            com.android.systemui.core.perf.MainThreadAndObservers.registerSystemObserversSafe(
+                    this, mThreeFingerObserver, "cardeck_three_finger");
         }
-        if (Settings.System.getInt(getContentResolver(), "cardeck_three_finger", 1) == 0) {
+        applyThreeFingerEnabled();
+    }
+
+    /** Starts or stops the monitor without dropping the setting observer. */
+    private void applyThreeFingerEnabled() {
+        boolean enabled = true;
+        try {
+            enabled = Settings.System.getInt(getContentResolver(), "cardeck_three_finger", 1) != 0;
+        } catch (Throwable ignored) {
+            enabled = true;
+        }
+        if (!enabled) {
+            if (mThreeFingerScreenshot != null) {
+                mThreeFingerScreenshot.stop();
+                mThreeFingerScreenshot = null;
+            }
             Log.i(TAG, "three-finger screenshot disabled (cardeck_three_finger=0)");
             return;
+        }
+        if (mThreeFingerScreenshot != null && mThreeFingerScreenshot.isRunning()) {
+            return;
+        }
+        if (mThreeFingerScreenshot != null) {
+            mThreeFingerScreenshot.stop();
+            mThreeFingerScreenshot = null;
         }
         mThreeFingerScreenshot = new ThreeFingerScreenshot(this,
                 new ThreeFingerScreenshot.Trigger() {
@@ -1484,18 +1636,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                     }
                 });
         mThreeFingerScreenshot.start();
-        if (mThreeFingerObserver == null) {
-            mThreeFingerObserver = new ContentObserver(mHandler) {
-                @Override
-                public void onChange(boolean selfChange) {
-                    Log.i(TAG, "cardeck_three_finger changed -> restarting monitor");
-                    detachThreeFingerScreenshot();
-                    attachThreeFingerScreenshot();
-                }
-            };
-            com.android.systemui.core.perf.MainThreadAndObservers.registerSystemObserversSafe(
-                    this, mThreeFingerObserver, "cardeck_three_finger");
-        }
     }
 
     private void detachThreeFingerScreenshot() {
@@ -1509,35 +1649,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         }
         mThreeFingerScreenshot.stop();
         mThreeFingerScreenshot = null;
-    }
-
-    private void injectKey(final int keyCode) {
-        // Wait for the dispatch result off the UI thread. ASYNC can report success before
-        // InputDispatcher rejects a cross-application event for missing INJECT_EVENTS.
-        KEY_INJECTOR.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean injected = InputBridge.injectKeyPress(keyCode);
-                if (injected) {
-                    Log.i(TAG, "gesture key injected code=" + keyCode);
-                } else {
-                    Log.w(TAG, "gesture key rejected code=" + keyCode
-                            + " uid=" + android.os.Process.myUid()
-                            + " INJECT_EVENTS=" + checkCallingOrSelfPermission(
-                                    "android.permission.INJECT_EVENTS"));
-                }
-            }
-        });
-    }
-
-    private void openRecents() {
-        try {
-            Intent intent = new Intent(this, RecentsActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-        } catch (Throwable t) {
-            Log.w(TAG, "open recents failed: " + t);
-        }
     }
 
     /** {@code cardeck_nav_rail}/{@code cardeck_gesture_nav} can be flipped at runtime with settings put. */
@@ -1565,11 +1676,8 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                     reconcileRailState(true);
                     return;
                 }
-                Log.i(TAG, "nav mode setting changed (" + key + ") -> re-applying gesture strips");
+                Log.i(TAG, "nav mode setting changed (" + key + ") -> launcher owns gesture strips");
                 reconcileRailState(true);
-                detachGestureNavigation();
-                attachGestureNavigation();
-                syncLeftEdgeBack();
             }
         };
         com.android.systemui.ui.CarDeckSettings.registerObserver(this, "cardeck_nav_rail", mNavModeObserver);

@@ -40,9 +40,9 @@ enum class SwcSourceOutcome {
 /**
  * CarPlay 方控按键表，只做「键名 → 动作」的纯映射，不碰任何系统开关。
  *
- * 真正收键的是 [SwcSourceKeys]：CarPlay 前台时向 `coagent.source` 要 `CARLIFE`，
- * 车机 `WT_MusicKeyManager` 看到该源就不再处理 NEXT / PRE / SRC，普通 `KEY_CHANGED`
- * 通知落到我们手里。这里因此没有 receiver、没有 key-test mode、没有学习表。
+ * 真正收键的是 [SwcSourceKeys]：会话还在时向 `coagent.source` 要 `CARLIFE`，
+ * 车机 `WT_MusicKeyManager` 看到该源就不再处理 NEXT / PRE，普通 `KEY_CHANGED`
+ * 通知落到我们手里。SRC 不在这张表里，切源留给车机。这里没有 key-test mode、没有学习表。
  */
 object SwcCarPlayKeys {
 
@@ -79,16 +79,14 @@ object SwcCarPlayKeys {
     }
 
     /**
-     * Source hand-off mapping. Volume / mute / VR stay with the head unit, so they are not here:
-     * the factory volume curve, mute and voice key must keep working untouched.
+     * Source hand-off mapping. Volume / mute / VR stay with the head unit, so they are not here.
+     * SRC is the head unit's source key and is not mapped: it must not open the CarPlay map.
      */
     internal fun sourceOutcomeFor(name: String?): SwcSourceOutcome? = when (name?.trim()?.uppercase()) {
         "NEXT" -> SwcSourceOutcome.TRACK_NEXT
         "PRE" -> SwcSourceOutcome.TRACK_PREV
         "TEL" -> SwcSourceOutcome.ANSWER_CALL
         "HANDUP" -> SwcSourceOutcome.END_CALL
-        // SRC 在车机上就是切源键，CARLIFE 源下它不再被车机消费，正好用来切地图视图。
-        "SRC", "KEY_SWC_SRC" -> SwcSourceOutcome.MAP_VIEW
         else -> null
     }
 }

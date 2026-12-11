@@ -18,6 +18,15 @@ public final class PagerView extends HorizontalScrollView {
         void onPageChanged(int page);
     }
 
+    /**
+     * Tells the desktop when a swipe is in flight so per-frame widget work (media ticker, clock,
+     * status refresh) can stand down until the stroke settles. The first swipe after a long idle
+     * is the one that used to stall on i.MX6, because it landed on top of a periodic card redraw.
+     */
+    public interface OnScrollActiveListener {
+        void onScrollActiveChanged(boolean active);
+    }
+
     private static final String TAG = "CarDeck.Pager";
     private final LinearLayout mStrip;
     private VelocityTracker mVelocity;
@@ -30,6 +39,17 @@ public final class PagerView extends HorizontalScrollView {
     private long mLastBackdropSyncMs;
     /** Minimum interval between Page 0 glass-backdrop invalidates while scrolling (~30fps cap). */
     private static final long BACKDROP_SYNC_INTERVAL_MS = 33L;
+    /** Grace period after the last finger-up before widget tickers are allowed back in. */
+    private static final long SCROLL_SETTLE_MS = 280L;
+
+    private OnScrollActiveListener mActiveListener;
+    private boolean mScrollActive;
+    private final Runnable mScrollEnd = new Runnable() {
+        @Override
+        public void run() {
+            setScrollActive(false);
+        }
+    };
 
     public PagerView(Context context) {
         super(context);
@@ -199,6 +219,31 @@ public final class PagerView extends HorizontalScrollView {
         dispatchPageChanged();
     }
 
+    public void setOnScrollActiveListener(OnScrollActiveListener listener) {
+        mActiveListener = listener;
+    }
+
+    public boolean isScrollActive() {
+        return mScrollActive;
+    }
+
+    private void setScrollActive(boolean active) {
+        if (mScrollActive == active) {
+            return;
+        }
+        mScrollActive = active;
+        if (mActiveListener != null) {
+            mActiveListener.onScrollActiveChanged(active);
+        }
+    }
+
+    /** Keeps the "swiping now" flag up for the whole stroke plus its snap-back animation. */
+    private void holdScrollActive() {
+        removeCallbacks(mScrollEnd);
+        setScrollActive(true);
+        postDelayed(mScrollEnd, SCROLL_SETTLE_MS);
+    }
+
     /** The factory never flings freely: every gesture lands on a page boundary. */
     @Override
     public void fling(int velocityX) {
@@ -211,6 +256,9 @@ public final class PagerView extends HorizontalScrollView {
             mVelocity = VelocityTracker.obtain();
         }
         mVelocity.addMovement(ev);
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            holdScrollActive();
+        }
         boolean handled = super.onTouchEvent(ev);
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_UP:
@@ -226,6 +274,7 @@ public final class PagerView extends HorizontalScrollView {
                 }
                 smoothScrollToPage(page);
                 recycleVelocityTracker();
+                holdScrollActive();
                 break;
             default:
                 break;
@@ -242,6 +291,8 @@ public final class PagerView extends HorizontalScrollView {
 
     @Override
     protected void onDetachedFromWindow() {
+        removeCallbacks(mScrollEnd);
+        setScrollActive(false);
         recycleVelocityTracker();
         super.onDetachedFromWindow();
     }
@@ -258,6 +309,7 @@ public final class PagerView extends HorizontalScrollView {
         dispatchPageChanged();
         if (l != oldl) {
             long now = android.os.SystemClock.uptimeMillis();
+            final boolean firstDeltaAfterIdle = mLastScrollFrameMs == 0L;
             if (mLastScrollFrameMs > 0L) {
                 long dt = now - mLastScrollFrameMs;
                 if (dt < 1000L && dt > mMaxScrollFrameMs) {
@@ -270,8 +322,11 @@ public final class PagerView extends HorizontalScrollView {
             }
             mLastScrollFrameMs = now;
             // Throttle Page 0 glass-backdrop invalidation during swipes so i.MX6 GPU does not
-            // re-rasterize every widget card on every touch pixel.
-            if (mStrip.getChildCount() > 0 && l < mPageWidth
+            // re-rasterize every widget card on every touch pixel. The very first delta after an
+            // idle stretch is skipped: it would otherwise repaint the whole widget page exactly
+            // when the finger starts moving, which is the "first swipe feels stuck" report.
+            boolean firstDelta = firstDeltaAfterIdle;
+            if (mStrip.getChildCount() > 0 && l < mPageWidth && !firstDelta
                     && (now - mLastBackdropSyncMs >= BACKDROP_SYNC_INTERVAL_MS || l == 0)) {
                 mLastBackdropSyncMs = now;
                 View page0 = mStrip.getChildAt(0);

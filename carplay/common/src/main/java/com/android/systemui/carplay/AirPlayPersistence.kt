@@ -50,6 +50,11 @@ object AirPlayPersistence {
     private const val KEY_IDENT_PUBLIC = "identity_public"
     private const val KEY_PAIRING_ID = "pairing_id"
     private const val KEY_PAIRING_IDS = "pairing_ids"
+    private const val KEY_PAIRING_SEQ = "pairing_seq"
+    private const val PAIRING_KEY_PREFIX = "pairing."
+    private const val PAIRING_SEQ_PREFIX = "pairing_seq."
+    internal const val MAX_PAIRING_ID_LENGTH = 256
+    internal const val MAX_STORED_PAIRINGS = 32
     private const val KEY_DISPLAY_SCALE_TENTHS = "display_scale_tenths"
     private const val KEY_UI_SCALE_PERCENT = "ui_scale_percent"
     private const val KEY_AUDIO_FOCUS_AUTO_YIELD = "audio_focus_auto_yield"
@@ -688,7 +693,11 @@ object AirPlayPersistence {
             .remove(KEY_IDENT_PUBLIC)
             .remove(KEY_PAIRING_ID)
             .remove(KEY_PAIRING_IDS)
-        identifiers.forEach { editor.remove("pairing.$it") }
+            .remove(KEY_PAIRING_SEQ)
+        identifiers.forEach {
+            editor.remove("$PAIRING_KEY_PREFIX$it")
+            editor.remove("$PAIRING_SEQ_PREFIX$it")
+        }
 
         return AirPlayIdentity.generate().also { identity ->
             editor
@@ -706,33 +715,90 @@ object AirPlayPersistence {
             prefs.getStringSet(KEY_PAIRING_IDS, emptySet()).orEmpty().toSet()
         }.getOrDefault(emptySet())
         val invalid = mutableSetOf<String>()
+        val valid = mutableListOf<Pair<String, ByteArray>>()
         for (identifier in identifiers) {
+            if (identifier.isEmpty() || identifier.length > MAX_PAIRING_ID_LENGTH) {
+                invalid += identifier
+                continue
+            }
             val key = runCatching {
-                prefs.getString("pairing.$identifier", null)?.decodeHex()
+                prefs.getString("$PAIRING_KEY_PREFIX$identifier", null)?.decodeHex()
             }.getOrNull()
             if (key == null || key.size != 32) {
                 invalid += identifier
             } else {
-                store.save(identifier, key)
+                valid += identifier to key
             }
+        }
+        val orderedValid = valid.sortedWith(
+            compareBy<Pair<String, ByteArray>> { prefs.getLong("$PAIRING_SEQ_PREFIX${it.first}", 0L) }
+                .thenBy { it.first },
+        )
+        val kept = if (orderedValid.size > MAX_STORED_PAIRINGS) {
+            val dropCount = orderedValid.size - MAX_STORED_PAIRINGS
+            orderedValid.take(dropCount).forEach { invalid += it.first }
+            orderedValid.drop(dropCount)
+        } else {
+            orderedValid
+        }
+        for ((identifier, key) in kept) {
+            store.save(identifier, key)
         }
         if (invalid.isNotEmpty()) {
             val retained = identifiers - invalid
             val editor = prefs.edit().putStringSet(KEY_PAIRING_IDS, retained)
-            invalid.forEach { editor.remove("pairing.$it") }
+            invalid.forEach {
+                editor.remove("$PAIRING_KEY_PREFIX$it")
+                editor.remove("$PAIRING_SEQ_PREFIX$it")
+            }
             editor.apply()
         }
         return store
     }
 
     fun savePairing(context: Context, identifier: String, longTermPublicKey: ByteArray) {
+        if (identifier.isEmpty() || identifier.length > MAX_PAIRING_ID_LENGTH || longTermPublicKey.size != 32) {
+            return
+        }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val identifiers = prefs.getStringSet(KEY_PAIRING_IDS, emptySet()).orEmpty().toMutableSet()
+        val removed = mutableListOf<String>()
+        val iterator = identifiers.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next()
+            if (existing.isEmpty() || existing.length > MAX_PAIRING_ID_LENGTH) {
+                iterator.remove()
+                removed += existing
+            }
+        }
         identifiers.add(identifier)
-        prefs.edit()
-            .putString("pairing.$identifier", longTermPublicKey.toHex())
+        if (identifiers.size > MAX_STORED_PAIRINGS) {
+            val evictCount = identifiers.size - MAX_STORED_PAIRINGS
+            val victims = identifiers
+                .asSequence()
+                .filter { it != identifier }
+                .sortedWith(
+                    compareBy<String> { prefs.getLong("$PAIRING_SEQ_PREFIX$it", 0L) }
+                        .thenBy { it },
+                )
+                .take(evictCount)
+                .toList()
+            victims.forEach {
+                identifiers.remove(it)
+                removed += it
+            }
+        }
+        val nextSeq = prefs.getLong(KEY_PAIRING_SEQ, 0L) + 1L
+        val editor = prefs.edit()
+            .putString("$PAIRING_KEY_PREFIX$identifier", longTermPublicKey.toHex())
+            .putLong("$PAIRING_SEQ_PREFIX$identifier", nextSeq)
+            .putLong(KEY_PAIRING_SEQ, nextSeq)
             .putStringSet(KEY_PAIRING_IDS, identifiers)
-            .apply()
+        removed.forEach {
+            editor.remove("$PAIRING_KEY_PREFIX$it")
+            editor.remove("$PAIRING_SEQ_PREFIX$it")
+        }
+        editor.apply()
     }
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }

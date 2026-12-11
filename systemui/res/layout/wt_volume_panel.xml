@@ -1,14 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Media volume HUD: the reference plate every floating SystemUI HUD is measured against.
-  Geometry: 720 x 128 px on the 1920x720 @160dpi canvas, x = (1920-720)/2, y = 502
-  (shared bottom edge 630). Corner radius cardeck_v2_radius_panel (20), side padding 24,
-  value 44 px, title 28 px, 8 px rail in the control accent.
+  Volume HUD: the reference plate every floating SystemUI HUD is measured against, drawn in the
+  factory box 1:1 — 862 x 172 px on the 1920x720 @240dpi canvas, x = (1920-862)/2 = 529, y = 494.
+  Corner radius cardeck_v2_radius_panel (20), side padding 24, value 44 px, title 28 px.
 -->
 <LinearLayout android:gravity="center_vertical" android:orientation="horizontal"
     android:tag="frost_hud"
-    android:layout_width="@dimen/cardeck_v2_hud_width"
-    android:layout_height="@dimen/cardeck_v2_hud_height"
+    android:layout_width="@dimen/cardeck_v2_volume_hud_w"
+    android:layout_height="@dimen/cardeck_v2_volume_hud_h"
     android:paddingStart="@dimen/cardeck_v2_hud_pad_x"
     android:paddingEnd="@dimen/cardeck_v2_hud_pad_x"
     xmlns:android="http://schemas.android.com/apk/res/android">

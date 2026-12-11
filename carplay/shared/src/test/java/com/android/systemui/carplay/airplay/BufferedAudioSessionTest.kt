@@ -24,7 +24,7 @@ class BufferedAudioSessionTest {
     @Test
     fun disabledOutputDeclinesType103BeforeCallingTheMediaHandler() {
         var setups = 0
-        val session = session(disabled = true, media = object : AirPlayMediaHandler {
+        val session = authenticatedSession(disabled = true, media = object : AirPlayMediaHandler {
             override fun onBufferedAudio(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
                 setups++
                 return mapOf("type" to 103, "dataPort" to 1234)
@@ -41,7 +41,7 @@ class BufferedAudioSessionTest {
     @Test
     fun malformedControlIsRejectedBeforeItCanDefaultToStartingPlayback() {
         var controls = 0
-        val session = session(media = object : AirPlayMediaHandler {
+        val session = authenticatedSession(media = object : AirPlayMediaHandler {
             override fun onBufferedAudioControl(session: AirPlaySession, method: String, body: Map<String, Any?>): Map<String, Any?>? {
                 controls++
                 return null
@@ -285,6 +285,12 @@ class BufferedAudioSessionTest {
     private fun handle(session: AirPlaySession, method: String, body: ByteArray): RtspMessage.Response =
         AirPlaySession::class.java.getDeclaredMethod("handle", RtspMessage.Request::class.java).apply { isAccessible = true }
             .invoke(session, RtspMessage.Request(method, "rtsp://test", "RTSP/1.0", emptyMap(), body)) as RtspMessage.Response
+
+    private fun authenticatedSession(disabled: Boolean = false, media: AirPlayMediaHandler): AirPlaySession =
+        session(disabled = disabled, media = media).also { s ->
+            s.cipher = ControlCipher(ByteArray(32), ByteArray(32))
+            PairVerify::class.java.getDeclaredField("verified").apply { isAccessible = true }.setBoolean(s.pairVerify, true)
+        }
 
     private fun session(disabled: Boolean = false, media: AirPlayMediaHandler): AirPlaySession = AirPlaySession(
         socket = object : Socket() {

@@ -193,7 +193,13 @@ internal class AudioRenderer(
                 "mediaChannel=$mediaChannel navigationChannel=$navigationChannel focus=$audioFocusEnabled") }
             when (format.codec) {
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
-                AudioCodecKind.OPUS -> configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                AudioCodecKind.OPUS -> {
+                    if (Build.VERSION.SDK_INT > Build.VERSION_CODES.KITKAT) {
+                        configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                    } else {
+                        AppLog.i(TAG, "skipping MediaCodec Opus probe on API ${Build.VERSION.SDK_INT}; using software libopus")
+                    }
+                }
                 AudioCodecKind.LPCM -> Unit
             }
             createTrack()
@@ -635,19 +641,23 @@ internal class AudioRenderer(
                     }
                 }
                 AudioCodecKind.OPUS -> {
-                    val payloadLen = copyRtpPayload(rtp)
+                    val payloadLen = rtp.size - 12
                     if (payloadLen < MIN_OPUS_PACKET_BYTES) {
                         shortOpusPackets++
                         if (!firstOpusShortPacketLogged) {
                             firstOpusShortPacketLogged = true
                             AppLog.i(
                                 TAG,
-                                "audio Opus skipping short packet bytes=$payloadLen",
+                                "audio Opus skipping short packet bytes=${payloadLen.coerceAtLeast(0)}",
                             )
                         }
                         return
                     }
-                    feedCodec(rtpPayloadScratch, timestampUs, 0, payloadLen)
+                    if (codec == null) {
+                        decodeOpusSoftware(rtp, 12, payloadLen)
+                    } else {
+                        feedCodec(rtp, timestampUs, 12, payloadLen)
+                    }
                 }
             }
         } finally {

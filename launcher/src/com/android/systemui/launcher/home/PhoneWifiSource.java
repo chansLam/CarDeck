@@ -787,9 +787,10 @@ public final class PhoneWifiSource {
         });
     }
 
+    private static final java.util.concurrent.Executor RADIO_EXECUTOR =
+            com.android.systemui.perf.CarDeckBgPool.newSerialExecutor();
+
     private static void runAsync(String name, Runnable r) {
-        Thread t = new Thread(r, name);
-        t.setDaemon(true);
-        t.start();
+        RADIO_EXECUTOR.execute(r);
     }
 }

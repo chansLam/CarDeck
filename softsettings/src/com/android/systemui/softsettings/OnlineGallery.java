@@ -3,7 +3,6 @@ package com.android.systemui.softsettings;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -22,11 +21,11 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,6 +52,8 @@ public final class OnlineGallery {
     private static final int MAX_THUMB_BYTES = 2 * 1024 * 1024;
     private static final int MAX_IMAGE_BYTES = 12 * 1024 * 1024;
     private static final int MAX_APK_BYTES = 128 * 1024 * 1024;
+    private static final int MAX_SHA256SUMS_BYTES = 64 * 1024;
+    private static final int APK_READ_TIMEOUT_MS = 60_000;
     /** Target thumbnail size matching 1920x720 (8:3) cards decoded as RGB_565 (~75 KB each). */
     public static final int THUMB_TARGET_W = 320;
     public static final int THUMB_TARGET_H = 120;
@@ -110,12 +111,18 @@ public final class OnlineGallery {
         public final String url;
         public final String notes;
         public final long size;
+        public final String sha256;
 
         public UpdateInfo(String version, String url, String notes, long size) {
+            this(version, url, notes, size, "");
+        }
+
+        public UpdateInfo(String version, String url, String notes, long size, String sha256) {
             this.version = version;
             this.url = url;
             this.notes = notes;
             this.size = size;
+            this.sha256 = sha256 == null ? "" : sha256;
         }
     }
 
@@ -192,6 +199,7 @@ public final class OnlineGallery {
     private static volatile long sGallerySessionStartMs = 0L;
     private static volatile DiskCacheStore sDiskCache;
     private static volatile ByteFetcher sFetcherOverride;
+    private static volatile Context sAppContext;
 
     private OnlineGallery() {
     }
@@ -199,11 +207,13 @@ public final class OnlineGallery {
     /** Initializes disk LRU cache under {@code cacheDir/online_gallery} (<=40 MB total, <=2 MB/file). */
     public static void init(Context context) {
         if (context == null) return;
-        Net.init(context);
+        Context app = context.getApplicationContext();
+        sAppContext = app != null ? app : context;
+        Net.init(sAppContext);
         if (sDiskCache == null) {
             synchronized (OnlineGallery.class) {
                 if (sDiskCache == null) {
-                    sDiskCache = new DiskCacheStore(context, "online_gallery");
+                    sDiskCache = new DiskCacheStore(sAppContext, "online_gallery");
                 }
             }
         }
@@ -591,7 +601,49 @@ public final class OnlineGallery {
         return SEARCH_360_BASE_URL + encoded;
     }
 
-    /** Parses {@code {"version","url","notes","size"}}. Returns null when no update available. */
+    /** Returns true only for HTTPS update manifest / APK download URLs. */
+    public static boolean isSecureUpdateUrl(String url) {
+        if (url == null) return false;
+        String trimmed = url.trim();
+        return trimmed.length() > 8 && trimmed.toLowerCase(Locale.US).startsWith("https://");
+    }
+
+    static String normalizeSha256(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().toLowerCase(Locale.US);
+        if (s.startsWith("sha256:")) {
+            s = s.substring(7).trim();
+        }
+        if (s.isEmpty()) return "";
+        if (s.length() != 64) return null;
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) return null;
+        }
+        return s;
+    }
+
+    /** Extracts a 64-hex SHA-256 for {@code assetName} from SHA256SUMS.txt or release notes. */
+    static String extractSha256ForAsset(String text, String assetName) {
+        if (text == null || text.isEmpty() || assetName == null || assetName.isEmpty()) return "";
+        String[] lines = text.split("\\r?\\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || !line.contains(assetName)) continue;
+            // Format: "<64-hex>  <filename>" or "<64-hex> *<filename>" or "<filename>: <64-hex>"
+            String[] tokens = line.split("[\\s:,=]+");
+            for (int j = 0; j < tokens.length; j++) {
+                String cand = normalizeSha256(tokens[j]);
+                if (cand != null && cand.length() == 64) {
+                    return cand;
+                }
+            }
+        }
+        return "";
+    }
+
+    /** Parses {@code {"version","url","notes","size","sha256"}}. Returns null when no update available. */
     public static UpdateInfo parseUpdateJson(String body) {
         if (body == null || body.trim().isEmpty()) {
             return null;
@@ -602,10 +654,19 @@ public final class OnlineGallery {
             String url = obj.optString("url", "").trim();
             String notes = obj.optString("notes", "").trim();
             long size = obj.optLong("size", 0L);
-            if (version.isEmpty() || url.isEmpty()) {
+            if (version.isEmpty() || !isSecureUpdateUrl(url)) {
                 return null;
             }
-            return new UpdateInfo(version, url, notes, size);
+            String rawSha = obj.optString("sha256", "").trim();
+            if (rawSha.isEmpty()) {
+                rawSha = obj.optString("sha256sum", "").trim();
+            }
+            String sha256 = normalizeSha256(rawSha);
+            if (sha256 == null) {
+                Log.w(TAG, "parseUpdateJson rejected malformed sha256");
+                return null;
+            }
+            return new UpdateInfo(version, url, notes, size, sha256);
         } catch (Throwable t) {
             Log.w(TAG, "parseUpdateJson failed: " + t);
             return null;
@@ -614,7 +675,7 @@ public final class OnlineGallery {
 
     /**
      * Picks this build's APK from a GitHub release payload. Returns null when the release is not
-     * newer than {@code currentVersion} or has no matching asset.
+     * newer than {@code currentVersion}, uses a non-HTTPS URL, or has no matching asset.
      */
     public static UpdateInfo parseGithubRelease(String body, String currentVersion, String assetSlug) {
         if (body == null || body.trim().isEmpty() || assetSlug == null || assetSlug.trim().isEmpty()) {
@@ -630,15 +691,27 @@ public final class OnlineGallery {
             String marker = "-" + assetSlug.trim() + "-release.apk";
             JSONArray assets = root.optJSONArray("assets");
             if (assets == null) return null;
+            String releaseBody = root.optString("body", "");
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.optJSONObject(i);
                 if (asset == null) continue;
                 String name = asset.optString("name", "");
                 if (!name.endsWith(marker)) continue;
                 String url = asset.optString("browser_download_url", "").trim();
-                if (url.isEmpty()) return null;
-                String notes = firstLine(root.optString("body", ""));
-                return new UpdateInfo(version, url, notes, asset.optLong("size", 0L));
+                if (!isSecureUpdateUrl(url)) return null;
+                String notes = firstLine(releaseBody);
+                String rawSha = asset.optString("sha256", "").trim();
+                if (rawSha.isEmpty()) {
+                    rawSha = asset.optString("digest", "").trim();
+                }
+                String sha256 = normalizeSha256(rawSha);
+                if (sha256 == null) {
+                    sha256 = "";
+                }
+                if (sha256.isEmpty()) {
+                    sha256 = extractSha256ForAsset(releaseBody, name);
+                }
+                return new UpdateInfo(version, url, notes, asset.optLong("size", 0L), sha256);
             }
             return null;
         } catch (Throwable t) {
@@ -998,6 +1071,11 @@ public final class OnlineGallery {
      */
     public static void checkPreferredUpdate(final Context context, final String currentVersion,
                                             final int versionCode, final UpdateCallback cb) {
+        if (context != null) {
+            Context app = context.getApplicationContext();
+            sAppContext = app != null ? app : context;
+            Net.init(sAppContext);
+        }
         String base = CarDeckSettings.getString(context, CarDeckSettings.KEY_UPDATE_BASE);
         if (normalizeBase(base).isEmpty()) {
             base = CarDeckSettings.getString(context, CarDeckSettings.KEY_ONLINE_BASE);
@@ -1025,15 +1103,52 @@ public final class OnlineGallery {
                     return;
                 }
                 String body = decodeUtf8(r.bytes);
-                if (parseGithubRelease(body, currentVersion, slug) == null
-                        && githubAssetMissing(body, slug)) {
+                UpdateInfo info = parseGithubRelease(body, currentVersion, slug);
+                if (info == null && githubAssetMissing(body, slug)) {
                     postUpdate(cb, null, "这个发行里没有当前组合的安装包");
                     return;
                 }
-                UpdateInfo info = parseGithubRelease(body, currentVersion, slug);
+                if (info != null && info.sha256.isEmpty()) {
+                    String resolvedSha = fetchGithubSha256Sums(body, slug);
+                    if (!resolvedSha.isEmpty()) {
+                        info = new UpdateInfo(info.version, info.url, info.notes, info.size,
+                                resolvedSha);
+                    }
+                }
                 postUpdate(cb, info, info == null ? "已是最新版本" : null);
             }
         });
+    }
+
+    private static String fetchGithubSha256Sums(String releaseJson, String slug) {
+        try {
+            JSONObject root = new JSONObject(releaseJson);
+            JSONArray assets = root.optJSONArray("assets");
+            if (assets == null) return "";
+            String marker = "-" + slug.trim() + "-release.apk";
+            String assetName = "";
+            String sumsUrl = "";
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject asset = assets.optJSONObject(i);
+                if (asset == null) continue;
+                String name = asset.optString("name", "").trim();
+                if (name.endsWith(marker)) {
+                    assetName = name;
+                } else if ("SHA256SUMS.txt".equalsIgnoreCase(name)
+                        || "SHA256SUMS".equalsIgnoreCase(name)) {
+                    String dl = asset.optString("browser_download_url", "").trim();
+                    if (isSecureUpdateUrl(dl)) {
+                        sumsUrl = dl;
+                    }
+                }
+            }
+            if (assetName.isEmpty() || sumsUrl.isEmpty()) return "";
+            HttpResult r = httpGetBytes(sumsUrl, MAX_SHA256SUMS_BYTES);
+            if (!r.ok || r.bytes == null || r.bytes.length == 0) return "";
+            return extractSha256ForAsset(decodeUtf8(r.bytes), assetName);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private static boolean githubAssetMissing(String body, String slug) {
@@ -1070,6 +1185,10 @@ public final class OnlineGallery {
             return;
         }
         final String url = buildUpdateUrl(norm, versionCode);
+        if (!isSecureUpdateUrl(url)) {
+            postUpdate(cb, null, "更新服务器地址必须使用 HTTPS");
+            return;
+        }
         EXEC.execute(new Runnable() {
             @Override
             public void run() {
@@ -1088,28 +1207,95 @@ public final class OnlineGallery {
         });
     }
 
-    /** Downloads APK to {@code /sdcard/Download/cardeck-<version>.apk}. */
+    /** Downloads APK to app-private {@code filesDir/updates/cardeck-<version>.apk}. */
     public static void downloadUpdateApk(final UpdateInfo info, final DownloadCallback cb) {
-        if (info == null || info.url == null || info.url.trim().isEmpty()) {
-            postDownload(cb, null, "下载地址无效");
+        downloadUpdateApk(sAppContext, info, cb);
+    }
+
+    /**
+     * Streams the update APK directly to app-private {@code filesDir/updates/} over HTTPS,
+     * verifying optional SHA-256 and setting {@code 0711}/{@code 0644} permissions for API 19
+     * {@code system_server}.
+     */
+    public static void downloadUpdateApk(final Context context, final UpdateInfo info,
+                                         final DownloadCallback cb) {
+        if (info == null || !isSecureUpdateUrl(info.url)) {
+            postDownload(cb, null, "下载地址无效或未使用 HTTPS");
             return;
         }
+        final Context app = context != null
+                ? (context.getApplicationContext() != null ? context.getApplicationContext() : context)
+                : sAppContext;
+        if (app == null) {
+            postDownload(cb, null, "应用存储不可用");
+            return;
+        }
+        Net.init(app);
         EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                File dir = new File(Environment.getExternalStorageDirectory(), "Download");
-                if (!dir.exists()) {
-                    dir.mkdirs();
+                File filesDir = app.getFilesDir();
+                File dir = new File(filesDir, "updates");
+                if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
+                    postDownload(cb, null, "无法创建更新目录");
+                    return;
                 }
                 File target = new File(dir, "cardeck-" + sanitizeFileToken(info.version) + ".apk");
-                String err = downloadToFile(info.url, target, MAX_APK_BYTES, false);
-                if (err != null) {
-                    postDownload(cb, null, err);
-                } else {
-                    postDownload(cb, target, null);
+                Net.DownloadResult r = Net.downloadToFile(
+                        info.url, defaultHeaders(), target, MAX_APK_BYTES,
+                        HTTP_CONNECT_TIMEOUT_MS, APK_READ_TIMEOUT_MS, true);
+                if (!r.ok() || r.bytesWritten <= 0L) {
+                    if (r.status <= 0 || r.status >= 500) {
+                        r = Net.downloadToFile(
+                                info.url, defaultHeaders(), target, MAX_APK_BYTES,
+                                HTTP_CONNECT_TIMEOUT_MS, APK_READ_TIMEOUT_MS, true);
+                    }
                 }
+                if (!r.ok() || r.bytesWritten <= 0L) {
+                    if (target.exists()) target.delete();
+                    if (r.status > 0) {
+                        postDownload(cb, null, "下载失败 (HTTP " + r.status + ")");
+                    } else {
+                        Log.w(TAG, "update APK download failed " + info.url + ": " + r);
+                        postDownload(cb, null, "网络不可用");
+                    }
+                    return;
+                }
+                if (!info.sha256.isEmpty() && !info.sha256.equalsIgnoreCase(r.sha256Hex)) {
+                    target.delete();
+                    Log.w(TAG, "update APK sha256 mismatch expected=" + info.sha256
+                            + " actual=" + r.sha256Hex);
+                    postDownload(cb, null, "安装包校验失败");
+                    return;
+                }
+                prepareApkPermissionsForSystemServer(filesDir, dir, target);
+                postDownload(cb, target, null);
             }
         });
+    }
+
+    /** Sets 0711 on app-private dirs and 0644 on the APK so API 19 system_server can read it. */
+    static void prepareApkPermissionsForSystemServer(File appFilesDir, File subDir, File apk) {
+        try {
+            if (appFilesDir != null && appFilesDir.isDirectory()) {
+                appFilesDir.setExecutable(true, false);
+            }
+            if (subDir != null && subDir.isDirectory()) {
+                subDir.setReadable(false, false);
+                subDir.setWritable(false, false);
+                subDir.setExecutable(true, false);
+                subDir.setReadable(true, true);
+                subDir.setWritable(true, true);
+                subDir.setExecutable(true, true);
+            }
+            if (apk != null && apk.isFile()) {
+                apk.setWritable(false, false);
+                apk.setExecutable(false, false);
+                apk.setReadable(true, false);
+                apk.setWritable(true, true);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     static String sanitizeFileToken(String raw) {
@@ -1179,29 +1365,31 @@ public final class OnlineGallery {
 
     private static String downloadToFile(String urlStr, File target, int maxBytes,
                                          boolean validateImage) {
-        Net.Result r = Net.get(urlStr, defaultHeaders(), null, maxBytes,
-                HTTP_CONNECT_TIMEOUT_MS, HTTP_READ_TIMEOUT_MS);
-        if (!r.ok() || r.body == null || r.body.length == 0) {
+        Net.DownloadResult r = Net.downloadToFile(
+                urlStr, defaultHeaders(), target, maxBytes,
+                HTTP_CONNECT_TIMEOUT_MS, HTTP_READ_TIMEOUT_MS, false);
+        if (!r.ok() || r.bytesWritten <= 0L) {
             // Retry once on transient network/5xx failure
             if (r.status <= 0 || r.status >= 500) {
-                r = Net.get(urlStr, defaultHeaders(), null, maxBytes,
-                        HTTP_CONNECT_TIMEOUT_MS, HTTP_READ_TIMEOUT_MS);
+                r = Net.downloadToFile(
+                        urlStr, defaultHeaders(), target, maxBytes,
+                        HTTP_CONNECT_TIMEOUT_MS, HTTP_READ_TIMEOUT_MS, false);
             }
         }
-        if (!r.ok() || r.body == null || r.body.length == 0) {
+        if (!r.ok() || r.bytesWritten <= 0L) {
             if (r.status > 0) {
                 return "下载失败 (HTTP " + r.status + ")";
             }
             Log.w(TAG, "download failed " + urlStr + ": " + r);
             return "网络不可用";
         }
-        byte[] payload = r.body;
         if (validateImage) {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(payload, 0, payload.length, bounds);
+            BitmapFactory.decodeFile(target.getAbsolutePath(), bounds);
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                Log.w(TAG, "downloaded bytes are not a valid image: " + urlStr);
+                target.delete();
+                Log.w(TAG, "downloaded file is not a valid image: " + urlStr);
                 return "图片格式无效";
             }
             // Downscale oversized 4K wallpapers via inSampleSize + RGB_565 so eMMC and launcher RAM stay low
@@ -1212,25 +1400,20 @@ public final class OnlineGallery {
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     opts.inSampleSize = sample;
                     opts.inPreferredConfig = Bitmap.Config.RGB_565;
-                    Bitmap scaled = BitmapFactory.decodeByteArray(payload, 0, payload.length, opts);
+                    Bitmap scaled = BitmapFactory.decodeFile(target.getAbsolutePath(), opts);
                     if (scaled != null) {
                         byte[] reencoded = compressJpeg(scaled, 88);
                         scaled.recycle();
-                        if (reencoded != null && reencoded.length > 0 && reencoded.length < payload.length) {
-                            payload = reencoded;
+                        if (reencoded != null && reencoded.length > 0
+                                && reencoded.length < target.length()) {
+                            CarDeckIo.writeAtomic(target, reencoded);
                         }
                     }
                 } catch (Throwable ignored) {
                 }
             }
         }
-        try {
-            CarDeckIo.writeAtomic(target, payload);
-            return null;
-        } catch (Throwable t) {
-            Log.w(TAG, "write downloaded file failed " + target + ": " + t);
-            return "保存壁纸失败";
-        }
+        return null;
     }
 
     private static void postList(final ListCallback cb, final List<GalleryItem> items,

@@ -13,6 +13,7 @@ import android.view.InputEvent;
 import android.view.InputEventReceiver;
 import android.view.MotionEvent;
 
+import com.android.systemui.BuildConfig;
 import com.android.systemui.bridge.GestureMonitorBridge;
 
 /**
@@ -40,7 +41,7 @@ public final class ThreeFingerScreenshot {
     public static final String ACTION_TRIGGER = "com.android.systemui.cardeck.TRIGGER_SCREENSHOT";
 
     private static final int DISPLAY_ID = 0;
-    private static final long START_SPREAD_MS = 220L;
+    private static final long START_SPREAD_MS = 400L;
     private static final long SWIPE_WINDOW_MS = 800L;
     private static final float DISTANCE_RATIO = 0.12f;
     private static final float RELEASE_RATIO = 0.8f;
@@ -50,12 +51,12 @@ public final class ThreeFingerScreenshot {
     private final Trigger mTrigger;
     private final int mDistancePx;
 
-    private HandlerThread mThread;
-    private Handler mHandler;
-    private InputChannel mChannel;
-    private MonitorReceiver mReceiver;
+    private MonitorSession mMonitor;
     private BroadcastReceiver mTestReceiver;
-    private boolean mRunning;
+    private volatile boolean mRunning;
+    private int mOpenAttempts;
+    /** Bumped by {@link #stop()} so a failed-open retry cannot revive a detached monitor. */
+    private volatile int mSession;
 
     private long mFirstDownTime;
     private long mArmTime;
@@ -74,76 +75,125 @@ public final class ThreeFingerScreenshot {
         Log.i(TAG, "ready distance=" + mDistancePx + "px of " + heightPx + "px height");
     }
 
-    public void start() {
+    public boolean isRunning() {
+        return mRunning;
+    }
+
+    public synchronized void start() {
         if (mRunning) {
             return;
         }
-        mThread = new HandlerThread("cardeck-three-finger");
-        mThread.start();
-        mHandler = new Handler(mThread.getLooper());
-        mRunning = true;
-        mHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                mChannel = GestureMonitorBridge.open("cardeck-three-finger", DISPLAY_ID);
-                if (mChannel == null) {
-                    Log.w(TAG, "mirror channel unavailable; quitting unused monitor thread");
-                    HandlerThread t = mThread;
-                    mThread = null;
-                    mHandler = null;
-                    if (t != null) {
-                        t.quitSafely();
-                    }
-                    return;
-                }
-                mReceiver = new MonitorReceiver(mChannel);
-                Log.i(TAG, "three-finger monitor attached");
-            }
-        });
-        registerTestReceiver();
+        int session = ++mSession;
+        mOpenAttempts = 0;
+        resetGesture();
+        mFirstDownTime = 0;
+        openMonitor(session);
+        registerTestReceiver(session);
     }
 
-    public void stop() {
-        if (!mRunning) {
+    private void openMonitor(int session) {
+        MonitorSession monitor = new MonitorSession(session);
+        mMonitor = monitor;
+        mRunning = true;
+        monitor.handler.post(monitor::open);
+    }
+
+    private void scheduleReopen(final int session) {
+        if (++mOpenAttempts > 3) {
             return;
         }
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            synchronized (ThreeFingerScreenshot.this) {
+                if (session != mSession || mRunning) {
+                    return;
+                }
+                Log.i(TAG, "retrying three-finger monitor, attempt " + mOpenAttempts);
+                openMonitor(session);
+            }
+        }, 3000L);
+    }
+
+    public synchronized void stop() {
+        mSession++;
+        MonitorSession monitor = mMonitor;
+        mMonitor = null;
         mRunning = false;
         unregisterTestReceiver();
-        final Handler handler = mHandler;
-        if (handler != null) {
-            handler.post(new Runnable() {
-                @Override
-                public void run() {
-                    if (mReceiver != null) {
-                        mReceiver.disposeQuietly();
-                        mReceiver = null;
+        if (monitor != null) {
+            monitor.handler.post(monitor::close);
+            Log.i(TAG, "three-finger monitor detached");
+        }
+    }
+
+    // Receiver and channel are accessed only on this monitor's handler.
+    private final class MonitorSession {
+        final int session;
+        final HandlerThread thread = new HandlerThread("cardeck-three-finger");
+        final Handler handler;
+        InputChannel channel;
+        MonitorReceiver receiver;
+
+        MonitorSession(int session) {
+            this.session = session;
+            thread.start();
+            handler = new Handler(thread.getLooper());
+        }
+
+        void open() {
+            if (session != mSession) {
+                return;
+            }
+            try {
+                channel = GestureMonitorBridge.open("cardeck-three-finger", DISPLAY_ID);
+                synchronized (ThreeFingerScreenshot.this) {
+                    if (session != mSession) {
+                        return;
                     }
-                    if (mChannel != null) {
-                        try {
-                            mChannel.dispose();
-                        } catch (Throwable t) {
-                            Log.w(TAG, "channel dispose failed: " + t);
-                        }
-                        mChannel = null;
-                    }
-                    if (mThread != null) {
-                        mThread.quitSafely();
-                        mThread = null;
+                    if (channel != null) {
+                        receiver = new MonitorReceiver(channel, handler.getLooper(), session);
+                        mOpenAttempts = 0;
+                        Log.i(TAG, "three-finger monitor attached");
+                        return;
                     }
                 }
-            });
-            // The handler still owns the channel teardown; do not null it out early.
-            mHandler = null;
+                Log.w(TAG, "mirror channel unavailable");
+            } catch (Throwable t) {
+                Log.w(TAG, "mirror monitor open failed: " + t);
+            }
+            synchronized (ThreeFingerScreenshot.this) {
+                if (session == mSession) {
+                    close();
+                    mMonitor = null;
+                    mRunning = false;
+                    scheduleReopen(session);
+                }
+            }
         }
-        Log.i(TAG, "three-finger monitor detached");
+
+        void close() {
+            if (receiver != null) {
+                receiver.disposeQuietly();
+            }
+            if (channel != null) {
+                try {
+                    channel.dispose();
+                } catch (Throwable t) {
+                    Log.w(TAG, "channel dispose failed: " + t);
+                }
+            }
+            thread.quitSafely();
+        }
     }
 
     // ------------------------------------------------------------------ recognition
 
     /** Reads a copy of every global touch; never consumes it. */
     private final class MonitorReceiver extends InputEventReceiver {
-        MonitorReceiver(InputChannel channel) {
-            super(channel, mThread.getLooper());
+        private final int mReceiverSession;
+
+        MonitorReceiver(InputChannel channel, Looper looper, int session) {
+            super(channel, looper);
+            mReceiverSession = session;
         }
 
         @Override
@@ -158,8 +208,10 @@ public final class ThreeFingerScreenshot {
 
         private void handle(InputEvent event) {
             try {
-                if (event instanceof MotionEvent) {
-                    inspect((MotionEvent) event);
+                synchronized (ThreeFingerScreenshot.this) {
+                    if (mReceiverSession == mSession && event instanceof MotionEvent) {
+                        inspect((MotionEvent) event);
+                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "gesture handling failed: " + t);
@@ -214,7 +266,7 @@ public final class ThreeFingerScreenshot {
                         Log.d(TAG, "ignored: swipe took " + (now - mArmTime) + "ms");
                         break;
                     }
-                    if (now - mLastFireTime < COOLDOWN_MS) {
+                    if (mLastFireTime > 0L && now - mLastFireTime < COOLDOWN_MS) {
                         break;
                     }
                     float dy = averageY(ev) - mStartAvgY;
@@ -227,10 +279,19 @@ public final class ThreeFingerScreenshot {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
+                // Three fingers down together and lifted without a long swipe is the
+                // head-unit screenshot gesture. A downward swipe is still recognised above.
+                if (mArmed && !mFired && ev.getPointerCount() == 3
+                        && now - mArmTime <= SWIPE_WINDOW_MS
+                        && mLastDy < mDistancePx
+                        && (mLastFireTime == 0L || now - mLastFireTime >= COOLDOWN_MS)) {
+                    fire(now, "three-finger tap");
+                }
                 break;
             case MotionEvent.ACTION_UP:
                 if (mArmed && !mFired && mLastDy > mDistancePx * RELEASE_RATIO
-                        && now - mArmTime <= SWIPE_WINDOW_MS) {
+                        && now - mArmTime <= SWIPE_WINDOW_MS
+                        && (mLastFireTime == 0L || now - mLastFireTime >= COOLDOWN_MS)) {
                     fire(now, "release dy=" + mLastDy);
                 }
                 resetGesture();
@@ -277,16 +338,19 @@ public final class ThreeFingerScreenshot {
 
     // ------------------------------------------------------------------ test hook
 
-    private void registerTestReceiver() {
-        if (mTestReceiver != null) {
+    private void registerTestReceiver(final int session) {
+        unregisterTestReceiver();
+        if (!BuildConfig.DEBUG) {
             return;
         }
         mTestReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                Log.i(TAG, "test trigger received");
-                if (mTrigger != null) {
-                    mTrigger.onThreeFingerSwipeDown();
+                synchronized (ThreeFingerScreenshot.this) {
+                    if (session == mSession && mTrigger != null) {
+                        Log.i(TAG, "test trigger received");
+                        mTrigger.onThreeFingerSwipeDown();
+                    }
                 }
             }
         };

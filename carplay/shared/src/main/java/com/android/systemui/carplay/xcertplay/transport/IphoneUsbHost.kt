@@ -127,6 +127,15 @@ class IphoneUsbHost(
         sharedConnection: SharedUsbConnection,
         configuration: CarPlayUsbConfiguration,
     ): LegacyUsbHostCompat.ConfigurationResult {
+        // The phone sits in its PTP default configuration until the switch lands. Anything that
+        // claimed an interface of that configuration (platform MTP/PTP host, a projecting app)
+        // makes SETCONFIGURATION fail with EBUSY, so clear the owners first instead of burning the
+        // whole retry budget on a claim that cannot go away by itself.
+        val activeBefore = runCatching { LegacyUsbHostCompat.activeConfiguration(sharedConnection) }
+            .getOrNull()
+        if (activeBefore != null && activeBefore != configuration.id) {
+            runCatching { UsbOwnerRelease.release(appContext, ::diagnosticLog) }
+        }
         var selected = LegacyUsbHostCompat.selectConfiguration(
             sharedConnection, configuration, onDiagnostic = ::diagnosticLog,
         )
@@ -136,6 +145,13 @@ class IphoneUsbHost(
                 "setConfiguration target=${configuration.id} not selected " +
                     "(attempt ${attempt + 1}/$WIRED_SET_CONFIG_RETRIES); waiting for switch",
             )
+            if (attempt == 0 && selected.errno == ERRNO_BUSY) {
+                // A PTP/MTP host or a projecting app owns an interface of the phone and the kernel
+                // reports it as "usbfs", which makes every SETCONFIGURATION retry fail the same way.
+                val released = runCatching { UsbOwnerRelease.release(appContext, ::diagnosticLog) }
+                    .getOrDefault(0)
+                if (released > 0) SystemClock.sleep(USB_OWNER_RELEASE_SETTLE_MILLIS)
+            }
             android.os.SystemClock.sleep(WIRED_SET_CONFIG_RETRY_MILLIS)
             selected = LegacyUsbHostCompat.selectConfiguration(
                 sharedConnection, configuration, onDiagnostic = ::diagnosticLog,
@@ -170,7 +186,10 @@ class IphoneUsbHost(
             val resetHost = openCleanConnection(staleDevice) ?: return null
             val resetErrno = LegacyUsbHostCompat.resetDevice(resetHost, onDiagnostic)
             if (resetErrno != null && resetErrno != 0) {
-                diagnosticLog("usb device reset returned errno=$resetErrno")
+                diagnosticLog(
+                    "usb device reset returned errno=$resetErrno" +
+                        if (resetErrno == ERRNO_NO_DEVICE) " (port already re-enumerating)" else "",
+                )
             }
             // The reset fd is torn down by re-enumeration; release it before rediscovering.
             runCatching { resetHost.release() }
@@ -664,6 +683,8 @@ class IphoneUsbHost(
         /** usbfs ENOENT: the kernel has no such interface (configuration not adopted). */
         private const val ERRNO_NO_SUCH_FILE = 2
         private const val ERRNO_BUSY = 16
+        /** ENODEV: the usbfs node is already gone, i.e. the port is re-enumerating. */
+        private const val ERRNO_NO_DEVICE = 19
         private const val USB_VENDOR_DEVICE_IN = 0xc0
         private const val CARPLAY_CONFIGURATION_REQUEST = 0x52
         private const val CARPLAY_CONFIGURATION_INDEX = 0x0004
@@ -682,6 +703,8 @@ class IphoneUsbHost(
         // slowly; setConfiguration(6) can read activeConfig=1 until the switch lands.
         private const val WIRED_SET_CONFIG_RETRIES = 3
         private const val WIRED_SET_CONFIG_RETRY_MILLIS = 500L
+        /** Grace period after a force-stop so the kernel finishes tearing the owner's claims down. */
+        private const val USB_OWNER_RELEASE_SETTLE_MILLIS = 400L
     }
 
 }

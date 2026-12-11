@@ -46,6 +46,9 @@ public final class PhoneLinkIconView extends View {
     /** 数学角 145° → 35°（逆时针为正）在 Canvas（y 向下、顺时针为正）里是 215° 起扫 110°。 */
     private static final float ARC_START = 215f;
     private static final float ARC_SWEEP = 110f;
+    private static final float SQRT_HALF = (float) Math.sqrt(0.5d);
+    private static final float[] WIFI_ARC_RADII = {5.4f, 9.8f, 14.2f};
+    private static final RectF WIFI_ARC_RECT = new RectF();
 
     private final Paint mFrame = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mScreen = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -284,9 +287,63 @@ public final class PhoneLinkIconView extends View {
                 mGlyphFill);
         // 底端向下箭头：两条 3dp 斜线，尖端 (sx, sy+11)
         float tipY = sy + 11f * s;
-        float a = 3f * (float) Math.sqrt(0.5d) * s;
+        float a = 3f * SQRT_HALF * s;
         canvas.drawLine(sx, tipY, sx - a, tipY - a, mGlyph);
         canvas.drawLine(sx, tipY, sx + a, tipY - a, mGlyph);
+    }
+
+    /**
+     * 共用的 Wi-Fi 符文绘制（连接中视图用它表示无线 CarPlay）：底部圆点 + 三道自下向上张开的圆弧，
+     * 按 {@code min(w / 22, h / 17)} 等比缩放到给定的 w×h 包围盒，参考点 (cx, cy) 是包围盒中心。
+     * 只改 {@code paint} 的样式/线宽/端点，颜色由调用方预先设好。
+     */
+    static void drawWifi(Canvas canvas, float cx, float cy, float w, float h, Paint paint) {
+        float s = Math.min(w / 22f, h / 17f);
+        if (s <= 0f) {
+            return;
+        }
+        float dotY = cy + 6.6f * s;
+        paint.setStyle(Paint.Style.FILL);
+        canvas.drawCircle(cx, dotY, 1.9f * s, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(2f * s);
+        for (float r : WIFI_ARC_RADII) {
+            float rr = r * s;
+            WIFI_ARC_RECT.set(cx - rr, dotY - rr, cx + rr, dotY + rr);
+            // 225° 起扫 90°：Canvas 里正好是顶端居中、向下张开的一段扇弧。
+            canvas.drawArc(WIFI_ARC_RECT, 225f, 90f, false, paint);
+        }
+    }
+
+    /**
+     * 共用的 USB 三叉符文绘制（连接中视图用它表示有线 CarPlay），基准 24dp 见方，
+     * 中心 (cx, cy)；点/方块用 {@code fill}，线段用 {@code stroke}。
+     */
+    static void drawUsb(Canvas canvas, float cx, float cy, float w, float h,
+            Paint stroke, Paint fill) {
+        float s = Math.min(w / 24f, h / 24f);
+        if (s <= 0f) {
+            return;
+        }
+        float dot = 2f * s;
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeWidth(2f * s);
+        fill.setStyle(Paint.Style.FILL);
+        canvas.drawLine(cx, cy + 9f * s, cx, cy - 7f * s, stroke);
+        canvas.drawCircle(cx, cy - 7f * s, dot, fill);
+        canvas.drawLine(cx, cy + 1f * s, cx - 7f * s, cy - 4f * s, stroke);
+        canvas.drawCircle(cx - 7f * s, cy - 4f * s, dot, fill);
+        canvas.drawLine(cx, cy + 1f * s, cx + 7f * s, cy - 4f * s, stroke);
+        float sq = 1.75f * s;
+        canvas.drawRect(cx + 7f * s - sq, cy - 4f * s - sq, cx + 7f * s + sq, cy - 4f * s + sq,
+                fill);
+        float tipY = cy + 11f * s;
+        float a = 3f * SQRT_HALF * s;
+        canvas.drawLine(cx, tipY, cx - a, tipY - a, stroke);
+        canvas.drawLine(cx, tipY, cx + a, tipY - a, stroke);
     }
 
     /**

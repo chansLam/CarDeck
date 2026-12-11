@@ -59,4 +59,49 @@ public class NavSourcePolicyTest {
         assertTrue(NavSource.isProviderReadyEvent(null, 2, 0));
         assertFalse(NavSource.isProviderReadyEvent(null, 3, 0));
     }
+
+    @Test
+    public void amapSurfaceProbeStopsOnceExhaustedOrExplicitMode() {
+        // Fresh auto mode with both AppWidget + service: probe once in background.
+        assertTrue(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_AUTO, true, true, false, false));
+        // Once probe timed out for this Amap build, stay on pure AppWidget (no re-probe).
+        assertFalse(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_AUTO, true, true, false, true));
+        // Already promoted to live surface: no probe needed.
+        assertFalse(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_AUTO, true, true, true, false));
+        // Explicit widget / surface / placeholder modes never run background probe.
+        assertFalse(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_WIDGET, true, true, false, false));
+        assertFalse(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_SURFACE, true, true, false, false));
+        assertFalse(NavSource.shouldProbeAmapSurface(
+                NavSource.MODE_PLACEHOLDER, true, true, false, false));
+    }
+
+    @Test
+    public void probeFailureStampInvalidatesWhenAmapUpdates() {
+        assertTrue(NavSource.isProbeFailureValid("90100:1700000000", "90100:1700000000"));
+        assertFalse(NavSource.isProbeFailureValid("90100:1700000000", "90200:1700009999"));
+        assertFalse(NavSource.isProbeFailureValid(null, "90100:1700000000"));
+        assertFalse(NavSource.isProbeFailureValid("", "90100:1700000000"));
+        assertFalse(NavSource.isProbeFailureValid("90100:1700000000", null));
+    }
+
+    @Test
+    public void amapAppWidgetSkipsOptionsPushAndResumeNudgeWhenPopulated() {
+        String amap = "com.autonavi.amapauto";
+        String tencent = "com.tencent.wecarnavi";
+
+        assertFalse(NavAppWidgetHost.shouldPushWidgetOptions(amap));
+        assertTrue(NavAppWidgetHost.shouldPushWidgetOptions(tencent));
+
+        // Amap already populated: do not interrupt its RemoteViews push loop on resume.
+        assertFalse(NavAppWidgetHost.shouldNudgeOnResume(amap, 1));
+        // Empty Amap host view: nudge to recover.
+        assertTrue(NavAppWidgetHost.shouldNudgeOnResume(amap, 0));
+        // Tencent still gets nudged on resume regardless of child count.
+        assertTrue(NavAppWidgetHost.shouldNudgeOnResume(tencent, 1));
+    }
 }

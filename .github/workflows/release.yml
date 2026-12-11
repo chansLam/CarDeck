@@ -164,10 +164,30 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew --no-daemon :app:assembleRelease \
-            -Pmodules="${{ matrix.modules }}" \
-            -PversionName="${{ needs.prepare.outputs.version_name }}" \
-            -PversionCode="${{ needs.prepare.outputs.version_code }}"
+          assemble() {
+            ./gradlew --no-daemon :app:assembleRelease \
+              -Pmodules="${{ matrix.modules }}" \
+              -PversionName="${{ needs.prepare.outputs.version_name }}" \
+              -PversionCode="${{ needs.prepare.outputs.version_code }}"
+          }
+          # Dependency / Robolectric runtime downloads occasionally drop; a retry keeps a
+          # transient network error from failing the release while real errors still fail.
+          attempts=3
+          built=0
+          for attempt in $(seq 1 "$attempts"); do
+            if assemble; then
+              built=1
+              break
+            fi
+            echo "::warning::assembleRelease attempt ${attempt}/${attempts} failed"
+            if [ "$attempt" -lt "$attempts" ]; then
+              sleep $((attempt * 20))
+            fi
+          done
+          if [ "$built" -ne 1 ]; then
+            echo "::error::assembleRelease failed after ${attempts} attempts"
+            exit 1
+          fi
           mkdir -p dist
           VERSION="${{ needs.prepare.outputs.version_name }}"
           TAG="${{ matrix.tag }}"

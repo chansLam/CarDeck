@@ -215,7 +215,7 @@ public final class WarmCache {
                         return;
                     }
                     copy = sourceBitmap.copy(Bitmap.Config.RGB_565, false);
-                    if (copy == null) {
+                    if (copy == null || copy.isRecycled()) {
                         return;
                     }
                     ByteArrayOutputStream bytes = new ByteArrayOutputStream(256 * 1024);

@@ -17,6 +17,16 @@ public final class CarPackages {
     public static final String NAVI_AMAP = "com.autonavi.amapauto";
     public static final String NAVI_AMAP_FILL = "com.autonavi.auto.remote.fill.UsbFillActivity";
 
+    /**
+     * 腾讯地图车机版把地图画面渲染进宿主 Surface 的 AIDL 服务（实时跨屏路线）。
+     * 反编译 3.1.0.50.release：exported、无 permission，接口
+     * {@code com.tencent.wecarnavi.navisdk.business.widget.IMapAutoWidgetViewService}。
+     */
+    public static final String NAVI_TENCENT_WIDGET_SERVICE =
+            "com.tencent.wecarnavi.appwidget.MapAutoWidgetViewService";
+    public static final String NAVI_TENCENT_WIDGET_ACTION =
+            "com.tencent.wecarnavi.MapAutoWidgetViewService";
+
     /** Classic-theme desktop map tile of the factory launcher. */
     public static final String DESKTOP_MAP = NAVI_TENCENT;
 

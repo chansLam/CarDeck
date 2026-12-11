@@ -2,13 +2,14 @@ package com.android.systemui.usb;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.Dialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.util.Log;
 
 /**
@@ -26,13 +27,17 @@ public class UsbPermissionActivity extends Activity {
 
     private UsbDevice mDevice;
     private String mPackageName;
+    private int mUid = -1;
     private boolean mGranted;
+    private boolean mFinished;
+    private AlertDialog mDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         mDevice = (UsbDevice) getIntent().getParcelableExtra(UsbManager.EXTRA_DEVICE);
         mPackageName = getIntent().getStringExtra("package");
+        mUid = getIntent().getIntExtra("uid", -1);
         if (mDevice == null) {
             Log.w(TAG, "no device in intent");
             finish();
@@ -44,6 +49,34 @@ public class UsbPermissionActivity extends Activity {
         showDialog();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
+        }
+        super.onDestroy();
+    }
+
+    private static String deviceTitle(UsbDevice device) {
+        if (device == null) {
+            return "USB";
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            String product = device.getProductName();
+            if (product != null && product.length() > 0) {
+                return product;
+            }
+        }
+        String name = device.getDeviceName();
+        return (name != null && name.length() > 0) ? name : "USB";
+    }
+
     private void showDialog() {
         String label;
         try {
@@ -52,8 +85,8 @@ public class UsbPermissionActivity extends Activity {
         } catch (Throwable t) {
             label = mPackageName;
         }
-        Dialog dialog = new AlertDialog.Builder(this)
-                .setTitle(mDevice.getProductName() != null ? mDevice.getProductName() : "USB")
+        mDialog = new AlertDialog.Builder(this)
+                .setTitle(deviceTitle(mDevice))
                 .setMessage(label + " 请求访问该 USB 设备，是否允许？")
                 .setPositiveButton("允许", new DialogInterface.OnClickListener() {
                     @Override
@@ -70,16 +103,68 @@ public class UsbPermissionActivity extends Activity {
                 })
                 .setCancelable(false)
                 .create();
-        dialog.show();
+        mDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
+            @Override
+            public void onCancel(DialogInterface dialog) {
+                finishWithResult();
+            }
+        });
+        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                finishWithResult();
+            }
+        });
+        mDialog.show();
+    }
+
+    private int resolveTargetUid() {
+        if (mUid >= 0) {
+            return mUid;
+        }
+        try {
+            return getPackageManager().getApplicationInfo(mPackageName, 0).uid;
+        } catch (Throwable t) {
+            Log.w(TAG, "resolveTargetUid failed for " + mPackageName + ": " + t);
+            return -1;
+        }
     }
 
     private boolean grant() {
+        int uid = resolveTargetUid();
+        if (uid >= 0) {
+            try {
+                IBinder binder = com.android.systemui.core.ipc.HiddenApiBridge.getService("usb");
+                if (binder != null) {
+                    Class<?> stub = Class.forName("android.hardware.usb.IUsbManager$Stub");
+                    Object service = stub.getMethod("asInterface", IBinder.class)
+                            .invoke(null, binder);
+                    if (service != null) {
+                        service.getClass()
+                                .getMethod("grantDevicePermission", UsbDevice.class, int.class)
+                                .invoke(service, mDevice, uid);
+                        return true;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "IUsbManager.grantDevicePermission failed: " + t);
+            }
+        }
         try {
             UsbManager manager = (UsbManager) getSystemService(USB_SERVICE);
-            java.lang.reflect.Method m = manager.getClass().getMethod(
-                    "grantPermission", UsbDevice.class);
-            m.invoke(manager, mDevice);
-            return true;
+            if (manager != null) {
+                try {
+                    java.lang.reflect.Method m = manager.getClass().getMethod(
+                            "grantPermission", UsbDevice.class, String.class);
+                    m.invoke(manager, mDevice, mPackageName);
+                    return true;
+                } catch (NoSuchMethodException ignored) {
+                    java.lang.reflect.Method m = manager.getClass().getMethod(
+                            "grantPermission", UsbDevice.class);
+                    m.invoke(manager, mDevice);
+                    return true;
+                }
+            }
         } catch (Throwable t) {
             Log.w(TAG, "grantPermission failed: " + t);
         }
@@ -87,10 +172,16 @@ public class UsbPermissionActivity extends Activity {
     }
 
     private void finishWithResult() {
+        if (mFinished) {
+            return;
+        }
+        mFinished = true;
         Intent result = new Intent();
         result.putExtra(EXTRA_PERMISSION_GRANTED, mGranted);
         setResult(RESULT_OK, result);
-        finish();
+        if (!isFinishing()) {
+            finish();
+        }
     }
 }
 

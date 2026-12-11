@@ -12,10 +12,19 @@
     <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" />
     <uses-permission android:name="android.permission.MANAGE_NETWORK_POLICY" />
 
+    <permission
+        android:name="com.android.systemui.recent.permission.PRELOAD"
+        android:protectionLevel="signature" />
+
     <application>
         <service
+            android:name="com.android.systemui.screenshot.TakeScreenshotService"
+            android:exported="true"
+            android:permission="android.permission.STATUS_BAR_SERVICE" />
+
+        <service
             android:name=".SystemUIService"
-            android:exported="true" />
+            android:exported="false" />
 
         <service
             android:name=".notification.SystemUiNotificationListener"
@@ -51,7 +60,8 @@
 
         <service
             android:name="com.android.systemui.DessertCaseDream"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.BIND_DREAM_SERVICE">
             <intent-filter>
                 <action android:name="android.service.dreams.DreamService" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -90,7 +100,8 @@
         <activity
             android:name="com.android.systemui.usb.UsbStorageActivity"
             android:excludeFromRecents="true"
-            android:exported="true" />
+            android:exported="true"
+            android:permission="android.permission.MANAGE_USB" />
 
         <activity
             android:name="com.android.systemui.usb.UsbConfirmActivity"

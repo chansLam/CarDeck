@@ -399,6 +399,13 @@ final class CarPlayTabController {
             @Override
             public void onToggle(boolean on) {
                 CarDeckSettings.putInt(mActivity, CarDeckSettings.KEY_CARPLAY_AUTOCONNECT, on ? 1 : 0);
+                // The boot path reads this flag. Also mirror it into the CarPlay process store
+                // so a later apply and the diagnostic report show the same choice.
+                try {
+                    com.android.systemui.carplay.AirPlayPersistence.INSTANCE
+                            .saveAutoStartOnBoot(mActivity, on);
+                } catch (Throwable ignored) {
+                }
                 syncToCarPlay(false);
             }
         });

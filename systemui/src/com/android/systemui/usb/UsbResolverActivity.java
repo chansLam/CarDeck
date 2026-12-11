@@ -27,6 +27,7 @@ public class UsbResolverActivity extends Activity {
     private static final String TAG = "CarDeck.UsbResolver";
 
     private List<ResolveInfo> mTargets = new ArrayList<ResolveInfo>();
+    private AlertDialog mDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,6 +51,20 @@ public class UsbResolverActivity extends Activity {
         showChooser(target);
     }
 
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
+        }
+        super.onDestroy();
+    }
+
     private void showChooser(final Intent target) {
         CharSequence[] labels = new CharSequence[mTargets.size()];
         PackageManager pm = getPackageManager();
@@ -59,7 +74,7 @@ public class UsbResolverActivity extends Activity {
         }
         final CheckBox alwaysUse = new CheckBox(this);
         alwaysUse.setText("始终使用");
-        new AlertDialog.Builder(this)
+        mDialog = new AlertDialog.Builder(this)
                 .setTitle("选择应用")
                 .setItems(labels, new DialogInterface.OnClickListener() {
                     @Override
@@ -75,7 +90,24 @@ public class UsbResolverActivity extends Activity {
                     }
                 })
                 .setCancelable(false)
-                .show();
+                .create();
+        mDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
+            @Override
+            public void onCancel(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.show();
     }
 
     private void startTarget(Intent target, ResolveInfo info) {

@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -21,6 +22,7 @@ public class UsbConfirmActivity extends Activity {
     private UsbDevice mDevice;
     private UsbAccessory mAccessory;
     private String mPackageName;
+    private AlertDialog mDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,11 +33,37 @@ public class UsbConfirmActivity extends Activity {
         showDialog();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
+        }
+        super.onDestroy();
+    }
+
+    private static String deviceLabel(UsbDevice device) {
+        if (device == null) {
+            return "USB 配件";
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            String product = device.getProductName();
+            if (product != null && product.length() > 0) {
+                return product;
+            }
+        }
+        String name = device.getDeviceName();
+        return (name != null && name.length() > 0) ? name : "USB 设备";
+    }
+
     private void showDialog() {
-        String message = mPackageName + " 请求使用 "
-                + (mDevice != null ? (mDevice.getProductName() != null
-                ? mDevice.getProductName() : "USB 设备") : "USB 配件");
-        new AlertDialog.Builder(this)
+        String message = mPackageName + " 请求使用 " + deviceLabel(mDevice);
+        mDialog = new AlertDialog.Builder(this)
                 .setTitle("USB")
                 .setMessage(message)
                 .setPositiveButton("确定", new DialogInterface.OnClickListener() {
@@ -51,7 +79,24 @@ public class UsbConfirmActivity extends Activity {
                     }
                 })
                 .setCancelable(false)
-                .show();
+                .create();
+        mDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
+            @Override
+            public void onCancel(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.show();
     }
 
     private void launchTarget() {

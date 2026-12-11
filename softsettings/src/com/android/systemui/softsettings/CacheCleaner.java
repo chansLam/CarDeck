@@ -3,6 +3,7 @@ package com.android.systemui.softsettings;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Binder;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
@@ -89,9 +90,11 @@ final class CacheCleaner {
             cleared += deleteContents(context.getExternalCacheDir());
         } catch (Throwable ignored) {
         }
-        try {
-            cleared += deleteContents(context.getCodeCacheDir());
-        } catch (Throwable ignored) {
+        if (Build.VERSION.SDK_INT >= 21) {
+            try {
+                cleared += deleteContents(getCodeCacheDirApi21(context));
+            } catch (Throwable ignored) {
+            }
         }
         return cleared;
     }
@@ -104,11 +107,18 @@ final class CacheCleaner {
             bytes += dirBytes(context.getExternalCacheDir());
         } catch (Throwable ignored) {
         }
-        try {
-            bytes += dirBytes(context.getCodeCacheDir());
-        } catch (Throwable ignored) {
+        if (Build.VERSION.SDK_INT >= 21) {
+            try {
+                bytes += dirBytes(getCodeCacheDirApi21(context));
+            } catch (Throwable ignored) {
+            }
         }
         return bytes;
+    }
+
+    @android.annotation.TargetApi(21)
+    private static File getCodeCacheDirApi21(Context context) {
+        return context.getCodeCacheDir();
     }
 
     static long dirBytes(File dir) {

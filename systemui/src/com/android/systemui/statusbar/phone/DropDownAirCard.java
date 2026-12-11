@@ -125,7 +125,11 @@ public class DropDownAirCard implements AcSignalBridge.Listener {
             int layout = "low".equals(want) ? R.layout.drop_down_air_low
                     : "high".equals(want) ? R.layout.drop_down_air_high
                     : R.layout.drop_down_air_medium;
+            int id = "low".equals(want) ? R.id.drop_down_air_low
+                    : "high".equals(want) ? R.id.drop_down_air_high
+                    : R.id.drop_down_air_medium;
             View rebuilt = LayoutInflater.from(mContext).inflate(layout, parent, false);
+            rebuilt.setId(id);
             parent.addView(rebuilt, index, params);
             mRoot = rebuilt;
             mVariant = want;
@@ -156,39 +160,62 @@ public class DropDownAirCard implements AcSignalBridge.Listener {
             CoagentAcBridge.INSTANCE.addTemperatureListener(mTempListener);
             mListening = true;
         }
-        ViewStub stub;
+        int stubId;
+        int layoutId;
         // Factory rule first: the car model string picks the strip (see UnitConfig), exactly like
         // PhoneStatusBar.initACAndBrightness(). Only a unit that cannot answer falls back to the
         // signal heuristic — which on this fuel S401 wrongly read electric=0 as "electric AC".
         mTypeVariant = UnitConfig.airVariant(mContext);
         if ("low".equals(mTypeVariant)) {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_low);
+            stubId = R.id.drop_down_air_low;
+            layoutId = R.layout.drop_down_air_low;
             mElectric = true;
             mVariant = "low";
         } else if ("high".equals(mTypeVariant)) {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_high);
+            stubId = R.id.drop_down_air_high;
+            layoutId = R.layout.drop_down_air_high;
             mDual = true;
             mVariant = "high";
         } else if ("medium".equals(mTypeVariant)) {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_medium);
+            stubId = R.id.drop_down_air_medium;
+            layoutId = R.layout.drop_down_air_medium;
             mVariant = "medium";
         } else if (AcSignalBridge.get().hasElectricAc()) {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_low);
+            stubId = R.id.drop_down_air_low;
+            layoutId = R.layout.drop_down_air_low;
             mElectric = true;
             mVariant = "low";
         } else if (isDualZone()) {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_high);
+            stubId = R.id.drop_down_air_high;
+            layoutId = R.layout.drop_down_air_high;
             mDual = true;
             mVariant = "high";
         } else {
-            stub = (ViewStub) panelRoot.findViewById(R.id.drop_down_air_medium);
+            stubId = R.id.drop_down_air_medium;
+            layoutId = R.layout.drop_down_air_medium;
             mVariant = "medium";
         }
-        if (stub == null) {
-            Log.w(TAG, "no air-condition stub in panel layout");
-            return null;
+        View target = panelRoot.findViewById(stubId);
+        if (target instanceof ViewStub) {
+            mRoot = ((ViewStub) target).inflate();
+            mRoot.setId(stubId);
+        } else if (target != null) {
+            mRoot = target;
+        } else {
+            View existing = findInflatedAirRoot(panelRoot);
+            if (existing != null && existing.getParent() instanceof ViewGroup) {
+                ViewGroup parent = (ViewGroup) existing.getParent();
+                int index = parent.indexOfChild(existing);
+                ViewGroup.LayoutParams lp = existing.getLayoutParams();
+                parent.removeView(existing);
+                mRoot = LayoutInflater.from(mContext).inflate(layoutId, parent, false);
+                mRoot.setId(stubId);
+                parent.addView(mRoot, index, lp);
+            } else {
+                Log.w(TAG, "no air-condition stub in panel layout");
+                return null;
+            }
         }
-        mRoot = stub.inflate();
         mCapability = currentCapability();
         bindViews();
         refresh();
@@ -197,6 +224,21 @@ public class DropDownAirCard implements AcSignalBridge.Listener {
                 + " electric=" + AcSignalBridge.get().hasElectricAc()
                 + " left=" + leftTemp() + " right=" + rightTemp());
         return mRoot;
+    }
+
+    private static View findInflatedAirRoot(View panelRoot) {
+        int[] ids = new int[] {
+                R.id.drop_down_air_low,
+                R.id.drop_down_air_high,
+                R.id.drop_down_air_medium
+        };
+        for (int i = 0; i < ids.length; i++) {
+            View v = panelRoot.findViewById(ids[i]);
+            if (v != null && !(v instanceof ViewStub)) {
+                return v;
+            }
+        }
+        return null;
     }
 
     public void detach() {

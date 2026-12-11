@@ -18,6 +18,7 @@ import android.widget.TextView;
 
 import com.android.systemui.BuildConfig;
 import com.android.systemui.CarDeckActions;
+import com.android.systemui.Diag;
 import com.android.systemui.net.Net;
 import com.android.systemui.ui.CarDeckSettings;
 import com.android.systemui.ui.CarDeckTheme;
@@ -117,6 +118,10 @@ final class DesktopTabController {
 
     private DesktopPreviewView mPreview;
     private TextView mPreviewCaption;
+    /** Container and current instance of the media-source row, so installs refresh it in place. */
+    private LinearLayout mMediaAppCol;
+    private View mMediaAppRow;
+    private android.content.BroadcastReceiver mPkgReceiver;
     private int mLastPreviewIconSize = HomeMetrics.ICON_SIZE;
     private int mLastPreviewRows = HomeMetrics.ROWS;
     private int mLastPreviewCols = HomeMetrics.COLUMNS;
@@ -380,6 +385,36 @@ final class DesktopTabController {
                     }
                 }), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        col2.addView(mUi.divider(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, mUi.dp(1)));
+
+        col2.addView(mUi.flatToggleRow(
+                "底部指示条",
+                CarDeckSettings.KEY_PAGE_INDICATOR,
+                CarDeckSettings.DEFAULT_PAGE_INDICATOR,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        mHost.onThemeOrAppearanceChanged();
+                    }
+                }), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        col2.addView(mUi.divider(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, mUi.dp(1)));
+
+        col2.addView(buildNavSourceRow(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        col2.addView(mUi.divider(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, mUi.dp(1)));
+
+        View mediaAppRow = buildMediaAppRow();
+        mMediaAppCol = col2;
+        mMediaAppRow = mediaAppRow;
+        if (mediaAppRow != null) {
+            col2.addView(mediaAppRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+        watchPackageChanges();
 
         pair.addView(col1, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
@@ -394,6 +429,176 @@ final class DesktopTabController {
 
         pair.addView(col2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         return pair;
+    }
+
+    /**
+     * Media card source picker. Options are the installed players that expose a media-button
+     * receiver or an audio view (酷我 / 酷狗 car builds do), plus "跟随系统" for the factory
+     * WT / Bluetooth / radio arbitration.
+     */
+    private static String describeMediaApps(List<com.android.systemui.media.MusicApps.App> apps) {
+        StringBuilder sb = new StringBuilder();
+        for (com.android.systemui.media.MusicApps.App app : apps) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(app.pkg).append('=').append(app.label);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Rebuilds the source picker in place: a player installed (or removed) while the page is open
+     * should appear (or disappear) without closing the settings tab.
+     */
+    private void refreshMediaAppRow() {
+        if (mMediaAppCol == null || mMediaAppRow == null) {
+            return;
+        }
+        int index = mMediaAppCol.indexOfChild(mMediaAppRow);
+        if (index < 0) {
+            return;
+        }
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) mMediaAppRow.getLayoutParams();
+        mMediaAppCol.removeView(mMediaAppRow);
+        View fresh = buildMediaAppRow();
+        mMediaAppRow = fresh;
+        if (fresh != null) {
+            mMediaAppCol.addView(fresh, index, lp);
+        }
+    }
+
+    /** Watches installs/removals while this tab is alive so the candidate list stays truthful. */
+    private void watchPackageChanges() {
+        if (mPkgReceiver != null) {
+            return;
+        }
+        mPkgReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, Intent intent) {
+                if (intent == null || mActivity.isFinishing() || mActivity.isDestroyed()) {
+                    return;
+                }
+                String pkg = intent.getData() == null
+                        ? null : intent.getData().getSchemeSpecificPart();
+                if (pkg != null && pkg.equals(mActivity.getPackageName())) {
+                    return;     // our own update, not a new player
+                }
+                final View decor = mActivity.getWindow() == null
+                        ? null : mActivity.getWindow().getDecorView();
+                if (decor == null) {
+                    return;
+                }
+                decor.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshMediaAppRow();
+                    }
+                });
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        filter.addDataScheme("package");
+        try {
+            mActivity.registerReceiver(mPkgReceiver, filter);
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot watch package changes: " + t);
+            mPkgReceiver = null;
+        }
+    }
+
+    private static final String[] NAV_SOURCE_LABELS = {
+            "高德", "腾讯"};
+
+    /**
+     * 导航卡数据源，只让用户选“用哪家导航”。路线由 NavSource 自己决定：该家跨屏服务在就用跨屏
+     * （实时画面），不在才退它自己的卡片；选高德但车机没装高德时自动改用腾讯。
+     * 写 {@code cardeck_nav_provider}（amap / tencent），同时把 {@code cardeck_nav_source} 置 auto，
+     * 清掉以前遗留的 surface / widget / surface_tencent 值。
+     */
+    private View buildNavSourceRow() {
+        String provider = CarDeckSettings.getNavProvider(mActivity);
+        int selected = CarDeckSettings.NAV_PROVIDER_TENCENT.equals(provider) ? 1 : 0;
+        SettingsUiKit.DropdownTrigger[] trigger = new SettingsUiKit.DropdownTrigger[1];
+        LinearLayout row = mUi.flatDropdownRow("导航卡", NAV_SOURCE_LABELS, trigger,
+                new SettingsUiKit.OnOptionSelected() {
+                    @Override
+                    public void onSelected(int index) {
+                        String newProvider = index == 1
+                                ? CarDeckSettings.NAV_PROVIDER_TENCENT
+                                : CarDeckSettings.NAV_PROVIDER_AMAP;
+                        CarDeckSettings.putString(mActivity, CarDeckSettings.KEY_NAV_SOURCE, "auto");
+                        CarDeckSettings.putString(mActivity, CarDeckSettings.KEY_NAV_PROVIDER, newProvider);
+                        try {
+                            Intent intent = new Intent(CarDeckActions.ACTION_NAV_SOURCE_CHANGED);
+                            intent.setPackage(mActivity.getPackageName());
+                            mActivity.sendBroadcast(intent);
+                        } catch (Throwable ignored) {
+                        }
+                        com.android.systemui.Diag.data(mActivity, TAG + ".navSource",
+                                "source=auto provider=" + newProvider);
+                    }
+                });
+        if (trigger[0] != null) {
+            trigger[0].setValue(NAV_SOURCE_LABELS[selected], selected);
+        }
+        return row;
+    }
+
+    private View buildMediaAppRow() {
+        List<com.android.systemui.media.MusicApps.App> apps =
+                com.android.systemui.media.MusicApps.installed(mActivity);
+        Diag.data(mActivity, TAG + ".mediaApp", "candidates=" + describeMediaApps(apps));
+        if (apps.isEmpty()) {
+            LinearLayout empty = new LinearLayout(mActivity);
+            empty.setGravity(Gravity.CENTER_VERTICAL);
+            empty.setOrientation(LinearLayout.HORIZONTAL);
+            TextView title = mUi.primaryText("媒体卡音乐", 16);
+            empty.addView(title, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView hint = mUi.secondaryText("装好音乐应用后会自动出现在这里", 13);
+            LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            hintLp.leftMargin = mUi.dp(12);
+            empty.addView(hint, hintLp);
+            return empty;
+        }
+        String current = CarDeckSettings.getMediaApp(mActivity);
+        final String[] labels = new String[apps.size() + 1];
+        labels[0] = "跟随系统";
+        int selected = 0;
+        for (int i = 0; i < apps.size(); i++) {
+            labels[i + 1] = apps.get(i).label;
+            if (apps.get(i).pkg.equals(current)) {
+                selected = i + 1;
+            }
+        }
+        final List<com.android.systemui.media.MusicApps.App> options = apps;
+        SettingsUiKit.DropdownTrigger[] trigger = new SettingsUiKit.DropdownTrigger[1];
+        LinearLayout row = mUi.flatDropdownRow("媒体卡音乐", labels, trigger,
+                new SettingsUiKit.OnOptionSelected() {
+                    @Override
+                    public void onSelected(int index) {
+                        String pkg = index <= 0 ? "" : options.get(index - 1).pkg;
+                        CarDeckSettings.putString(mActivity, CarDeckSettings.KEY_MEDIA_APP, pkg);
+                        try {
+                            Intent intent = new Intent(CarDeckActions.ACTION_MEDIA_APP_CHANGED);
+                            intent.setPackage(mActivity.getPackageName());
+                            intent.putExtra(CarDeckActions.EXTRA_MEDIA_APP, pkg);
+                            mActivity.sendBroadcast(intent);
+                        } catch (Throwable ignored) {
+                        }
+                        mHost.onThemeOrAppearanceChanged();
+                    }
+                });
+        if (trigger[0] != null) {
+            trigger[0].setValue(labels[selected], selected);
+        }
+        return row;
     }
 
     private LinearLayout buildPreviewSection() {
@@ -1084,6 +1289,15 @@ final class DesktopTabController {
     void destroy() {
         recycleLocalThumb();
         clearOnlineThumbs();
+        if (mPkgReceiver != null) {
+            try {
+                mActivity.unregisterReceiver(mPkgReceiver);
+            } catch (Throwable ignored) {
+            }
+            mPkgReceiver = null;
+        }
+        mMediaAppCol = null;
+        mMediaAppRow = null;
     }
 
     /** Rounded single-pass gradient swatch backed directly by {@link com.android.systemui.core.ui.ThemeGradient}. */

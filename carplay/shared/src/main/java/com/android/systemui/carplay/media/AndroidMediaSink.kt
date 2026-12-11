@@ -2,9 +2,12 @@ package com.android.systemui.carplay.media
 
 import android.content.Context
 import android.media.AudioManager
+import android.provider.Settings
 import android.view.Surface
 import com.android.systemui.carplay.airplay.AudioFormat
+import com.android.systemui.carplay.airplay.AudioPacketBuffers
 import com.android.systemui.carplay.airplay.AudioStreamId
+import com.android.systemui.carplay.airplay.BufferedAudioStream
 import com.android.systemui.carplay.airplay.MediaSink
 import com.android.systemui.carplay.airplay.MicrophoneConfig
 import com.android.systemui.carplay.airplay.VideoCodec
@@ -58,6 +61,7 @@ class AndroidMediaSink(
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
     private val navigationAudioIds = mutableSetOf<AudioStreamId>()
+    private val callAudioIds = mutableSetOf<AudioStreamId>()
     private val appContext = context?.applicationContext
     @Suppress("DEPRECATION")
     private val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -97,6 +101,7 @@ class AndroidMediaSink(
     internal var detachTimeoutNanos = 2_000_000_000L
     internal var detachGraceNanos = 500_000_000L
     private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
+    @Volatile private var audioClosed = false
     private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
     private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
     private val audioModeLock = Any()
@@ -408,19 +413,35 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
+        if (audioClosed) return
+        val renderer = synchronized(this) {
+            if (audioClosed) return
+            audioRenderer(id, format)?.also { it.start() }
+        } ?: return
         // Log every downlink stream start (audioType+codec), not just telephony, so navigation/alert
         // silence can be diagnosed the same way: is the stream arriving, and which codec is it using?
         AppLog.i("xcertplay", "audio downlink started id=$id audioType=${format.audioType} codec=${format.codec} rate=${format.sampleRate} ch=${format.channels}")
         runCatching {
             onAudioDiagnostic("Audio: stream started audioType=${format.audioType} codec=${format.codec} rate=${format.sampleRate} ch=${format.channels}")
         }
-        audioRenderer(id, format).start()
+        if (audioClosed) {
+            synchronized(this) {
+                if (audioClosed) {
+                    audioRenderers.remove(id, renderer)
+                    renderer.close()
+                }
+            }
+            return
+        }
         when (format.audioType.lowercase()) {
             "media" -> {
                 updateMediaAudio(id, true)
                 ensureMediaAudioRoute()
             }
-            TELEPHONY_AUDIO_TYPE -> acquireTelephonyAudioRoute(telephonyDownlinkToken(id))
+            TELEPHONY_AUDIO_TYPE -> {
+                acquireTelephonyAudioRoute(telephonyDownlinkToken(id))
+                updateCallLabel(id, true)
+            }
         }
         if (isNavigationAudio(format)) {
             synchronized(navigationAudioIds) { navigationAudioIds.add(id) }
@@ -430,7 +451,18 @@ class AndroidMediaSink(
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(id, format).submit(rtp, sample)
+        if (audioClosed) {
+            if (format.payloadType != BufferedAudioStream.STREAM_TYPE) AudioPacketBuffers.give(rtp)
+            return
+        }
+        val renderer = synchronized(this) {
+            if (audioClosed) null else audioRenderer(id, format)
+        }
+        if (renderer == null) {
+            if (format.payloadType != BufferedAudioStream.STREAM_TYPE) AudioPacketBuffers.give(rtp)
+            return
+        }
+        renderer.submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
@@ -441,6 +473,7 @@ class AndroidMediaSink(
         updateMediaAudio(id, false)
         if (id.audioType.equals(TELEPHONY_AUDIO_TYPE, ignoreCase = true)) {
             releaseTelephonyAudioRoute(telephonyDownlinkToken(id))
+            updateCallLabel(id, false)
         }
         val navigationEnded = synchronized(navigationAudioIds) {
             navigationAudioIds.remove(id) && navigationAudioIds.isEmpty()
@@ -462,6 +495,24 @@ class AndroidMediaSink(
         ).channel == AudioChannel.NAVIGATION
     }
 
+    /** Tells SystemUI to title the media volume bar as a call. The level written stays media. */
+    private fun updateCallLabel(id: AudioStreamId, active: Boolean) {
+        val now = synchronized(callAudioIds) {
+            val before = callAudioIds.isNotEmpty()
+            if (active) callAudioIds.add(id) else callAudioIds.remove(id)
+            val after = callAudioIds.isNotEmpty()
+            if (before == after) null else after
+        } ?: return
+        publishCallLabel(now)
+    }
+
+    private fun publishCallLabel(active: Boolean) {
+        val ctx = appContext ?: return
+        runCatching {
+            Settings.System.putInt(ctx.contentResolver, CALL_AUDIBLE_SETTING, if (active) 1 else 0)
+        }.onFailure { AppLog.w("xcertplay", "call volume label publish failed", it) }
+    }
+
     private fun updateMediaAudio(id: AudioStreamId, active: Boolean) {
         val (before, after) = synchronized(mediaAudioTypes) {
             val before = mediaAudioTypes.isNotEmpty()
@@ -473,17 +524,25 @@ class AndroidMediaSink(
 
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
         // This callback runs on the downlink thread; microphone failures must not stop playback.
+        if (audioClosed) return
         try {
+            val uplink = synchronized(this) {
+                if (audioClosed) return
+                // Map.computeIfAbsent is API 24; Kotlin Map.getOrPut covers KitKat.
+                microphoneUplinks.getOrPut(id) {
+                    MicrophoneUplink(config, onAudioDiagnostic,
+                        if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null)
+                }
+            }
             if (config.audioType.equals(TELEPHONY_AUDIO_TYPE, ignoreCase = true)) {
                 acquireTelephonyAudioRoute(telephonyUplinkToken(id))
             }
-            // Map.computeIfAbsent is API 24; Kotlin Map.getOrPut covers KitKat.
-            val uplink = microphoneUplinks.getOrPut(id) {
-                MicrophoneUplink(config, onAudioDiagnostic,
-                    if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null)
-            }
-            if (!uplink.start()) {
-                microphoneUplinks.remove(id, uplink)
+            if (!uplink.start() || audioClosed) {
+                synchronized(this) {
+                    if (microphoneUplinks.remove(id, uplink) || audioClosed) {
+                        uplink.close()
+                    }
+                }
                 releaseTelephonyAudioRoute(telephonyUplinkToken(id))
             }
         } catch (error: Exception) {
@@ -667,18 +726,23 @@ class AndroidMediaSink(
         recoveryExecutor.shutdownNow()
         // Audio workers close asynchronously; none may reacquire focus after their sink closes.
         audioFocusCoordinator.close()
-        audioRenderers.values.forEach(AudioRenderer::close)
-        audioRenderers.clear()
-        callEchoReferences.clear()
+        synchronized(this) {
+            audioClosed = true
+            audioRenderers.values.forEach(AudioRenderer::close)
+            audioRenderers.clear()
+            callEchoReferences.clear()
+            try {
+                microphoneUplinks.values.forEach(MicrophoneUplink::close)
+            } finally {
+                microphoneUplinks.clear()
+            }
+        }
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
-        try {
-            microphoneUplinks.values.forEach(MicrophoneUplink::close)
-        } finally {
-            microphoneUplinks.clear()
-            releaseTelephonyAudioRoute(null)
-            audioRouteExecutor.shutdown()
-        }
+        val hadCall = synchronized(callAudioIds) { callAudioIds.isNotEmpty().also { callAudioIds.clear() } }
+        if (hadCall) publishCallLabel(false)
+        releaseTelephonyAudioRoute(null)
+        audioRouteExecutor.shutdown()
     }
 
     private fun videoDecoder(type: Int): VideoDecoder = synchronized(videoOwnershipLock) {
@@ -721,7 +785,8 @@ class AndroidMediaSink(
     }
 
     @Synchronized
-    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer {
+    private fun audioRenderer(id: AudioStreamId, format: AudioFormat): AudioRenderer? {
+        if (audioClosed) return null
         val existing = audioRenderers[id]
         if (existing?.format == format) return existing
         existing?.close()
@@ -750,6 +815,8 @@ class AndroidMediaSink(
 
     private companion object {
         const val TELEPHONY_AUDIO_TYPE = "telephony"
+        /** Same key as {@code SettingVolumeContract.CALL_AUDIBLE_SETTING}. */
+        const val CALL_AUDIBLE_SETTING = "carplay_call_audible"
     }
 }
 

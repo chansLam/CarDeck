@@ -23,6 +23,7 @@ public class NetworkOverLimitActivity extends Activity {
     private static final String NETPOLICY_DESCRIPTOR = "android.net.INetworkPolicyManager";
 
     private Parcelable mTemplate;
+    private AlertDialog mDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -39,13 +40,38 @@ public class NetworkOverLimitActivity extends Activity {
                         snoozePolicy(mTemplate);
                     }
                 });
-        builder.setOnDismissListener(new DialogInterface.OnDismissListener() {
+        mDialog = builder.create();
+        mDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
             @Override
-            public void onDismiss(DialogInterface dialog) {
-                finish();
+            public void onCancel(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
             }
         });
-        builder.show();
+        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
+        }
+        super.onDestroy();
     }
 
     private void snoozePolicy(Parcelable template) {

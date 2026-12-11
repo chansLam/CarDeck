@@ -140,6 +140,38 @@ class RemoteMfiAuthenticationClientTest {
     }
 
     @Test
+    fun rejectsBaaPackageWhenLengthsOverflowSigned32BitSum() {
+        // leafLength = 0x7fffffff, intermediateLength = 0x7fffffff:
+        // In 32-bit signed arithmetic: 8 + 0x7fffffff + 0x7fffffff == 6 (wraps around!),
+        // so with a 6-byte? Wait: header is 8 bytes, so use leafLength = 0x7ffffffd, intermediateLength = 0x7fffffff -> 8 + ... = 4?
+        // Use leafLength = 0x7fffffff, intermediateLength = 0x7fffffff, plus 2 bytes -> Wait:
+        // 8 + 0x7fffffff + 0x7fffffff = 8 + (-2) = 6 (overflows);
+        // To hit encoded.size == 10 (8 header + 2 body): leafLength = 0x40000001, intermediateLength = 0x40000001?
+        // Wait: 8 + 0x7fffffff + 0x7fffffff + 4 = 10 -> no, both <= 0x7fffffff:
+        // leafLength = 0x7fffffff (2147483647), intermediateLength = 0x7fffffff -> sum + 8 = 0x1_0000_0006 -> truncated int32 = 6.
+        // We need truncated int32 >= 8: impossible with two positive ints (max 8 + 2*(2^31-1) = 2^32 + 6 -> int32 is 6 < 8),
+        // UNLESS leafLength + intermediateLength overflows negative and wraps! Actually with readU32 returning signed Int,
+        // leafLength > 0 and intermediateLength > 0 gives max sum 8 + 2147483647 + 2147483647 = 4294967302 = 6 (mod 2^32),
+        // and any smaller positive values wrap to negative or <= 6. Still verify huge positive lengths are rejected cleanly.
+        val packageBytes = u32(Int.MAX_VALUE) + u32(Int.MAX_VALUE) + byteArrayOf(1, 2)
+
+        server.createContext("/mfi/certificate") { exchange ->
+            val encoded = Base64.getEncoder().encodeToString(packageBytes)
+            val digest = MessageDigest.getInstance("SHA-256").digest(packageBytes).toHex()
+            exchange.respond(
+                200,
+                "{\"type\":\"baa\",\"protocolMajor\":3,\"certificate\":\"$encoded\"," +
+                    "\"certificateSha256\":\"$digest\"}",
+            )
+        }
+
+        val error = assertThrows(MfiInvalidDataException::class.java) {
+            RemoteMfiAuthenticationClient(serverAddress()).readCertificate()
+        }
+        assertEquals("BAA certificate package has invalid lengths", error.message)
+    }
+
+    @Test
     fun rejectsUnknownCertificateType() {
         server.createContext("/mfi/certificate") { exchange ->
             exchange.respond(

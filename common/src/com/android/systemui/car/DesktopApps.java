@@ -72,8 +72,12 @@ public final class DesktopApps {
      *                     the app grid.
      */
     public static List<CarApp> load(Context context, boolean completeScan) {
+        return load(context, completeScan, false);
+    }
+
+    private static List<CarApp> load(Context context, boolean completeScan, boolean requireCompleteScan) {
         List<CarApp> installed = completeScan
-                ? AppCatalog.loadLaunchableApps(context, null)
+                ? AppCatalog.loadLaunchableAppsWithDiagnostics(context, null, requireCompleteScan).apps
                 : AppCatalog.loadLauncherIntentApps(context);
         ArrayList<CarApp> tiles = new ArrayList<CarApp>(installed.size() + 2);
         tiles.addAll(installed);
@@ -111,7 +115,12 @@ public final class DesktopApps {
     }
 
     public static OrderSnapshot loadOrderSnapshot(Context context, boolean completeScan) {
-        List<CarApp> all = load(context, completeScan);
+        return loadOrderSnapshot(context, completeScan, false);
+    }
+
+    public static OrderSnapshot loadOrderSnapshot(
+            Context context, boolean completeScan, boolean requireCompleteScan) {
+        List<CarApp> all = load(context, completeScan, requireCompleteScan);
         ArrayList<String> hiddenList = new ArrayList<String>();
         for (String trimmed : CarDeckUtils.splitCsv(CarDeckSettings.getString(context, KEY_HIDDEN))) {
             if (!hiddenList.contains(trimmed)) {

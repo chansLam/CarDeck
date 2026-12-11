@@ -161,9 +161,6 @@ final class SettingsUiKit {
     TextView sectionTitle(String title) {
         TextView tv = primaryText(title, 24);
         tv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        if (android.os.Build.VERSION.SDK_INT >= 21) {
-            tv.setLetterSpacing(0.02f); // ~0.5 px at 24 px title (#12, API 21+ guard)
-        }
         return tv;
     }
 

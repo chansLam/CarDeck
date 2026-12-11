@@ -260,7 +260,7 @@ internal class HostSessionLifecycle(private val host: CarPlayHostActivity) {
         sink = snapshot.sink
         sessionDisplay = snapshot.display
         resetSidePanel()
-        // 借用后台会话时同样接管方控：连上才生效，断开由 onStop / sessionShutdown 释放。
+        // 后台会话同样接管下一曲 / 上一曲；车机音乐在播时 applySwcSettings 自己会放开。
         applySwcSettings()
         if (snapshot.display.viewAreas?.let { it.kindOf(it.current) == CarPlayViewAreas.Kind.SIDE_PANEL } == true) {
             // The live stream can outlast its Activity. Restore the Android view covering its
@@ -409,7 +409,7 @@ internal class HostSessionLifecycle(private val host: CarPlayHostActivity) {
         )
         controller = next
         next.reportEveryVideoFrame = wantsVideoFrameNotifications()
-        // 会话真的建立了才接管方控（要 CARLIFE 源 + 听 KEY_CHANGED）。
+        // 会话建立后就接管下一曲 / 上一曲，不要求界面在前台。
         applySwcSettings()
         resetSidePanel() // a new session starts without the side panel
         CarPlaySessionFactory.attachMediaKeys(this, next)

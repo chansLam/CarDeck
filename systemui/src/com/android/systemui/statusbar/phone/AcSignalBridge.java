@@ -3,6 +3,7 @@ package com.android.systemui.statusbar.phone;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
@@ -30,6 +31,7 @@ public final class AcSignalBridge {
     private static final String IFACE_DESCRIPTOR = "com.incall.proxy.ac.IAirConditionInterface";
     private static final String CALLBACK_DESCRIPTOR = "com.incall.proxy.ac.IAirConditionCallback";
     private static final int TX_REGISTER_CALLBACK = 19;
+    private static final int TX_UNREGISTER_CALLBACK = 20;
     private static final long RETRY_MS = 2000L;
     private static final int MAX_RETRY = 30;
 
@@ -55,6 +57,8 @@ public final class AcSignalBridge {
     private volatile int mWindMode = -1;
     private volatile int mCircleMode = -1;
     private volatile int mElectricLevel = -1;
+    /** Latched once the HVAC ever reports a level above zero (see {@link #hasElectricAc()}). */
+    private volatile boolean mElectricSeen;
     private volatile boolean mAcOn;
     private volatile boolean mCompressorOn;
     private volatile boolean mAutoOn;
@@ -62,6 +66,9 @@ public final class AcSignalBridge {
     // Temperatures seen on this binder. Some ROMs keep a single coagent.ac callback slot, so the
     // separate CoagentAcBridge registration can be displaced; handling tx7 here too keeps the
     // pull-down showing live values.
+    private static final long INVALID_TEMP_LOG_INTERVAL_MS = 30_000L;
+    private long mNextInvalidTempLogAt;
+
     private volatile float mLeftTemp = Float.NaN;
     private volatile float mRightTemp = Float.NaN;
     private volatile float mInsideTemp = Float.NaN;
@@ -90,8 +97,10 @@ public final class AcSignalBridge {
             }
         }
     };
-    private IBinder mServiceBinder;
-    private IBinder mCallbackBinder;
+    private volatile IBinder mServiceBinder;
+    private volatile IBinder mCallbackBinder;
+    private volatile IBinder.DeathRecipient mDeathRecipient;
+    private volatile boolean mStopped;
     private boolean mRegistered;
     private int mRetryCount;
     private final Runnable mRetryRunnable = new Runnable() {
@@ -138,8 +147,24 @@ public final class AcSignalBridge {
         return mElectricLevel;
     }
 
+    /**
+     * True only for a unit that actually reports an electric-AC level. {@code 0} is what a fuel
+     * car's HVAC answers on the electric channel when it is off — the factory never reads that as
+     * "this car has electric AC", so the level is latched once it is ever seen above zero instead
+     * of promoting every {@code electric=0} answer into the electric layout (which drew "0档").
+     */
     public boolean hasElectricAc() {
-        return mElectricLevel >= 0;
+        return electricSupported(mElectricLevel, mElectricSeen);
+    }
+
+    /** The rule behind {@link #hasElectricAc()}, kept pure so it can be verified off-device. */
+    static boolean electricSupported(int level, boolean seenAboveZero) {
+        return seenAboveZero || level > 0;
+    }
+
+    /** Field-diagnostic view of the latch behind {@link #hasElectricAc()}. */
+    public boolean isElectricSupported() {
+        return mElectricSeen;
     }
 
     public boolean isAcOn() {
@@ -411,11 +436,42 @@ public final class AcSignalBridge {
     }
 
     public void stop() {
+        mStopped = true;
         mWorker.removeCallbacksAndMessages(null);
         mMain.removeCallbacks(mNotifyRunnable);
         mNotifyPending.set(false);
         mListener = null;
         mListeners.clear();
+        final IBinder svc = mServiceBinder;
+        final IBinder cb = mCallbackBinder;
+        final IBinder.DeathRecipient death = mDeathRecipient;
+        mServiceBinder = null;
+        mDeathRecipient = null;
+        mRegistered = false;
+        if (svc != null && death != null) {
+            try {
+                svc.unlinkToDeath(death, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (svc != null && cb != null) {
+            com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Parcel data = Parcel.obtain();
+                    Parcel reply = Parcel.obtain();
+                    try {
+                        data.writeInterfaceToken(IFACE_DESCRIPTOR);
+                        data.writeStrongBinder(cb);
+                        svc.transact(TX_UNREGISTER_CALLBACK, data, reply, 0);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        reply.recycle();
+                        data.recycle();
+                    }
+                }
+            });
+        }
         mThread.quit();
         synchronized (AcSignalBridge.class) {
             if (sInstance == this) {
@@ -425,6 +481,9 @@ public final class AcSignalBridge {
     }
 
     private void registerLocked() {
+        if (mStopped) {
+            return;
+        }
         if (mRegistered && mServiceBinder != null && mServiceBinder.isBinderAlive()) {
             return;
         }
@@ -443,20 +502,37 @@ public final class AcSignalBridge {
             data.writeStrongBinder(callbackBinder());
             binder.transact(TX_REGISTER_CALLBACK, data, reply, 0);
             reply.readException();
-            binder.linkToDeath(new IBinder.DeathRecipient() {
+            IBinder prevBinder = mServiceBinder;
+            IBinder.DeathRecipient prevDeath = mDeathRecipient;
+            if (prevBinder != null && prevDeath != null) {
+                try {
+                    prevBinder.unlinkToDeath(prevDeath, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+            IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
+                    if (mStopped) {
+                        return;
+                    }
                     mWorker.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (mStopped) {
+                                return;
+                            }
                             mRegistered = false;
                             mServiceBinder = null;
+                            mDeathRecipient = null;
                             mRetryCount = 0;
                             scheduleRetryLocked();
                         }
                     });
                 }
-            }, 0);
+            };
+            binder.linkToDeath(death, 0);
+            mDeathRecipient = death;
             mServiceBinder = binder;
             mRegistered = true;
             mRetryCount = 0;
@@ -540,16 +616,16 @@ public final class AcSignalBridge {
             mAcOn = "ON".equals(frontMain);
             mAutoOn = autoMode != null && !"OFF".equals(autoMode);
             mSyncOn = "ON".equals(syncStatus);
-            if (leftTemp != 0f && !Float.isNaN(leftTemp)) {
+            if (isValidTemperature(0, leftTemp)) {
                 mLeftTemp = leftTemp;
             }
-            if (rightTemp != 0f && !Float.isNaN(rightTemp)) {
+            if (isValidTemperature(1, rightTemp)) {
                 mRightTemp = rightTemp;
             }
-            if (inside != 0f && !Float.isNaN(inside)) {
+            if (isValidTemperature(4, inside)) {
                 mInsideTemp = inside;
             }
-            if (outside != 0f && !Float.isNaN(outside)) {
+            if (isValidTemperature(3, outside)) {
                 mOutsideTemp = outside;
             }
             if (wind >= 0 && wind <= 8) {
@@ -565,6 +641,9 @@ public final class AcSignalBridge {
             }
             if (electric >= 0) {
                 mElectricLevel = electric;
+                if (electric > 0) {
+                    mElectricSeen = true;
+                }
             }
             diag("AC.cb", "pull on=" + mAcOn + " auto=" + mAutoOn + " sync=" + mSyncOn
                     + " wind=" + mWindLevel + " mode=" + mWindMode + " elec=" + mElectricLevel
@@ -637,9 +716,30 @@ public final class AcSignalBridge {
         return null;
     }
 
+    private boolean isValidTemperature(int seat, float temp) {
+        boolean target = seat == 0 || seat == 1;
+        boolean valid = target
+                ? temp == AirConditionPanel.LO_TEMP || temp == AirConditionPanel.HI_TEMP
+                        || (temp >= 16f && temp <= 34f)
+                : temp >= -60f && temp <= 85f;
+        // Ordered range comparisons reject both NaN and infinities.
+        if (!valid) {
+            logInvalidTemperature(seat, temp);
+        }
+        return valid;
+    }
+
+    private synchronized void logInvalidTemperature(int seat, float temp) {
+        long now = SystemClock.elapsedRealtime();
+        if (now >= mNextInvalidTempLogAt) {
+            mNextInvalidTempLogAt = now + INVALID_TEMP_LOG_INTERVAL_MS;
+            Log.w(TAG, "Ignoring invalid temperature seat=" + seat + " value=" + temp);
+        }
+    }
+
     private void applyTemp(int seat, float temp) {
-        if (temp == 0f || Float.isNaN(temp)) {
-            return; // firmware placeholder on startup / invalid re-broadcast
+        if (!isValidTemperature(seat, temp)) {
+            return;
         }
         float old;
         switch (seat) {
@@ -775,6 +875,9 @@ public final class AcSignalBridge {
                             data.readInt();      // display
                             if (front) {
                                 mElectricLevel = level;
+                                if (level > 0) {
+                                    mElectricSeen = true;
+                                }
                             }
                             diag("AC.cb.electric", "front=" + front + " level=" + level);
                             break;
@@ -785,6 +888,9 @@ public final class AcSignalBridge {
                             data.readInt();      // display
                             if (type == 0) {
                                 mElectricLevel = level;
+                                if (level > 0) {
+                                    mElectricSeen = true;
+                                }
                             }
                             diag("AC.cb.electric", "type=" + type + " level=" + level);
                             break;

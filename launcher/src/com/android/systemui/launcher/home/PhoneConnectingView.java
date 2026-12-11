@@ -23,10 +23,13 @@ import com.android.systemui.ui.GlassSurface;
  * 手机卡的「正在连接 CarPlay」整卡视图：占满卡片内容区（与 {@link PhoneConnectedPanel} 共用一个覆盖层）。
  *
  * <pre>
- * ┌        ( 手机框 + 蓝牙符文，四周蓝色波纹扩散 )        ┐  weight=1
+ * ┌     ( 手机框 + 无线/Wi-Fi 或 USB 符文，四周蓝色波纹扩散 )    ┐  weight=1
  * │                 正在连接…（阶段文案）                 │  13sp
  * └ [               取消连接               ]             ┘  44dp
  * </pre>
+ *
+ * <p>符文跟连接方式走：有线（USB 插着 iPhone）画 USB 三叉，无线（Wi-Fi CarPlay）画 Wi-Fi 扇弧；
+ * 不再统一画蓝牙符文——蓝牙只是配对通道，不代表本次连接走的路由。
  *
  * 阶段文案来自 CarPlay 的 {@code CONNECT_PROGRESS / connect_stage}（已是本地化中文），为空时显示
  * 「正在连接…」。底部《取消连接》触发 {@link #setOnCancel(Runnable)}，由卡片去做
@@ -119,8 +122,9 @@ public final class PhoneConnectingView extends LinearLayout {
         mOnCancel = r;
     }
 
-    /** 开始动画；{@code stage} 为空时用「正在连接…」。 */
-    public void start(String stage) {
+    /** 开始动画；{@code stage} 为空时用「正在连接…」，{@code usb} 决定屏幕内画 USB 还是 Wi-Fi。 */
+    public void start(String stage, boolean usb) {
+        mRipple.setTransport(usb);
         mStage.setText(TextUtils.isEmpty(stage) ? DEFAULT_STAGE : stage);
         mRipple.reset();
         if (!mRunning) {
@@ -177,8 +181,8 @@ public final class PhoneConnectingView extends LinearLayout {
     }
 
     /**
-     * 连接动画：手机框（34×62dp，内含蓝色蓝牙符文）+ 三圈从中心向外扩散、逐渐淡出的蓝色圆环，
-     * 每圈 2s 一轮、错开 1/3 周期，持续循环。
+     * 连接动画：手机框（34×62dp，屏内画本次连接方式的符文）+ 三圈从中心向外扩散、逐渐淡出的
+     * 蓝色圆环，每圈 2s 一轮、错开 1/3 周期，持续循环。
      */
     static final class RippleView extends View {
         private static final float PHONE_W_DP = 34f;
@@ -189,16 +193,28 @@ public final class PhoneConnectingView extends LinearLayout {
         private static final float RING_MAX_ALPHA = 74f;
 
         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        /** 实心点/方块（USB 端点、Wi-Fi 圆点）用的第二支画笔。 */
+        private final Paint mGlyphFill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF mRect = new RectF();
         private final float mDensity;
         private long mStart;
         private int mAccent = BLUE;
         private int mStroke = 0xCCFFFFFF;
         private int mFill = 0x1AFFFFFF;
+        /** 本次连接是否走 USB（否则按无线 CarPlay 画 Wi-Fi）。 */
+        private boolean mUsb;
 
         RippleView(Context context) {
             super(context);
             mDensity = 1f; // 设计基准=物理像素, 不再乘 density
+        }
+
+        void setTransport(boolean usb) {
+            if (mUsb == usb) {
+                return;
+            }
+            mUsb = usb;
+            invalidate();
         }
 
         void applyTheme(CarDeckTheme.Palette palette) {
@@ -247,12 +263,18 @@ public final class PhoneConnectingView extends LinearLayout {
             mPaint.setColor(mStroke);
             canvas.drawRoundRect(mRect, 9f * u, 9f * u, mPaint);
 
-            // 3. 手机屏内主题强调色蓝牙符文（复用连接图标的几何）
-            float s = Math.min(pw * 0.52f / 13f, ph * 0.52f / 22f);
+            // 3. 手机屏内本次连接方式的符文：有线→USB 三叉，无线→Wi-Fi 扇弧（主题强调色）
             mPaint.setColor(mAccent);
             mPaint.setAlpha(255);
-            mPaint.setStrokeCap(Paint.Cap.ROUND);
-            PhoneLinkIconView.drawBluetooth(canvas, cx, cy, 13f * s, 22f * s, mPaint);
+            mGlyphFill.setColor(mAccent);
+            mGlyphFill.setAlpha(255);
+            mGlyphFill.setStyle(Paint.Style.FILL);
+            if (mUsb) {
+                PhoneLinkIconView.drawUsb(canvas, cx, cy, 20f * u, 20f * u, mPaint, mGlyphFill);
+            } else {
+                PhoneLinkIconView.drawWifi(canvas, cx, cy, 21f * u, 16f * u, mPaint);
+            }
+            mPaint.setStyle(Paint.Style.STROKE);
             mPaint.setStrokeCap(Paint.Cap.BUTT);
         }
     }

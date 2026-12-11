@@ -131,9 +131,14 @@ object BplistCodec {
         position++
 
         fun readCount(): Int {
-            if (nibble != 0x0f) return nibble
+            if (nibble != 0x0f) {
+                require(position <= bytes.size && nibble <= bytes.size - position) { "bplist: count larger than the data" }
+                return nibble
+            }
+            require(position < bytes.size) { "bplist: missing extended count" }
             val sizeMarker = bytes[position].toInt() and 0xff
             position++
+            require((sizeMarker ushr 4) == 0x1) { "bplist: extended count is not an integer" }
             val intBytes = 1 shl (sizeMarker and 0x0f)
             require(intBytes <= 8) { "bplist: count wider than 8 bytes" }
             val count = readBigEndianLong(bytes, position.toLong(), intBytes)

@@ -353,28 +353,59 @@ public final class CarDeckTheme {
      * {@code -1} when unavailable (e.g. on an emulator or non-S311 ROM).
      */
     public static int resolveFactoryThemeId(Context context) {
-        int viaBinder = factoryThemeToCarDeckId(queryFactoryThemeViaBinder());
-        if (viaBinder >= 0) {
-            return viaBinder;
+        int binderRaw = queryFactoryThemeViaBinder();
+        int hu = 0;
+        int monitor = 0;
+        if (context != null) {
+            try {
+                hu = CarDeckSettings.getInt(context, KEY_HU_THEME, 0);
+                monitor = CarDeckSettings.getInt(context, KEY_THEME_MONITOR, 0);
+            } catch (Throwable ignored) {
+            }
         }
-        if (context == null) {
+        if (!hasFactoryThemeSignal(binderRaw, hu, monitor)) {
             return -1;
         }
-        try {
-            ContentResolver cr = context.getContentResolver();
-            int hu = Settings.System.getInt(cr, KEY_HU_THEME, 0);
-            int mapped = factoryThemeToCarDeckId(hu);
-            if (mapped >= 0) {
-                return mapped;
-            }
-            int monitor = Settings.System.getInt(cr, KEY_THEME_MONITOR, 0);
-            mapped = factoryThemeToCarDeckId(monitor);
-            if (mapped >= 0) {
-                return mapped;
-            }
-        } catch (Throwable ignored) {
+        int manual = context == null ? THEME_CLASSIC
+                : normalizeThemeId(CarDeckSettings.getInt(context, KEY_THEME_ID, THEME_CLASSIC));
+        return followedThemeId(binderRaw, hu, monitor, manual);
+    }
+
+    /**
+     * Theme to show while following the head unit. A positive code outside
+     * {@code 1=经典, 2=运动, 3=简约} is a driving mode with no artwork of its own
+     * (the mode that sits between 运动 and 经典). That mode always lands on classic,
+     * even when another source still holds the theme the driver just left.
+     * A raw value of {@code 0} means that source did not answer.
+     */
+    public static int followedThemeId(int binderRaw, int settingsHu, int settingsMonitor,
+            int manualId) {
+        if (isUnmappedDrivingMode(binderRaw) || isUnmappedDrivingMode(settingsHu)
+                || isUnmappedDrivingMode(settingsMonitor)) {
+            return THEME_CLASSIC;
         }
-        return -1;
+        int mapped = factoryThemeToCarDeckId(binderRaw);
+        if (mapped >= 0) {
+            return mapped;
+        }
+        mapped = factoryThemeToCarDeckId(settingsHu);
+        if (mapped >= 0) {
+            return mapped;
+        }
+        mapped = factoryThemeToCarDeckId(settingsMonitor);
+        if (mapped >= 0) {
+            return mapped;
+        }
+        return normalizeThemeId(manualId);
+    }
+
+    /** Positive factory code that is not classic / sport / simple. */
+    public static boolean isUnmappedDrivingMode(int raw) {
+        return raw > 0 && factoryThemeToCarDeckId(raw) < 0;
+    }
+
+    private static boolean hasFactoryThemeSignal(int binderRaw, int settingsHu, int settingsMonitor) {
+        return binderRaw > 0 || settingsHu > 0 || settingsMonitor > 0;
     }
 
     private static volatile IBinder sFactorySettingBinder;
@@ -436,16 +467,23 @@ public final class CarDeckTheme {
 
     /**
      * Reads the active theme id ({@code 0..2}). When {@link #isFollowFactoryTheme(Context)} is
-     * enabled and the head unit exposes a valid driving-mode theme ({@code 1..3}), that factory
-     * theme takes precedence; otherwise falls back to {@link #KEY_THEME_ID}.
+     * enabled and the head unit exposes a driving-mode code. Codes {@code 1..3} map to
+     * classic / sport / simple. Any other positive code is a mode with no theme and resolves
+     * to classic, so it does not keep the theme of the mode the driver just left.
+     * When no factory code is available, falls back to {@link #KEY_THEME_ID}.
      */
     public static int getThemeId(Context context) {
         if (context == null) return THEME_CLASSIC;
         if (isFollowFactoryTheme(context)) {
-            int factoryId = resolveFactoryThemeId(context);
-            if (factoryId >= 0) {
-                return factoryId;
+            int manual = normalizeThemeId(CarDeckSettings.getInt(context, KEY_THEME_ID, THEME_CLASSIC));
+            int hu = 0;
+            int monitor = 0;
+            try {
+                hu = CarDeckSettings.getInt(context, KEY_HU_THEME, 0);
+                monitor = CarDeckSettings.getInt(context, KEY_THEME_MONITOR, 0);
+            } catch (Throwable ignored) {
             }
+            return followedThemeId(queryFactoryThemeViaBinder(), hu, monitor, manual);
         }
         return normalizeThemeId(CarDeckSettings.getInt(context, KEY_THEME_ID, THEME_CLASSIC));
     }
@@ -488,11 +526,10 @@ public final class CarDeckTheme {
         if (MODE_NIGHT.equals(mode)) return true;
         if (context != null) {
             try {
-                ContentResolver cr = context.getContentResolver();
-                String coagent = Settings.System.getString(cr, KEY_COAGENT_THEME);
+                String coagent = CarDeckSettings.getString(context, KEY_COAGENT_THEME);
                 if (COAGENT_DAY.equalsIgnoreCase(coagent)) return false;
                 if (COAGENT_NIGHT.equalsIgnoreCase(coagent)) return true;
-                String factoryTheme = Settings.System.getString(cr, KEY_COAGENT_THEME_FACTORY);
+                String factoryTheme = CarDeckSettings.getString(context, KEY_COAGENT_THEME_FACTORY);
                 if ("NightTheme".equalsIgnoreCase(factoryTheme)) return true;
                 if ("DayTheme".equalsIgnoreCase(factoryTheme)) return false;
             } catch (Throwable ignored) {}
@@ -541,6 +578,7 @@ public final class CarDeckTheme {
             mObserver = new ContentObserver(h) {
                 @Override
                 public void onChange(boolean selfChange) {
+                    invalidateFactoryThemeCache();
                     clearGradientCaches();
                     if (onChange != null) {
                         onChange.run();
@@ -587,6 +625,7 @@ public final class CarDeckTheme {
                 com.android.systemui.core.perf.MainThreadAndObservers.mainHandler()) {
             @Override
             public void onChange(boolean selfChange) {
+                invalidateFactoryThemeCache();
                 clearGradientCaches();
                 listener.onThemeChanged(current(context));
             }

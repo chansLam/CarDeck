@@ -1348,10 +1348,15 @@ final class DiagnosticReportBuilder {
     }
 
     static String readLogcatCrashBuffer() {
+        if (Build.VERSION.SDK_INT < 21) {
+            return "(crash buffer unsupported on API " + Build.VERSION.SDK_INT + ")\n";
+        }
         java.lang.Process proc = null;
         BufferedReader br = null;
         try {
-            proc = Runtime.getRuntime().exec(new String[]{"logcat", "-b", "crash", "-d"});
+            proc = new ProcessBuilder("logcat", "-b", "crash", "-d")
+                    .redirectErrorStream(true)
+                    .start();
             br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
             StringBuilder raw = new StringBuilder();
             long deadline = SystemClock.elapsedRealtime() + LOGCAT_CRASH_TIMEOUT_MS;
@@ -1397,6 +1402,9 @@ final class DiagnosticReportBuilder {
         } finally {
             closeQuietly(br);
             if (proc != null) {
+                closeQuietly(proc.getInputStream());
+                closeQuietly(proc.getOutputStream());
+                closeQuietly(proc.getErrorStream());
                 try {
                     proc.destroy();
                 } catch (Throwable ignored) {
@@ -1487,7 +1495,9 @@ final class DiagnosticReportBuilder {
         java.lang.Process proc = null;
         BufferedReader br = null;
         try {
-            proc = Runtime.getRuntime().exec(cmd);
+            proc = new ProcessBuilder(cmd)
+                    .redirectErrorStream(true)
+                    .start();
             br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
             ArrayDeque<String> tail = new ArrayDeque<String>(maxLines + 1);
             String line;
@@ -1517,6 +1527,9 @@ final class DiagnosticReportBuilder {
         } finally {
             closeQuietly(br);
             if (proc != null) {
+                closeQuietly(proc.getInputStream());
+                closeQuietly(proc.getOutputStream());
+                closeQuietly(proc.getErrorStream());
                 try {
                     proc.destroy();
                 } catch (Throwable ignored) {
@@ -1831,8 +1844,13 @@ final class DiagnosticReportBuilder {
 
     @SuppressWarnings("deprecation")
     private static String readSupportedAbis() {
-        if (Build.VERSION.SDK_INT >= 21 && Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) {
-            return TextUtils.join(",", Build.SUPPORTED_ABIS);
+        try {
+            String[] abis = (String[]) Build.class.getField("SUPPORTED_ABIS").get(null);
+            if (abis != null && abis.length > 0) {
+                return TextUtils.join(",", abis);
+            }
+        } catch (Throwable ignored) {
+            // API 19 has CPU_ABI / CPU_ABI2 only. A direct SUPPORTED_ABIS read fails verification.
         }
         if (!TextUtils.isEmpty(Build.CPU_ABI2)) {
             return Build.CPU_ABI + "," + Build.CPU_ABI2;

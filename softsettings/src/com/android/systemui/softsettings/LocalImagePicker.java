@@ -568,6 +568,7 @@ public class LocalImagePicker extends Activity {
                                 if (!posted) {
                                     synchronized (mInFlightThumbs) {
                                         mInFlightThumbs.remove(targetPath);
+                                        mThumbWaiters.remove(targetPath);
                                     }
                                 }
                             }

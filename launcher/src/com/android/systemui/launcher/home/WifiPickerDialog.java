@@ -163,6 +163,9 @@ public final class WifiPickerDialog extends RoundPanelDialog {
                 if (mRefreshIcon != null) {
                     mRefreshIcon.stopSpin();
                 }
+                if (!isShowing()) {
+                    return;
+                }
                 mNets.clear();
                 if (nets != null) {
                     mNets.addAll(nets);
@@ -316,6 +319,9 @@ public final class WifiPickerDialog extends RoundPanelDialog {
             @Override
             public void onResult(boolean ok) {
                 mConnecting = null;
+                if (!isShowing()) {
+                    return;
+                }
                 if (ok) {
                     finishSuccess();
                 } else {
@@ -382,8 +388,7 @@ public final class WifiPickerDialog extends RoundPanelDialog {
         private final Handler mHandler = new Handler(Looper.getMainLooper());
         private boolean mSpinning;
         private float mAngle;
-        private int mAccent = 0xFF6B9DFF;
-        private boolean mAccentLatched;
+        private final int mAccent;
 
         private final Runnable mTick = new Runnable() {
             @Override
@@ -399,6 +404,7 @@ public final class WifiPickerDialog extends RoundPanelDialog {
         RefreshIconView(Context context) {
             super(context);
             mDensity = 1f; // 设计基准=物理像素, 不再乘 density
+            mAccent = com.android.systemui.ui.CarDeckTheme.current(context).accent;
             mPaint.setStyle(Paint.Style.STROKE);
             mPaint.setStrokeCap(Paint.Cap.BUTT);
             setClickable(true);
@@ -409,7 +415,6 @@ public final class WifiPickerDialog extends RoundPanelDialog {
                 return;
             }
             mSpinning = true;
-            mAccentLatched = false;
             mHandler.removeCallbacks(mTick);
             mHandler.post(mTick);
         }
@@ -442,12 +447,6 @@ public final class WifiPickerDialog extends RoundPanelDialog {
             float cx = getWidth() / 2f;
             float cy = getHeight() / 2f;
             float r = RADIUS_DP * u;
-            // Theme reads hit Settings on every call. Latch the color for the spin,
-            // and refresh it on the first frame of each spin and on the idle draw.
-            if (!mSpinning || !mAccentLatched) {
-                mAccent = com.android.systemui.ui.CarDeckTheme.current(getContext()).accent;
-                mAccentLatched = mSpinning;
-            }
             mPaint.setColor(mAccent);
             mPaint.setAlpha(isPressed() ? 150 : 255);
             mPaint.setStrokeWidth(STROKE_DP * u);

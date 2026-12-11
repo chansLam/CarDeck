@@ -25,28 +25,35 @@ import java.lang.reflect.Method;
 public final class GestureMonitorBridge {
     private static final String TAG = "CarDeck.InputMonitor";
 
-    private static Object sInputManager;
-    private static Class<?> sInputManagerClass;
-    private static boolean sResolved;
+    private static final Object LOCK = new Object();
+    private static volatile Object sInputManager;
+    private static volatile Class<?> sInputManagerClass;
+    private static volatile Method sGetInstanceMethod;
+    private static volatile Method sMonitorGestureInput;
+    private static volatile Method sGetInputChannel;
+    private static volatile Method sMonitorInput2;
+    private static volatile Method sMonitorInput1;
+    private static volatile boolean sMethodsResolved;
 
     private GestureMonitorBridge() {}
 
     /** @return a mirror channel, or {@code null} when the platform refuses. */
     public static InputChannel open(String name, int displayId) {
-        if (!resolve()) {
+        Object manager = resolveManager();
+        if (manager == null) {
             return null;
         }
-        InputChannel channel = tryGestureInput(name, displayId);
+        InputChannel channel = tryGestureInput(manager, name, displayId);
         if (channel != null) {
             Log.i(TAG, "monitor via monitorGestureInput -> " + name);
             return channel;
         }
-        channel = tryMonitorInput(name, displayId, true);
+        channel = tryMonitorInput(manager, name, displayId, true);
         if (channel != null) {
             Log.i(TAG, "monitor via monitorInput(name, display) -> " + name);
             return channel;
         }
-        channel = tryMonitorInput(name, displayId, false);
+        channel = tryMonitorInput(manager, name, displayId, false);
         if (channel != null) {
             Log.i(TAG, "monitor via monitorInput(name) -> " + name);
             return channel;
@@ -55,54 +62,87 @@ public final class GestureMonitorBridge {
         return null;
     }
 
-    private static InputChannel tryGestureInput(String name, int displayId) {
+    private static InputChannel tryGestureInput(Object manager, String name, int displayId) {
+        Method m = sMonitorGestureInput;
+        if (m == null) {
+            return null;
+        }
         try {
-            Method m = sInputManagerClass.getMethod("monitorGestureInput", String.class, int.class);
-            Object monitor = m.invoke(sInputManager, name, displayId);
+            Object monitor = m.invoke(manager, name, displayId);
             if (monitor == null) {
                 return null;
             }
-            Object raw = monitor.getClass().getMethod("getInputChannel").invoke(monitor);
+            Method getChan = sGetInputChannel;
+            if (getChan == null) {
+                getChan = monitor.getClass().getMethod("getInputChannel");
+                sGetInputChannel = getChan;
+            }
+            Object raw = getChan.invoke(monitor);
             return raw instanceof InputChannel ? (InputChannel) raw : null;
-        } catch (NoSuchMethodException e) {
-            Log.d(TAG, "monitorGestureInput absent on this build");
-            return null;
         } catch (Throwable t) {
             Log.w(TAG, "monitorGestureInput failed: " + t);
             return null;
         }
     }
 
-    private static InputChannel tryMonitorInput(String name, int displayId, boolean withDisplay) {
-        try {
-            Object raw;
-            if (withDisplay) {
-                Method m = sInputManagerClass.getMethod("monitorInput", String.class, int.class);
-                raw = m.invoke(sInputManager, name, displayId);
-            } else {
-                Method m = sInputManagerClass.getMethod("monitorInput", String.class);
-                raw = m.invoke(sInputManager, name);
-            }
-            return raw instanceof InputChannel ? (InputChannel) raw : null;
-        } catch (NoSuchMethodException e) {
+    private static InputChannel tryMonitorInput(Object manager, String name, int displayId,
+            boolean withDisplay) {
+        Method m = withDisplay ? sMonitorInput2 : sMonitorInput1;
+        if (m == null) {
             return null;
+        }
+        try {
+            Object raw = withDisplay
+                    ? m.invoke(manager, name, displayId)
+                    : m.invoke(manager, name);
+            return raw instanceof InputChannel ? (InputChannel) raw : null;
         } catch (Throwable t) {
             Log.w(TAG, "monitorInput(display=" + withDisplay + ") failed: " + t);
             return null;
         }
     }
 
-    private static boolean resolve() {
-        if (sResolved) {
-            return sInputManager != null;
+    private static Object resolveManager() {
+        Object mgr = sInputManager;
+        if (mgr != null && sMethodsResolved) {
+            return mgr;
         }
-        sResolved = true;
-        try {
-            sInputManagerClass = Class.forName("android.hardware.input.InputManager");
-            sInputManager = sInputManagerClass.getMethod("getInstance").invoke(null);
-        } catch (Throwable t) {
-            Log.w(TAG, "InputManager unavailable: " + t);
+        synchronized (LOCK) {
+            if (!sMethodsResolved) {
+                try {
+                    Class<?> cls = Class.forName("android.hardware.input.InputManager");
+                    sInputManagerClass = cls;
+                    sGetInstanceMethod = cls.getMethod("getInstance");
+                    try {
+                        sMonitorGestureInput = cls.getMethod(
+                                "monitorGestureInput", String.class, int.class);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                    try {
+                        sMonitorInput2 = cls.getMethod("monitorInput", String.class, int.class);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                    try {
+                        sMonitorInput1 = cls.getMethod("monitorInput", String.class);
+                    } catch (NoSuchMethodException ignored) {
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "InputManager class unavailable: " + t);
+                }
+                sMethodsResolved = true;
+            }
+            mgr = sInputManager;
+            if (mgr == null && sGetInstanceMethod != null) {
+                try {
+                    mgr = sGetInstanceMethod.invoke(null);
+                    if (mgr != null) {
+                        sInputManager = mgr;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "InputManager.getInstance() failed: " + t);
+                }
+            }
+            return mgr;
         }
-        return sInputManager != null;
     }
 }

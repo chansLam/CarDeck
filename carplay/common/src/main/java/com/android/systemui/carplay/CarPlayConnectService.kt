@@ -71,10 +71,16 @@ class CarPlayConnectService : Service() {
         controlReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
-                    ConnectBroadcasts.ACTION_CONNECT_CANCEL, ACTION_CANCEL -> cancelConnect()
+                    ConnectBroadcasts.ACTION_CONNECT_CANCEL, ACTION_CANCEL -> {
+                        if (ConnectBroadcasts.isTrustedInternal(this@CarPlayConnectService, intent)) {
+                            cancelConnect()
+                        }
+                    }
                     ACTION_FLUSH_LOGS -> {
-                        ActiveSessionLog.flush()
-                        connectLog?.flush()
+                        if (intent.`package` == packageName) {
+                            ActiveSessionLog.flush()
+                            connectLog?.flush()
+                        }
                     }
                 }
             }

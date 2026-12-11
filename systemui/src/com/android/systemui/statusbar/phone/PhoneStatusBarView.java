@@ -6,6 +6,7 @@ import android.os.Looper;
 import android.util.AttributeSet;
 import android.util.Log;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 
@@ -119,10 +120,35 @@ public class PhoneStatusBarView extends FrameLayout {
                     }
                 }
                 break;
+            case MotionEvent.ACTION_UP:
+                if (!mGestureClaimed && mClockTap != null && hitClock(ev)) {
+                    mClockTap.run();
+                }
+                break;
             default:
                 break;
         }
         // The bar is a gesture surface, not a click target: it always owns its stream.
         return true;
+    }
+
+    private Runnable mClockTap;
+
+    /** Fired on a tap that lands on {@code R.id.clock}. Swipes still expand or collapse. */
+    public void setClockTapListener(Runnable clockTap) {
+        mClockTap = clockTap;
+    }
+
+    private boolean hitClock(MotionEvent ev) {
+        View clock = findViewById(com.android.systemui.R.id.clock);
+        if (clock == null || clock.getVisibility() != VISIBLE || clock.getWidth() <= 0) {
+            return false;
+        }
+        int[] loc = new int[2];
+        clock.getLocationOnScreen(loc);
+        float x = ev.getRawX();
+        float y = ev.getRawY();
+        return x >= loc[0] && x <= loc[0] + clock.getWidth()
+                && y >= loc[1] && y <= loc[1] + clock.getHeight();
     }
 }

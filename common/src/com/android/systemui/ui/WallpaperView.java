@@ -164,7 +164,6 @@ public final class WallpaperView extends View {
     private String mCompBgPath = "";
     private int mCompW;
     private int mCompH;
-    private final Paint mArtPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private long mLastRebuildMs = -1L;
     private boolean mCompositeBuildInFlight;
     private int mCompositeBuildGeneration;
@@ -491,8 +490,8 @@ public final class WallpaperView extends View {
     }
 
     private void persistCompositeAsync(int width, int height) {
-        if (mPreviewMode || mCompositeBitmap == null || mCompositeBitmap.isRecycled()
-                || mPalette == null) {
+        if (sSyncDecodeForTest || mPreviewMode || mCompositeBitmap == null
+                || mCompositeBitmap.isRecycled() || mPalette == null) {
             return;
         }
         WarmCache.persistWallpaperAsync(getContext(), mCompositeBitmap, mPalette, width, height,
@@ -662,6 +661,7 @@ public final class WallpaperView extends View {
                 && mCompositeBitmap != null && !mCompositeBitmap.isRecycled()
                 && mCompositeShader != null && mCompW == vw && mCompH == vh
                 && mCompThemeId == mPalette.themeId
+                && (!mCompHasBitmap || mCompNight == mPalette.night)
                 && mCompHasBitmap == !CarDeckSettings.BG_DEFAULT.equals(mBgSource)
                 && mCompBgSource.equals(mBgSource) && mCompBgPath.equals(mBgPath);
         boolean cacheMatch = diskCacheMatch || (mCompositeBitmap != null
@@ -670,13 +670,14 @@ public final class WallpaperView extends View {
                 && mCompW == vw
                 && mCompH == vh
                 && mCompThemeId == mPalette.themeId
-                && mCompNight == BACKDROP_ALWAYS_NIGHT
+                && mCompNight == (hasBitmap ? mPalette.night : BACKDROP_ALWAYS_NIGHT)
                 && mCompHasBitmap == hasBitmap
                 && (!hasBitmap || (mBgSource.equals(mCompBgSource) && mBgPath.equals(mCompBgPath))));
         if (!cacheMatch) {
             if (sSyncDecodeForTest) {
                 rebuildCompositeCache(vw, vh, hasBitmap);
-            } else if (hasBitmap || CarDeckSettings.BG_DEFAULT.equals(mBgSource)) {
+            } else if (!mFallbackGradientActive
+                    && (hasBitmap || CarDeckSettings.BG_DEFAULT.equals(mBgSource))) {
                 requestCompositeBuild(vw, vh, hasBitmap);
             }
         }
@@ -713,12 +714,30 @@ public final class WallpaperView extends View {
             @Override
             public void run() {
                 Bitmap built = null;
+                boolean ownedBySharedCache = false;
                 long startMs = SystemClock.uptimeMillis();
                 try {
                     if (!hasBitmap) {
-                        // This method is self-contained with respect to the shared artwork cache;
-                        // the view fields it touches are paint helpers only.
                         built = getOrBuildThemeArtComposite(palette.themeId, vw, vh);
+                        if (built != null && !built.isRecycled()) {
+                            ownedBySharedCache = true;
+                        } else {
+                            // Fall back to procedural ThemeBackdrop just like rebuildCompositeCache()
+                            // so missing/corrupt webp assets never cause an infinite retry loop.
+                            int targetW = Math.min(vw, ThemeBackdrop.DEFAULT_WIDTH);
+                            int targetH = Math.min(vh, ThemeBackdrop.DEFAULT_HEIGHT);
+                            CarDeckTheme.Palette backdropPalette = palette.night
+                                    ? palette : CarDeckTheme.palette(palette.themeId, true);
+                            Bitmap procedural = Bitmap.createBitmap(
+                                    targetW, targetH, Bitmap.Config.RGB_565);
+                            Canvas offscreen = new Canvas(procedural);
+                            ThemeBackdrop bgBackdrop = new ThemeBackdrop();
+                            if (bgBackdrop.drawToCanvas(offscreen, backdropPalette, targetW, targetH)) {
+                                built = procedural;
+                            } else {
+                                procedural.recycle();
+                            }
+                        }
                     } else if (sourceBitmap != null && !sourceBitmap.isRecycled()) {
                         built = buildBitmapComposite(sourceBitmap, palette, vw, vh);
                     }
@@ -726,6 +745,7 @@ public final class WallpaperView extends View {
                     Log.w(TAG, "async wallpaper build failed: " + t);
                 }
                 final Bitmap result = built;
+                final boolean sharedCache = ownedBySharedCache;
                 final long elapsed = Math.max(0L, SystemClock.uptimeMillis() - startMs);
                 MAIN_HANDLER.post(new Runnable() {
                     @Override
@@ -734,7 +754,7 @@ public final class WallpaperView extends View {
                         if (generation != mCompositeBuildGeneration || mPalette != palette
                                 || vw != getWidth() || vh != getHeight()
                                 || !source.equals(mBgSource) || !path.equals(mBgPath)) {
-                            if (result != null && !result.isRecycled() && hasBitmap) {
+                            if (result != null && !result.isRecycled() && !sharedCache) {
                                 try {
                                     result.recycle();
                                 } catch (Throwable ignored) {
@@ -743,10 +763,12 @@ public final class WallpaperView extends View {
                             return;
                         }
                         if (result == null || result.isRecycled()) {
+                            mFallbackGradientActive = true;
+                            mFallbackGradientCount++;
                             return;
                         }
                         installAsyncComposite(result, palette, source, path, vw, vh, hasBitmap,
-                                elapsed);
+                                sharedCache, elapsed);
                         invalidate();
                     }
                 });
@@ -778,14 +800,19 @@ public final class WallpaperView extends View {
 
     private void installAsyncComposite(Bitmap bitmap, CarDeckTheme.Palette palette,
                                        String source, String path, int vw, int vh,
-                                       boolean hasBitmap, long elapsed) {
+                                       boolean hasBitmap, boolean ownedBySharedCache, long elapsed) {
         recycleCompositeBitmap();
         mCompositeBitmap = bitmap;
         mCompositeOwnedByBackdrop = false;
-        mCompositeOwnedBySharedCache = !hasBitmap;
+        mCompositeOwnedBySharedCache = ownedBySharedCache;
         mCompositeShader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
         mCompositePaint.setShader(mCompositeShader);
         mCompositeMatrix.reset();
+        if (bitmap.getWidth() != vw || bitmap.getHeight() != vh) {
+            mCompositeMatrix.setScale(
+                    (float) vw / Math.max(1, bitmap.getWidth()),
+                    (float) vh / Math.max(1, bitmap.getHeight()));
+        }
         mCompositeShader.setLocalMatrix(mCompositeMatrix);
         mCompThemeId = palette.themeId;
         mCompNight = hasBitmap ? palette.night : BACKDROP_ALWAYS_NIGHT;
@@ -794,6 +821,9 @@ public final class WallpaperView extends View {
         mCompBgPath = path;
         mCompW = vw;
         mCompH = vh;
+        if (!hasBitmap) {
+            mDefaultBuildCount++;
+        }
         mLastRebuildMs = elapsed;
         if (!mPreviewMode) {
             Log.i(TAG, "PERF.wallpaper.async_rebuild=" + elapsed + "ms bmp=" + hasBitmap
@@ -1032,9 +1062,10 @@ public final class WallpaperView extends View {
             composite = Bitmap.createBitmap(vw, vh, Bitmap.Config.RGB_565);
             Canvas offscreen = new Canvas(composite);
             drawArtCover(offscreen, art, vw, vh);
-            mVeilPaint.setColor(ART_VEIL);
-            offscreen.drawRect(0f, 0f, vw, vh, mVeilPaint);
-            drawNoiseOverlay(offscreen, vw, vh);
+            Paint veilPaint = new Paint();
+            veilPaint.setColor(ART_VEIL);
+            offscreen.drawRect(0f, 0f, vw, vh, veilPaint);
+            drawNoiseOverlayOffscreen(offscreen, vw, vh);
         } catch (Throwable t) {
             Log.w(TAG, "theme art composite build failed (" + THEME_ART_ASSETS[idx] + "): " + t);
             if (composite != null && !composite.isRecycled()) {
@@ -1126,8 +1157,8 @@ public final class WallpaperView extends View {
         }
     }
 
-    /** Draws {@code art} center-crop (cover) into the {@code vw x vh} target rect. */
-    private void drawArtCover(Canvas canvas, Bitmap art, int vw, int vh) {
+    /** Draws {@code art} center-crop (cover) into the {@code vw x vh} target rect using local Paint. */
+    private static void drawArtCover(Canvas canvas, Bitmap art, int vw, int vh) {
         float scale = Math.max((float) vw / art.getWidth(), (float) vh / art.getHeight());
         int srcW = Math.min(art.getWidth(), Math.round(vw / scale));
         int srcH = Math.min(art.getHeight(), Math.round(vh / scale));
@@ -1135,7 +1166,18 @@ public final class WallpaperView extends View {
         int srcY = (art.getHeight() - srcH) / 2;
         Rect src = new Rect(srcX, srcY, srcX + srcW, srcY + srcH);
         RectF dst = new RectF(0f, 0f, vw, vh);
-        canvas.drawBitmap(art, src, dst, mArtPaint);
+        Paint artPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        canvas.drawBitmap(art, src, dst, artPaint);
+    }
+
+    private static void drawNoiseOverlayOffscreen(Canvas canvas, int vw, int vh) {
+        BitmapShader noise = GlassSurface.getSharedNoiseShader();
+        if (noise != null) {
+            Paint noisePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            noisePaint.setAlpha(Math.round(BG_NOISE_ALPHA * 255f));
+            noisePaint.setShader(noise);
+            canvas.drawRect(0f, 0f, vw, vh, noisePaint);
+        }
     }
 
     private void recycleCompositeBitmap() {
@@ -1157,12 +1199,17 @@ public final class WallpaperView extends View {
             return;
         }
         if (mCompositeBitmap != null) {
-            try {
-                if (!mCompositeBitmap.isRecycled()) {
-                    mCompositeBitmap.recycle();
+            if (sSyncDecodeForTest) {
+                try {
+                    if (!mCompositeBitmap.isRecycled()) {
+                        mCompositeBitmap.recycle();
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
+            // In async production mode, WarmCache.persistWallpaperAsync() may still be copying
+            // this bitmap on a background thread. Clear the reference so GC reclaims safely once
+            // any in-flight worker finishes instead of racing native Skia pixels with recycle().
             mCompositeBitmap = null;
         }
     }
@@ -1194,12 +1241,31 @@ public final class WallpaperView extends View {
     private void recycleBgBitmap() {
         mBitmapPaint.setShader(null);
         mBgShader = null;
-        if (mBgBitmap != null) {
-            try {
-                mBgBitmap.recycle();
-            } catch (Throwable ignored) {
+        final Bitmap oldBg = mBgBitmap;
+        mBgBitmap = null;
+        if (oldBg != null) {
+            if (sSyncDecodeForTest) {
+                try {
+                    if (!oldBg.isRecycled()) {
+                        oldBg.recycle();
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                // Serialize recycle on BG_WORKER so any in-flight syncBackdropBlur() or
+                // buildBitmapComposite() task referencing oldBg completes before native pixels free.
+                BG_WORKER.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (!oldBg.isRecycled()) {
+                                oldBg.recycle();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
             }
-            mBgBitmap = null;
         }
         mLastBmpW = 0;
         mLastBmpH = 0;
@@ -1207,6 +1273,7 @@ public final class WallpaperView extends View {
 
     public void release() {
         mDecodeGeneration++;
+        mCompositeBuildGeneration++;
         recycleCompositeBitmap();
         mBackdrop.release();
         recycleBgBitmap();

@@ -26,10 +26,10 @@ import com.android.systemui.ui.CarDeckTheme;
 /**
  * Air-condition popup shown whenever the head unit reports an HVAC change.
  *
- * <p>Three layouts share one geometry contract with the volume HUD ({@link HudMetrics}):
- * {@code air_condition_high_match_panel} (dual zone), {@code air_condition_medium_panel}
- * (single zone) and {@code air_condition_low_match_panel} (electric) are all 720 x 128 px,
- * centred on the display with their bottom edge on the volume plate's baseline (630). The
+ * <p>Three layouts, each drawn in its factory box (1:1 with {@code S311WT_SystemUI}):
+ * {@code air_condition_high_match_panel} (dual zone) 848 x 172 at y = 486,
+ * {@code air_condition_medium_panel} (single zone) and {@code air_condition_low_match_panel}
+ * (electric) 744 x 172 at the same top edge, all centred on the display. The
  * {@code -2 = HIGH} / {@code -1 = LO} sentinels match the factory panel.
  *
  * <p>Temperatures come from {@link CoagentAcBridge}; wind level / wind mode / circle mode come
@@ -39,8 +39,8 @@ import com.android.systemui.ui.CarDeckTheme;
 public class AirConditionPanel implements AcSignalBridge.Listener {
     private static final String TAG = "CarDeck.AirConditionPanel";
     private static final long TIMEOUT_MS = 3000L;
-    private static final float HI_TEMP = -2f;
-    private static final float LO_TEMP = -1f;
+    static final float HI_TEMP = -2f;
+    static final float LO_TEMP = -1f;
     /**
      * Simulation channel the desktop writes when the car has no {@code coagent.ac} binder
      * ({@code AcSource.KEY_SIM_*}); read here so the HUD shows the same numbers as the
@@ -60,12 +60,24 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
             dismiss();
         }
     };
+    private final kotlin.jvm.functions.Function0<kotlin.Unit> mTempListener =
+            new kotlin.jvm.functions.Function0<kotlin.Unit>() {
+                @Override
+                public kotlin.Unit invoke() {
+                    onTemperatureChanged();
+                    return kotlin.Unit.INSTANCE;
+                }
+            };
 
     private Dialog mDialog;
     private int mCarMatch;
     private boolean mRebuilding;
     /** DEMO inspection: keep the plate up instead of restarting the 3 s idle timeout. */
     private boolean mHoldForDebug;
+    /** Last sample, so the first callback only baselines and later changes open the HUD. */
+    private int mShownWind = Integer.MIN_VALUE;
+    private float mShownLeft = Float.NaN;
+    private float mShownRight = Float.NaN;
     private int mLastWindModeRes = -1;
     private int mLastCircleModeRes = -1;
 
@@ -98,11 +110,22 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         return sInstance;
     }
 
-    /** Dismisses the AC HUD if it was ever instantiated (safe for service teardown). */
+    /**
+     * Dismisses the AC HUD if it was ever instantiated. The signal listener stays: volume,
+     * brightness and the shade all call this, and dropping the listener here meant the next
+     * fan change never opened the panel again. {@link AcSignalBridge#stop()} clears listeners
+     * when SystemUI itself is torn down.
+     */
     public static synchronized void dismissIfCreated() {
         if (sInstance != null) {
             sInstance.dismiss();
-            AcSignalBridge.get().removeListener(sInstance);
+        }
+    }
+
+    /** Tears down the AC HUD singleton and unregisters its bridge listeners on service destroy. */
+    public static synchronized void destroyIfCreated() {
+        if (sInstance != null) {
+            sInstance.onDestroy();
         }
     }
 
@@ -128,13 +151,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         }
         AcSignalBridge.get().attachContext(mContext);
         AcSignalBridge.get().addListener(this);
-        CoagentAcBridge.INSTANCE.addTemperatureListener(new kotlin.jvm.functions.Function0<kotlin.Unit>() {
-            @Override
-            public kotlin.Unit invoke() {
-                onTemperatureChanged();
-                return kotlin.Unit.INSTANCE;
-            }
-        });
+        CoagentAcBridge.INSTANCE.addTemperatureListener(mTempListener);
     }
 
     /** Test hook: attach a test Dialog instance without inflating Android resources. */
@@ -142,7 +159,27 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         mDialog = dialog;
     }
 
+    private void clearViewRefs() {
+        mHighTempL = null;
+        mHighTempR = null;
+        mCelsiusLHigh = null;
+        mCelsiusRHigh = null;
+        mHighWindMode = null;
+        mHighCycleMode = null;
+        mHighWindLevel = null;
+        mMediumTemp = null;
+        mCelsiusLMedium = null;
+        mMediumWindMode = null;
+        mMediumCycleMode = null;
+        mMediumWindLevel = null;
+        mLowElectricTemp = null;
+        mLowWindMode = null;
+        mLowCycleMode = null;
+        mLowWindLevel = null;
+    }
+
     private void buildDialog() {
+        clearViewRefs();
         mLastWindModeRes = -1;
         mLastCircleModeRes = -1;
         mCarMatch = decideCarMatch();
@@ -186,30 +223,44 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         lp.token = null;
         lp.type = 2010; // factory AirConditionPanel
         lp.format = android.graphics.PixelFormat.TRANSLUCENT;
-        // Geometry is owned by HudMetrics: 720 px wide, centred, bottom edge on the shared
-        // baseline. Content is measured first so taller plates grow upwards.
-        lp.width = HudMetrics.HUD_WIDTH;
-        lp.height = HudMetrics.HUD_HEIGHT;
+        // Factory box, 1:1: AirConditionPanel calls initDialog(view, 848|744, 172) and sets
+        // lp.y = 486. The layout roots are sized to the same numbers, so the plate lands where
+        // the stock one lands instead of on the 720x128 family baseline.
+        lp.width = mCarMatch == 1 ? HudMetrics.FACTORY_AC_HIGH_W : HudMetrics.FACTORY_AC_MED_W;
+        lp.height = HudMetrics.FACTORY_AC_H;
+        lp.x = 0;
+        lp.y = HudMetrics.FACTORY_AC_TOP;
         applyPrivateFlag(lp, 0x20);
         window.setAttributes(lp);
         window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-        HudMetrics.applyBaseline(mContext, window, content, HudMetrics.HUD_WIDTH,
-                "AC match=" + mCarMatch);
-        Log.i(TAG, "dialog built, match=" + mCarMatch + " (720 baseline plate)");
+        Log.i(TAG, "dialog built, match=" + mCarMatch + " plate=" + lp.width + "x172@" + lp.y);
     }
 
     private int decideCarMatch() {
-        if (AcSignalBridge.get().hasElectricAc()) {
-            return 3;
+        // Factory PhoneStatusBar.initACAndBrightness(): the car type picks the plate, so a fuel
+        // unit that answers electric=0 can never fall into the electric layout.
+        String variant = UnitConfig.airVariant(mContext);
+        int match;
+        if ("low".equals(variant)) {
+            match = 3;
+        } else if ("high".equals(variant)) {
+            match = 1;
+        } else if ("medium".equals(variant)) {
+            match = 2;
+        } else if (AcSignalBridge.get().hasElectricAc()) {
+            match = 3;
+        } else {
+            float right = rightTemp();
+            float left = leftTemp();
+            match = (!Float.isNaN(right) && right != left) ? 1 : 2;
         }
-        float right = rightTemp();
-        float left = leftTemp();
-        if (!Float.isNaN(right) && right != left) {
-            return 1;
-        }
-        return 2;
+        Diag.data(mContext, "AC.panel.carType", "carType=" + UnitConfig.carType(mContext)
+                + " variant=" + variant + " match=" + match
+                + " electric=" + AcSignalBridge.get().getElectricLevel()
+                + " seen=" + AcSignalBridge.get().isElectricSupported());
+        return match;
     }
 
     private View inflateHigh() {
@@ -248,7 +299,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
 
     @Override
     public void onAcSignalsChanged() {
-        // CAN/AC state broadcasts only update data; never auto-popup the AC panel.
+        // Factory behaviour: a changed AC status raises the plate (subject to AcHudPolicy gates).
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mHandler.post(new Runnable() {
                 @Override
@@ -264,7 +315,9 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
     private void onAcSignalsChangedOnMain() {
         if (mDialog != null && mDialog.isShowing()) {
             refresh();
+            return;
         }
+        showIfUserAdjusted();
     }
 
     /** Explicit user-triggered open (gesture / tap / button). */
@@ -318,7 +371,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
     }
 
     public void onTemperatureChanged() {
-        // Temperature callbacks only update data (and refresh if already shown); never auto-popup.
+        // Temperature deltas raise the plate too, but never while it is already up.
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mHandler.post(new Runnable() {
                 @Override
@@ -338,7 +391,44 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
                 + " wind=" + AcSignalBridge.get().getWindLevel());
         if (mDialog != null && mDialog.isShowing()) {
             refresh();
+            return;
         }
+        showIfUserAdjusted();
+    }
+
+    /**
+     * Factory {@code AirConditionPanel.setDialogShow} trigger. The status manager already filters
+     * identical repeats, so a fan or set-point delta is the user turning something and the plate
+     * comes up unless one of the factory gates blocks it. A fan delta also means the user left
+     * AUTO, which is why it is allowed to bypass the high/medium AUTO mute.
+     */
+    private void showIfUserAdjusted() {
+        int wind = AcSignalBridge.get().getWindLevel();
+        float left = CoagentAcBridge.INSTANCE.getLeftTemperature();
+        float right = CoagentAcBridge.INSTANCE.getRightTemperature();
+        int trigger = AcHudTrigger.classify(mShownWind, wind, mShownLeft, mShownRight, left, right);
+        mShownWind = wind;
+        mShownLeft = left;
+        mShownRight = right;
+        if (trigger == AcHudTrigger.BASELINE) {
+            Diag.data(mContext, "AC.gate.baseline",
+                    "wind=" + wind + " L=" + left + " R=" + right);
+            return;
+        }
+        if (trigger == AcHudTrigger.NONE) {
+            return;
+        }
+        boolean manualFan = trigger == AcHudTrigger.FAN;
+        Diag.data(mContext, "AC.gate.change", "trigger=" + trigger + " wind=" + wind
+                + " L=" + left + " R=" + right + " manualFan=" + manualFan);
+        if (!AcHudPolicy.allowNow(mContext, manualFan)) {
+            return;
+        }
+        if (mDialog == null) {
+            buildDialog();
+        }
+        refresh();
+        show();
     }
 
     /** Package-visible for unit tests: whether the floating AC dialog is currently visible. */
@@ -360,6 +450,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
             return;
         }
         int wantMatch = decideCarMatch();
+        boolean wasShowing = isShowing();
         if (wantMatch != mCarMatch && !mRebuilding) {
             mRebuilding = true;
             try {
@@ -368,7 +459,6 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
             } finally {
                 mRebuilding = false;
             }
-            return;
         }
         // A same-size plate can be re-measured after a rebuild; keep it on the baseline.
         CarDeckTheme.Palette palette = CarDeckTheme.current(mContext);
@@ -382,14 +472,18 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         if (mCelsiusLHigh != null) mCelsiusLHigh.setTextColor(palette.textSecondary);
         if (mCelsiusRHigh != null) mCelsiusRHigh.setTextColor(palette.textSecondary);
         if (mCelsiusLMedium != null) mCelsiusLMedium.setTextColor(palette.textSecondary);
+        float left = leftTemp();
+        float right = rightTemp();
         if (mCarMatch == 3) {
             int electric = AcSignalBridge.get().getElectricLevel();
-            setText(mLowElectricTemp, electric < 0 ? "—" : electric + "档");
+            // Factory prints AirCondition.getElectricTemp() + "档"; a 0 on this channel means the
+            // HVAC has no electric level at all, so never render "0档".
+            setText(mLowElectricTemp, electric <= 0 ? "—" : electric + "档");
         } else {
-            setTemp(mHighTempL, mCelsiusLHigh, leftTemp());
-            setTemp(mMediumTemp, mCelsiusLMedium, leftTemp());
+            setTemp(mHighTempL, mCelsiusLHigh, left);
+            setTemp(mMediumTemp, mCelsiusLMedium, left);
             if (mCarMatch == 1) {
-                setTemp(mHighTempR, mCelsiusRHigh, rightTemp());
+                setTemp(mHighTempR, mCelsiusRHigh, right);
             }
         }
         applyWindMode();
@@ -416,23 +510,30 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
                 + " on=" + AcSignalBridge.get().isAcOn()
                 + " state=" + (level > 0 ? "highlight " + level + "/8" : "none"));
         Diag.data(mContext, "AC.hud", "match=" + mCarMatch
-                + " L=" + leftTemp()
-                + " R=" + rightTemp()
+                + " L=" + left
+                + " R=" + right
                 + " level=" + level
                 + " on=" + AcSignalBridge.get().isAcOn()
                 + " windMode=" + AcSignalBridge.get().getWindMode()
                 + " circle=" + AcSignalBridge.get().getCircleMode());
         Log.d(TAG, "refresh match=" + mCarMatch
-                + " L=" + leftTemp()
-                + " R=" + rightTemp()
+                + " L=" + left
+                + " R=" + right
                 + " level=" + level
                 + " wind=" + AcSignalBridge.get().getWindMode()
                 + " circle=" + AcSignalBridge.get().getCircleMode());
+        if (wasShowing && mDialog != null && !mDialog.isShowing()) {
+            show();
+        }
     }
 
     private void rebuild() {
         if (mDialog != null && mDialog.isShowing()) {
-            mDialog.dismiss();
+            try {
+                mDialog.dismiss();
+            } catch (Throwable t) {
+                Log.w(TAG, "rebuild dismiss AC dialog failed: " + t);
+            }
         }
         buildDialog();
     }
@@ -599,6 +700,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
             });
             return;
         }
+        mHoldForDebug = false;
         PlateGate.showOnly(PlateGate.AIR);
         if (mDialog == null) {
             buildDialog();
@@ -616,15 +718,14 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         }
     }
 
-    /** Proves the plate geometry in diag: width/height and the shared baseline. */
+    /** Proves the plate geometry in diag: width/height and the factory top edge. */
     private void applyDiag() {
         View decor = mDialog.getWindow().getDecorView();
         int[] loc = new int[2];
         decor.getLocationOnScreen(loc);
         Diag.data(mContext, "PANEL AC",
                 "match=" + mCarMatch + " w=" + decor.getWidth() + " h=" + decor.getHeight()
-                        + " x=" + loc[0] + " y=" + loc[1] + " radius=20 bottom="
-                        + HudMetrics.HUD_BOTTOM);
+                        + " x=" + loc[0] + " y=" + loc[1] + " radius=20 factory=1:1");
     }
 
     public void dismiss() {
@@ -637,10 +738,28 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
             });
             return;
         }
+        mHoldForDebug = false;
         mHandler.removeCallbacks(mTimeout);
         if (mDialog != null && mDialog.isShowing()) {
-            HudMetrics.animateOut(mDialog.getWindow().getDecorView());
-            mDialog.dismiss();
+            try {
+                if (mDialog.getWindow() != null) {
+                    HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                }
+                mDialog.dismiss();
+            } catch (Throwable t) {
+                Log.w(TAG, "dismiss AC dialog failed: " + t);
+            }
+        }
+    }
+
+    public void onDestroy() {
+        AcSignalBridge.get().removeListener(this);
+        CoagentAcBridge.INSTANCE.removeTemperatureListener(mTempListener);
+        dismiss();
+        synchronized (AirConditionPanel.class) {
+            if (sInstance == this) {
+                sInstance = null;
+            }
         }
     }
 

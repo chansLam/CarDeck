@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Dual-zone A/C HUD, v2: the same 720 x 128 plate as the volume HUD (shared radius, side
+  Dual-zone A/C HUD, v2: the same 848 x 172 plate as the volume HUD (shared radius, side
   padding 24 and bottom edge 630), laid out on weighted zones so the two temperatures sit on
   the plate edges and the wind cluster stays optically centred.
   Zone: driver temp | wind mode | fan meter | circulation | passenger temp.
 -->
 <LinearLayout android:gravity="center_vertical" android:orientation="horizontal"
     android:tag="frost_hud"
-    android:layout_width="@dimen/cardeck_v2_hud_width"
-    android:layout_height="@dimen/cardeck_v2_hud_height"
+    android:layout_width="@dimen/cardeck_v2_ac_high_w"
+    android:layout_height="@dimen/cardeck_v2_ac_h"
     android:paddingStart="@dimen/cardeck_v2_hud_pad_x"
     android:paddingEnd="@dimen/cardeck_v2_hud_pad_x"
     xmlns:android="http://schemas.android.com/apk/res/android">

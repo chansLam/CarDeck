@@ -198,6 +198,7 @@
     <string name="delete_all">全部清除</string>
     <string name="vol_phone">电话</string>
     <string name="vol_multimedia">媒体</string>
+    <string name="vol_call">通话</string>
     <string name="vol_navi">导航</string>
     <string name="vo_tts">提示音</string>
     <string name="vo_tbox">TBOX</string>

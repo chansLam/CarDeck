@@ -117,7 +117,9 @@ public final class GridPage extends ViewGroup {
     /** Called by the cell once the finger has moved far enough after a long press. */
     public void beginDrag(AppCell cell, float rawX, float rawY) {
         if (mDragSlot >= 0) {
-            return;
+            // A previous stroke ended without the cell seeing UP (menu/installer stole the focus).
+            // Starting a new drag must clear that ghost, otherwise the page refuses to lift again.
+            abortDrag();
         }
         mDragSlot = mCells.indexOf(cell);
         if (mDragSlot < 0) {
@@ -172,6 +174,33 @@ public final class GridPage extends ViewGroup {
 
     public boolean isDragging() {
         return mDragSlot >= 0;
+    }
+
+    /**
+     * Clears a drag whose ending stroke never arrived (focus lost to the installer, a scrim, or a
+     * pager steal). Called on a fresh ACTION_DOWN and before a new lift, so a stuck page recovers
+     * on the very next touch instead of only after HOME is recreated.
+     */
+    public void abortDrag() {
+        if (mDragSlot < 0) {
+            return;
+        }
+        Log_i("abort stuck drag slot=" + mDragSlot);
+        if (mDragCell != null) {
+            mDragCell.animate().cancel();
+            mDragCell.setTranslationX(0f);
+            mDragCell.setTranslationY(0f);
+            mDragCell.setScaleX(1f);
+            mDragCell.setScaleY(1f);
+        }
+        mDragCell = null;
+        mDragSlot = -1;
+        mOrderChanged = false;
+        requestLayout();
+    }
+
+    private static void Log_i(String message) {
+        android.util.Log.i("CarDeck.Grid", message);
     }
 
     // ------------------------------------------------------------------ slots
@@ -253,6 +282,9 @@ public final class GridPage extends ViewGroup {
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         // Every gesture reaches a cell first; drags are started from there, so nothing is
         // intercepted here and a plain horizontal stroke stays a page swipe.
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN && isDragging()) {
+            abortDrag();
+        }
         return false;
     }
 

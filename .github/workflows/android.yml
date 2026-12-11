@@ -41,12 +41,26 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_ENV"
 
+      # Robolectric resolves its android-all runtime jars from Maven Central while the tests run,
+      # so one dropped connection (IOException in MavenArtifactFetcher) fails the entire graph.
+      # Retry the whole invocation; a genuine test/compile failure still fails after the last try.
       - name: Unit tests and debug APK
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew --no-daemon \
-            :carplay-shared:test \
-            :carplay-common:testDebugUnitTest \
-            :app:testDebugUnitTest \
-            :app:assembleDebug
+          attempts=3
+          for attempt in $(seq 1 "$attempts"); do
+            if ./gradlew --no-daemon \
+                :carplay-shared:test \
+                :carplay-common:testDebugUnitTest \
+                :app:testDebugUnitTest \
+                :app:assembleDebug; then
+              exit 0
+            fi
+            echo "::warning::Gradle attempt ${attempt}/${attempts} failed"
+            if [ "$attempt" -lt "$attempts" ]; then
+              sleep $((attempt * 20))
+            fi
+          done
+          echo "::error::Gradle failed after ${attempts} attempts"
+          exit 1

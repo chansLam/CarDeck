@@ -78,6 +78,14 @@
     <dimen name="cardeck_v2_hud_top">502px</dimen>
     <dimen name="cardeck_v2_hud_bottom">630px</dimen>
     <dimen name="cardeck_v2_hud_pad_x">24px</dimen>
+    <!-- Factory plate boxes, 1:1 with the stock S311WT_SystemUI dialogs: the volume plate is
+         862x172 at y=494 for every channel; the three A/C plates are 848/744 x 172 at y=486.
+         HudMetrics.FACTORY_* mirrors these numbers for the window LayoutParams. -->
+    <dimen name="cardeck_v2_volume_hud_w">862px</dimen>
+    <dimen name="cardeck_v2_volume_hud_h">172px</dimen>
+    <dimen name="cardeck_v2_ac_high_w">848px</dimen>
+    <dimen name="cardeck_v2_ac_w">744px</dimen>
+    <dimen name="cardeck_v2_ac_h">172px</dimen>
     <!-- Card rhythm: block inset and row height shared by shade rows and HUD blocks. -->
     <dimen name="cardeck_v2_block_pad_x">24px</dimen>
     <dimen name="cardeck_v2_row_h">88px</dimen>

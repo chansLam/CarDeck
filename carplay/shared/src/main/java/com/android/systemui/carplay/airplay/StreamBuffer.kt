@@ -1,5 +1,7 @@
 package com.android.systemui.carplay.airplay
 
+import java.net.ProtocolException
+
 /**
  * One growable byte buffer for a stream read loop.
  *
@@ -7,8 +9,15 @@ package com.android.systemui.carplay.airplay
  * every socket read. [consume] slides a short tail to the front and drops a buffer that has grown
  * for a multi-megabyte package once it is empty again.
  */
-internal class StreamBuffer(initialCapacity: Int = 4096) {
-    var bytes: ByteArray = ByteArray(initialCapacity.coerceAtLeast(1))
+internal class StreamBuffer(
+    initialCapacity: Int = 4096,
+    private val maxCapacity: Int = MAX_CAPACITY,
+) {
+    init {
+        require(maxCapacity >= 1) { "maxCapacity must be positive" }
+    }
+
+    var bytes: ByteArray = ByteArray(initialCapacity.coerceIn(1, maxCapacity))
         private set
     var size: Int = 0
         private set
@@ -23,12 +32,16 @@ internal class StreamBuffer(initialCapacity: Int = 4096) {
     /** Makes room for [additional] more bytes without changing [size]. May replace [bytes]. */
     fun reserve(additional: Int) {
         if (additional <= 0) return
-        val needed = size + additional
-        if (bytes.size >= needed) return
+        val needed = size.toLong() + additional.toLong()
+        if (needed > maxCapacity.toLong()) {
+            throw ProtocolException("StreamBuffer capacity $maxCapacity exceeded (needed $needed)")
+        }
+        val neededInt = needed.toInt()
+        if (bytes.size >= neededInt) return
         var capacity = bytes.size
-        while (capacity < needed) {
+        while (capacity < neededInt) {
             val grown = capacity shl 1
-            capacity = if (grown <= capacity) needed else grown
+            capacity = if (grown <= capacity || grown > maxCapacity) maxCapacity else grown
         }
         bytes = bytes.copyOf(capacity)
     }
@@ -57,7 +70,8 @@ internal class StreamBuffer(initialCapacity: Int = 4096) {
 
     fun toByteArray(): ByteArray = bytes.copyOf(size)
 
-    private companion object {
+    internal companion object {
         const val RELEASE_CAPACITY = 64 * 1024
+        const val MAX_CAPACITY = 2 * 1024 * 1024
     }
 }

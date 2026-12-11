@@ -29,6 +29,12 @@ public final class SettingVolumeContract {
     public static final String EXTRA_INDEX = "index";
     public static final String EXTRA_VOLUME = "volume";
 
+    /**
+     * Written by the CarPlay process while a telephony downlink is playing.
+     * The HUD may title that as a call; the value written stays on the media channel.
+     */
+    public static final String CALL_AUDIBLE_SETTING = "carplay_call_audible";
+
     private SettingVolumeContract() {}
 
     /** Absolute per-channel transaction. Unknown indexes fall back to media. */
@@ -71,9 +77,38 @@ public final class SettingVolumeContract {
         return packed & 0xffff;
     }
 
+    /**
+     * The reported level wins on every channel, navigation included: the factory
+     * {@code WTVolumePanel} draws {@code getStreamVolume(10)} against
+     * {@code getStreamMaxVolume(10)} and never remaps navigation onto the MCU 0..40 media scale.
+     * The snapshot is only a fallback when the callback carried no value.
+     */
+    public static int displayVolume(int index, int reported, int snapshotChannel) {
+        if (reported >= 0) {
+            return clamp(reported);
+        }
+        return snapshotChannel >= 0 ? clamp(snapshotChannel) : 0;
+    }
+
+    /**
+     * A CarPlay call is heard through the media channel. The label can say call while
+     * the number and the write stay on media. Navigation and the real phone channel keep
+     * their own titles.
+     */
+    public static boolean labelMediaAsCall(int index, boolean callAudible) {
+        return callAudible && (index < 0 || index == INDEX_MEDIA);
+    }
+
     public static int titleRes(int index, boolean silent) {
+        return titleRes(index, silent, false);
+    }
+
+    public static int titleRes(int index, boolean silent, boolean callAudible) {
         if (silent) {
             return com.android.systemui.R.string.mute;
+        }
+        if (labelMediaAsCall(index, callAudible)) {
+            return com.android.systemui.R.string.vol_call;
         }
         switch (index) {
             case INDEX_PHONE:

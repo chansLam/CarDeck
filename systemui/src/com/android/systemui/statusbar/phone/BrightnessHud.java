@@ -119,15 +119,25 @@ public final class BrightnessHud {
 
     /** Shows the plate and leaves it up for the idle timeout. */
     public void show() {
+        showInternal(false);
+    }
+
+    /** Emulator inspection: show and hold the plate until dismiss() is called. */
+    public void showForDebug() {
+        showInternal(true);
+    }
+
+    private void showInternal(final boolean holdForDebug) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    show();
+                    showInternal(holdForDebug);
                 }
             });
             return;
         }
+        mHoldForDebug = holdForDebug;
         ensureBuilt();
         PlateGate.showOnly(PlateGate.BRIGHTNESS);
         CarDeckTheme.Palette palette = CarDeckTheme.current(mContext);
@@ -154,13 +164,6 @@ public final class BrightnessHud {
                 + HudMetrics.HUD_BOTTOM);
     }
 
-    /** Emulator inspection: show and hold the plate until dismiss() is called. */
-    public void showForDebug() {
-        mHoldForDebug = true;
-        show();
-        mHandler.removeCallbacks(mTimeout);
-    }
-
     public void dismiss() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mHandler.post(new Runnable() {
@@ -171,13 +174,20 @@ public final class BrightnessHud {
             });
             return;
         }
+        mHoldForDebug = false;
         mHandler.removeCallbacks(mTimeout);
         if (mController != null) {
             mController.detach();
         }
         if (mDialog != null && mDialog.isShowing()) {
-            HudMetrics.animateOut(mDialog.getWindow().getDecorView());
-            mDialog.dismiss();
+            try {
+                if (mDialog.getWindow() != null) {
+                    HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                }
+                mDialog.dismiss();
+            } catch (Throwable t) {
+                Log.w(TAG, "dismiss brightness HUD failed: " + t);
+            }
         }
     }
 

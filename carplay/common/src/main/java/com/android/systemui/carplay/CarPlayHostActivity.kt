@@ -13,6 +13,7 @@ import com.android.systemui.carplay.host.HomeScreenMonitor
 import com.android.systemui.carplay.host.SwcCarPlayKeys
 import com.android.systemui.carplay.host.SwcSourceKeys
 import com.android.systemui.carplay.host.CarPlaySourceGate
+import com.android.systemui.carplay.host.HeadUnitLocalPlayback
 import com.android.systemui.carplay.host.SwcKeyTestGuardService
 import android.graphics.PixelFormat
 import com.android.systemui.carplay.host.WirelessStartupRecovery
@@ -397,6 +398,14 @@ class CarPlayHostActivity : ComponentActivity() {
     private var homeMonitor: HomeScreenMonitor? = null
     private var homeScreenVisible: Boolean? = null
     private var isActivityStarted = false
+    private val wheelWatch = Runnable {
+        if (isDestroyed) return@Runnable
+        applySwcSettings()
+    }
+    private var wheelGeneration = 0
+    private val wheelProbe: ExecutorService = Executors.newSingleThreadExecutor(
+        ThreadFactory { Thread(it, "carplay-wheel").apply { isDaemon = true } },
+    )
     internal var activeDisplaySize: DisplaySize? = null
     internal var pendingDisplaySize: DisplaySize? = null
     internal var sessionDisplay: CarPlaySessionDisplay? = null
@@ -621,6 +630,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun installDeferredAdoptWaiter() {
         deferredAdoptReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                if (!ConnectBroadcasts.isTrustedInternal(this@CarPlayHostActivity, intent)) return
                 when (intent?.action) {
                     ConnectBroadcasts.ACTION_CONNECTED -> finishDeferredAdopt()
                     ConnectBroadcasts.ACTION_CONNECT_FAILED -> finish()
@@ -818,16 +828,29 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     /**
-     * 方控只在 CarPlay 前台时接管：先要 `CARLIFE` 源（车机自己就不再消费 NEXT/PRE/SRC），
-     * 再听普通 `KEY_CHANGED`。没有通用方控、不写全局按键测试开关。
-     * 会话还没建立时不抢源，等 [attachWheelKeys] 被连接成功路径调用。
+     * 会话还在就接管下一曲 / 上一曲，界面在后台也一样。车机自己的音乐正在播时把源还回去。
+     * 每秒再看一次音源，音乐中途开始播就放开，停了再要回来。
      */
     internal fun applySwcSettings() {
-        if (controller == null) {
+        val generation = ++wheelGeneration
+        mainHandler.removeCallbacks(wheelWatch)
+        if (controller == null || isDestroyed) {
             detachWheelKeys()
             return
         }
-        attachWheelKeys()
+        val app = applicationContext
+        wheelProbe.execute {
+            val block = runCatching { HeadUnitLocalPlayback.blocksWheel(app) }.getOrDefault(false)
+            mainHandler.post {
+                if (generation != wheelGeneration || isDestroyed) return@post
+                if (controller == null) {
+                    detachWheelKeys()
+                    return@post
+                }
+                if (block) detachWheelKeys() else attachWheelKeys()
+                mainHandler.postDelayed(wheelWatch, WHEEL_WATCH_MILLIS)
+            }
+        }
     }
 
     private fun attachWheelKeys() {
@@ -868,8 +891,6 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }
         swcOwner = this
-        applySwcSettings()
-        CarPlayMediaKeys.resume(this)
         logThemeState(ThemeModeDiagnostics.Source.START, resources.configuration)
         mainHandler.removeCallbacks(pollConfiguration)
         mainHandler.post(pollConfiguration)
@@ -879,6 +900,8 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applySwcSettings()
+        CarPlayMediaKeys.resume(this)
         mainHandler.removeCallbacks(idleProcessExitRunnable)
         if (pictureVisible) publishCarPlayPlaying(true)
         CarPlayVolumeTarget.attach(this)
@@ -1005,6 +1028,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        // 退到后台仍听下一曲 / 上一曲。车机音乐开始播时由 [applySwcSettings] 放开。
         publishCarPlayPlaying(false)
         mainHandler.removeCallbacks(idleProcessExitRunnable)
         mainHandler.postDelayed(idleProcessExitRunnable, IDLE_PROCESS_EXIT_MILLIS)
@@ -1020,8 +1044,6 @@ class CarPlayHostActivity : ComponentActivity() {
         closePicturePanel()
         // The controller, USB/iAP2 link, and wireless listener intentionally outlive the UI.
         isActivityStarted = false
-        // 画面离开前台就放开方控：不让车机一直停在 CARLIFE 源上，媒体键还给原车。
-        detachWheelKeys()
         CarPlayMediaKeys.suspend()
         logThemeState(ThemeModeDiagnostics.Source.STOP, resources.configuration)
         // Name whatever activity is taking the screen when CarPlay leaves it; without this the
@@ -1052,25 +1074,19 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
-    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
-        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
-        applyFullscreenMode()
-        videoView?.post {
-            val view = videoView ?: return@post
-            scheduleDisplaySize(view.width, view.height)
-        }
-    }
-
     override fun onDestroy() {
         publishCarPlayPlaying(false)
         mainHandler.removeCallbacks(idleProcessExitRunnable)
         mainHandler.removeCallbacks(memBudgetCheckRunnable)
         if (swcOwner === this) swcOwner = null
+        wheelGeneration++
+        mainHandler.removeCallbacks(wheelWatch)
         detachWheelKeys()
         NaviClusterBroadcast.detach()
         notePicture(false)
         // Returning to the shell keeps the session. A destroy that is not sessionShutdown must
         // drop this Activity as owner so it cannot reconnect on a dead context.
+        wheelProbe.shutdownNow()
         if (!sessionTeardownStarted.get()) {
             sessionLifecycle.parkForShell()
             airPlayCommandExecutor.shutdown()
@@ -1724,6 +1740,8 @@ class CarPlayHostActivity : ComponentActivity() {
         sessionShutdown(terminateProcess, reason, completion)
 
     internal fun sessionShutdown(terminateProcess: Boolean, reason: String, completion: () -> Unit = {}) {
+        wheelGeneration++
+        mainHandler.removeCallbacks(wheelWatch)
         detachWheelKeys()
         if (!shuttingDown.compareAndSet(false, true)) { completion(); return }
         sessionTeardownStarted.set(true)
@@ -2228,6 +2246,7 @@ class CarPlayHostActivity : ComponentActivity() {
         const val LIVE_FRAME_GUARD_WINDOW_MS = 1_200L
         const val LIVE_FRAME_GUARD_TICK_MS = 400L
         const val IDLE_PROCESS_EXIT_MILLIS = 30_000L
+        private const val WHEEL_WATCH_MILLIS = 1_000L
         const val CARPLAY_PSS_LIMIT_MB = 40
         const val SCREEN_TYPE_MAIN = 110
         // On the teardown thread: bounded sequencing wait. Release notification retains ownership beyond

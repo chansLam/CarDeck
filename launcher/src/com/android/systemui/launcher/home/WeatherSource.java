@@ -172,11 +172,11 @@ final class WeatherSource {
     private final Context mContext;
     private final Listener mListener;
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private Handler mWorker;
+    private volatile Handler mWorker;
     private HandlerThread mThread;
     private ContentObserver mObserver;
     private ContentObserver mSimObserver;
-    private boolean mRunning;
+    private volatile boolean mRunning;
 
     // Worker-thread state.
     private Snapshot mLastLive;
@@ -196,9 +196,10 @@ final class WeatherSource {
     };
 
     WeatherSource(Context context, Listener listener) {
-        mContext = context;
+        mContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
         mListener = listener;
-        Net.init(context);
+        Net.init(mContext);
     }
 
     void start() {
@@ -341,6 +342,9 @@ final class WeatherSource {
             geocodeCoordinates(place, device.getLatitude(), device.getLongitude());
             place.preciseLocation = true;
             place.city = cityFromDeviceLocation(device);
+            if (blankCity(place.city)) {
+                place.city = reverseCity(device.getLatitude(), device.getLongitude());
+            }
         } else if (hasConfiguredLatLon) {
             place.lat = configured[0].trim();
             place.lon = configured[1].trim();
@@ -359,7 +363,7 @@ final class WeatherSource {
                     place.code = id;
                 }
                 String[] parts = address.split(",");
-                if (parts.length > 1 && parts[1].trim().length() > 0) {
+                if (parts.length > 1 && parts[1].trim().length() > 0 && !blankCity(parts[1])) {
                     place.city = parts[1].trim();
                 }
             }
@@ -417,6 +421,40 @@ final class WeatherSource {
         return "";
     }
 
+    /** "---" / "--" from a failed IP lookup is not a place name. */
+    static boolean blankCity(String city) {
+        if (city == null) {
+            return true;
+        }
+        String t = city.trim();
+        return t.length() == 0 || "--".equals(t) || "---".equals(t) || "—".equals(t)
+                || "null".equalsIgnoreCase(t);
+    }
+
+    /** Network reverse geocode when the head unit has no Geocoder backend. */
+    private static String reverseCity(double latitude, double longitude) {
+        String url = "https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=zh"
+                + "&latitude=" + latitude + "&longitude=" + longitude;
+        Net.Result response = Net.get(url, null, "UTF-8");
+        if (!response.ok()) {
+            return "";
+        }
+        try {
+            org.json.JSONObject object = new org.json.JSONObject(response.text);
+            String city = object.optString("city", "").trim();
+            if (blankCity(city)) {
+                city = object.optString("locality", "").trim();
+            }
+            if (blankCity(city)) {
+                city = object.optString("principalSubdivision", "").trim();
+            }
+            return blankCity(city) ? "" : city;
+        } catch (Throwable t) {
+            Log.i(TAG, "reverse geocode parse failed", t);
+            return "";
+        }
+    }
+
     private Location lastDeviceLocation() {
         try {
             LocationManager manager = (LocationManager)
@@ -454,7 +492,7 @@ final class WeatherSource {
     private static String cityCodeFor(String city) {
         Map<String, String> headers = new HashMap<String, String>();
         headers.put("Referer", "http://www.weather.com.cn/");
-        Net.Result response = Net.get(CITY_SEARCH_URL + city, headers, "UTF-8");
+        Net.Result response = Net.get(CITY_SEARCH_URL + encodeQueryParam(city), headers, "UTF-8");
         if (!response.ok()) {
             return "";
         }
@@ -481,7 +519,7 @@ final class WeatherSource {
         Map<String, String> headers = new HashMap<String, String>();
         headers.put("Referer", "http://www.weather.com.cn/");
         Net.Result response = Net.get(
-                "http://www.weather.com.cn/data/sk/" + code + ".html", headers, "UTF-8");
+                "http://www.weather.com.cn/data/sk/" + encodeQueryParam(code) + ".html", headers, "UTF-8");
         if (!response.ok()) {
             return "";
         }
@@ -494,7 +532,7 @@ final class WeatherSource {
     }
 
     private static void geocodeCity(Place place) {
-        Net.Result response = Net.get(GEOCODE_URL + place.city, null, "UTF-8");
+        Net.Result response = Net.get(GEOCODE_URL + encodeQueryParam(place.city), null, "UTF-8");
         if (!response.ok()) {
             return;
         }
@@ -521,7 +559,7 @@ final class WeatherSource {
         if (place == null || place.code.length() == 0) {
             return null;
         }
-        String url = "http://d1.weather.com.cn/sk_2d/" + place.code + ".html?_="
+        String url = "http://d1.weather.com.cn/sk_2d/" + encodeQueryParam(place.code) + ".html?_="
                 + System.currentTimeMillis();
         Map<String, String> headers = new HashMap<String, String>();
         headers.put("Referer", "http://www.weather.com.cn/");
@@ -546,7 +584,7 @@ final class WeatherSource {
             s.temp = Math.round(Float.parseFloat(o.getString("temp").trim()));
             s.weather = o.optString("weather", "").trim();
             s.city = o.optString("cityname", "").trim();
-            if (s.city.length() == 0) {
+            if (blankCity(s.city)) {
                 s.city = place.city;
             }
             s.humidity = o.optString("SD", "").trim();
@@ -574,7 +612,8 @@ final class WeatherSource {
         }
         String lat = place.lat;
         String lon = place.lon;
-        String url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
+        String url = "https://api.open-meteo.com/v1/forecast?latitude=" + encodeQueryParam(lat)
+                + "&longitude=" + encodeQueryParam(lon)
                 + "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m";
         Net.Result r = Net.get(url, null, "UTF-8");
         if (!r.ok()) {
@@ -656,8 +695,8 @@ final class WeatherSource {
 
     /** Current US AQI from Open-Meteo's air-quality endpoint; empty when unavailable. */
     private static String fetchCurrentAqi(String lat, String lon) {
-        String url = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" + lat
-                + "&longitude=" + lon + "&current=us_aqi";
+        String url = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude="
+                + encodeQueryParam(lat) + "&longitude=" + encodeQueryParam(lon) + "&current=us_aqi";
         Net.Result r = Net.get(url, null, "UTF-8");
         if (!r.ok()) {
             return "";
@@ -697,6 +736,17 @@ final class WeatherSource {
         }
     }
 
+    private static String encodeQueryParam(String value) {
+        if (value == null) {
+            return "";
+        }
+        try {
+            return java.net.URLEncoder.encode(value, "UTF-8");
+        } catch (Throwable ignored) {
+            return value;
+        }
+    }
+
     private SharedPreferences prefs() {
         return mContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
@@ -706,7 +756,7 @@ final class WeatherSource {
             return;
         }
         try {
-            prefs().edit().putString(PREF_LOCATION, city).commit();
+            prefs().edit().putString(PREF_LOCATION, city).apply();
         } catch (Throwable ignored) {
         }
     }
@@ -722,7 +772,7 @@ final class WeatherSource {
 
     private void writeCache(Snapshot s) {
         try {
-            prefs().edit().putString(PREF_LAST, s.toJson().toString()).commit();
+            prefs().edit().putString(PREF_LAST, s.toJson().toString()).apply();
         } catch (Throwable t) {
             Log.w(TAG, "cache write failed", t);
         }

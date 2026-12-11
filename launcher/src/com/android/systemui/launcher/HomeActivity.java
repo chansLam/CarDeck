@@ -29,6 +29,12 @@ public class HomeActivity extends Activity {
     private static final String TAG = CarDeckApplication.TAG;
     /** Written on resume/pause so SystemUI knows when HOME is foreground (shade offset & edge back). */
     private static final String KEY_HOME_FOREGROUND = "cardeck_home_foreground";
+    /**
+     * Pause and resume must land in order. The shared pool has several threads, so a later
+     * {@code 1} can be overwritten by an earlier {@code 0} and the edge gesture stays wrong.
+     */
+    private static final java.util.concurrent.Executor HOME_FOREGROUND_WRITER =
+            com.android.systemui.perf.CarDeckBgPool.newSerialExecutor();
 
     private DesktopView mDesktop;
     private WallpaperView mStartupWallpaper;
@@ -48,6 +54,22 @@ public class HomeActivity extends Activity {
         }
     };
     private final android.os.Handler mDiagHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private int mRailSettleTries;
+    private final Runnable mSettleRail = new Runnable() {
+        @Override
+        public void run() {
+            if (mDestroyed || isFinishing()) {
+                return;
+            }
+            if (mDesktop != null) {
+                mDesktop.applyRailVisibility();
+                com.android.systemui.launcher.home.DesktopGestures.start(HomeActivity.this);
+            }
+            if (mRailSettleTries++ < 4) {
+                mDiagHandler.postDelayed(this, 700L);
+            }
+        }
+    };
     private final BroadcastReceiver mSystemUiReadyReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, Intent intent) {
@@ -109,6 +131,15 @@ public class HomeActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                 | WindowManager.LayoutParams.FLAG_FULLSCREEN);
         hidePlatformBars();
+        com.android.systemui.car.HomeRole.claimIfNeeded(this);
+        com.android.systemui.launcher.home.DesktopGestures.start(this);
+        if (!BuildConfig.HAS_SYSTEMUI) {
+            com.android.systemui.launcher.home.LauncherOnlyChrome.start(this);
+            // Disabling the factory rail happens on the SystemUI thread, so the usable display
+            // width only settles a moment later. Re-evaluate a few times: a single 900 ms pass
+            // misses the desktop when the first frame is still the wallpaper.
+            mDiagHandler.postDelayed(mSettleRail, 900L);
+        }
         try {
             registerReceiver(mSystemUiReadyReceiver,
                     new IntentFilter(CarDeckActions.ACTION_SYSTEMUI_READY));
@@ -424,6 +455,9 @@ public class HomeActivity extends Activity {
         hidePlatformBars();
         CarDeckApplication.note(this, "HomeActivity onResume");
         setHomeForeground(true);
+        // A factory launcher running as system uid can rewrite the preferred HOME record at any
+        // time; re-assert it here (throttled, and only when the probe no longer resolves here).
+        com.android.systemui.car.HomeRole.ensureClaimed(this);
         if (mDesktop != null) {
             resumeDesktop();
         }
@@ -470,7 +504,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onDestroy() {
         mDestroyed = true;
-        mDiagHandler.removeCallbacks(mBuildDesktop);
+        mDiagHandler.removeCallbacksAndMessages(null);
         if (mStartupWallpaper != null) {
             if (mStartupDrawListener != null) {
                 mStartupWallpaper.getViewTreeObserver().removeOnPreDrawListener(mStartupDrawListener);
@@ -478,10 +512,9 @@ public class HomeActivity extends Activity {
             mStartupWallpaper.release();
             mStartupWallpaper = null;
         }
-        mDiagHandler.removeCallbacks(mSystemUiEnsureRunnable);
-        mDiagHandler.removeCallbacks(mDiagResume);
-        mDiagHandler.removeCallbacks(mDiagAfter6s);
-        mDiagHandler.removeCallbacks(mDiagAfter15s);
+        if (mDesktop != null) {
+            mDesktop.onDestroy();
+        }
         try {
             unregisterReceiver(mSystemUiReadyReceiver);
         } catch (Throwable ignored) {
@@ -506,15 +539,6 @@ public class HomeActivity extends Activity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            android.view.WindowInsetsController controller = getWindow().getInsetsController();
-            if (controller != null) {
-                controller.hide(android.view.WindowInsets.Type.statusBars()
-                        | android.view.WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-            }
-        }
     }
 
     @Override
@@ -561,7 +585,7 @@ public class HomeActivity extends Activity {
         final android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         final int w = dm.widthPixels;
         final int h = dm.heightPixels;
-        com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
+        HOME_FOREGROUND_WRITER.execute(new Runnable() {
             @Override
             public void run() {
                 try {

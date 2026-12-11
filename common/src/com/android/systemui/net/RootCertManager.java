@@ -1042,9 +1042,15 @@ public final class RootCertManager {
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) {
-                if (sb.length() > 0) sb.append("; ");
-                sb.append(line.trim());
-                if (sb.length() > 256) break;
+                if (sb.length() < 256) {
+                    if (sb.length() > 0) sb.append("; ");
+                    String trimmed = line.trim();
+                    int remain = 256 - sb.length();
+                    if (remain > 0) {
+                        sb.append(trimmed.length() > remain
+                                ? trimmed.substring(0, remain) : trimmed);
+                    }
+                }
             }
             int code = proc.waitFor();
             return new ShellResult(code, sb.toString());
@@ -1053,6 +1059,7 @@ public final class RootCertManager {
         } finally {
             safeClose(br);
             if (proc != null) {
+                safeClose(proc.getOutputStream());
                 try {
                     proc.destroy();
                 } catch (Throwable ignored) {

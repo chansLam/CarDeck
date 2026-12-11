@@ -21,7 +21,31 @@ import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.Executor;
 
-public class CarDeckApplication extends Application {
+public class CarDeckApplication extends Application
+        implements com.android.systemui.carplay.CarAppCatalog.DesktopSource {
+
+    @Override
+    public com.android.systemui.carplay.CarAppCatalog.DesktopSnapshot desktopApps() {
+        com.android.systemui.car.DesktopApps.OrderSnapshot snapshot =
+                com.android.systemui.car.DesktopApps.loadOrderSnapshot(this, true, true);
+        java.util.List<com.android.systemui.carplay.CarAppCatalog.App> apps =
+                new java.util.ArrayList<>(snapshot.order.size());
+        for (com.android.systemui.car.CarApp app : snapshot.order) {
+            android.content.Intent launch = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    .setClassName(app.pkg, app.cls)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            apps.add(new com.android.systemui.carplay.CarAppCatalog.App(
+                    app.label, launch, app.pkg, app.cls));
+        }
+        return new com.android.systemui.carplay.CarAppCatalog.DesktopSnapshot(
+                apps, snapshot.hidden.size());
+    }
+
+    @Override
+    public void logCarPlayApps(String message) {
+        Diag.data(this, "CP.apps", message);
+    }
     public static final String TAG = "CarDeck";
     /** Boot journal on external storage: the only trace available when the unit has no adb. */
     private static final String BOOT_DIR = "CarDeck";
@@ -176,8 +200,22 @@ public class CarDeckApplication extends Application {
                 + getResources().getDisplayMetrics().density
                 + " dpi=" + getResources().getDisplayMetrics().densityDpi
                 + " modules=" + BuildConfig.CarDeck_MODULES);
+        if (process != null && process.endsWith(":launcher")) {
+            com.android.systemui.launcher.home.DesktopGestures.start(this);
+            // A launcher-only build (com.android.launcherWT) may never run in the default process,
+            // so the OEM snapshot hook lives here too; the store lock keeps both from duplicating.
+            if (com.android.systemui.factory.FactoryBackup.shouldRefreshOnStart(this)) {
+                com.android.systemui.factory.FactoryBackup.refreshAsync(this, true);
+            }
+        }
         final boolean isDefault = CarDeckProcesses.isDefaultProcess(process, getPackageName());
         if (isDefault) {
+            com.android.systemui.car.HomeRole.claimIfNeeded(this);
+            // One snapshot scan per installed version: keeps the OEM APKs this build replaced so
+            // "恢复出厂版本" can install them before the current package disappears.
+            if (com.android.systemui.factory.FactoryBackup.shouldRefreshOnStart(this)) {
+                com.android.systemui.factory.FactoryBackup.refreshAsync(this, true);
+            }
             if (BuildConfig.HAS_SYSTEMUI) {
                 // Pull SystemUIService up immediately in parallel with :launcher inflation so the
                 // core system UI comes up fast while keeping :carplay/:tv/:softsettings

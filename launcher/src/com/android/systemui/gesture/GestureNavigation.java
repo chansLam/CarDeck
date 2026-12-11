@@ -1,16 +1,18 @@
 package com.android.systemui.gesture;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Point;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-
-import com.android.systemui.bridge.WindowTypes;
 
 /**
  * Full-screen gesture navigation for the car panel (1920x720@240dpi, KitKat API 19).
@@ -19,7 +21,9 @@ import com.android.systemui.bridge.WindowTypes;
  * finally {@code TYPE_APPLICATION_OVERLAY} so the strips still attach on an emulator that
  * rejects privileged window types:
  * <ul>
- *   <li>bottom strip (24 px): swipe up & release → Home; swipe up & hold ≥320 ms → Recents;</li>
+ *   <li>bottom strip (24 px): swipe up & release → Home; swipe up & hold ≥320 ms → Recents.
+ *       A short centered pill marks the edge;</li>
+ *   <li>top strip (24 px): the same pill. It takes touches only while the shade gesture is on;</li>
  *   <li>left edge strip (32 px): inward swipe right ≥64 px → Back ({@code KEYCODE_BACK}).</li>
  * </ul>
  *
@@ -47,12 +51,16 @@ public final class GestureNavigation {
     public static final int BACK_MIN_PX = 48;
     public static final int TOP_EDGE_PX = 24;
     public static final int PANEL_MIN_PX = 48;
+    /** Short centered affordance, similar to the iOS home indicator. */
+    private static final int HINT_WIDTH_PX = 180;
+    private static final int HINT_HEIGHT_PX = 8;
     private static final long HOLD_MS = 320L;
 
     private final Context mContext;
     private final WindowManager mWindowManager;
     private final Callback mCallback;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Point mRealSize = new Point();
     private final int mBottomEdgePx;
     private final int mLeftEdgePx;
     private final int mHomeMinPx;
@@ -65,8 +73,16 @@ public final class GestureNavigation {
     private boolean mAttached;
     private boolean mLeftEdgeEnabled = true;
     private boolean mTopEdgeEnabled;
+    /** Pixels occupied on the left by a visible nav rail. Strips start to the right of it. */
+    private int mContentInsetPx;
     /** TYPE_SYSTEM_ERROR → TYPE_SYSTEM_ALERT → TYPE_PHONE → TYPE_APPLICATION_OVERLAY. */
-    private static final int[] WINDOW_TYPE_CHAIN = WindowTypes.OVERLAY_TYPE_CHAIN;
+    private static final int TYPE_SYSTEM_ERROR = 2010;
+    private static final int TYPE_SYSTEM_ALERT = 2003;
+    private static final int TYPE_PHONE = 2002;
+    private static final int TYPE_APPLICATION_OVERLAY = 2038;
+    private static final int[] WINDOW_TYPE_CHAIN = new int[] {
+            TYPE_SYSTEM_ERROR, TYPE_SYSTEM_ALERT, TYPE_PHONE, TYPE_APPLICATION_OVERLAY
+    };
     private int mCurrentWindowTypeIndex = 0;
     private int mCurrentWindowType = WINDOW_TYPE_CHAIN[0];
     private boolean mAttachFailedLogged;
@@ -164,21 +180,11 @@ public final class GestureNavigation {
         }
         try {
             mAttached = true;
-            if (mBottomStrip == null) {
-                StripView bottom = new StripView(MODE_HOME);
-                bottom.setBackground(null);
-                if (addStripView(bottom,
-                        WindowManager.LayoutParams.MATCH_PARENT, mBottomEdgePx,
-                        Gravity.BOTTOM | Gravity.FILL_HORIZONTAL, "CarDeck.GestureHome")) {
-                    mBottomStrip = bottom;
-                }
-            }
+            addBottomStrip();
             if (mLeftEdgeEnabled) {
                 addLeftStrip();
             }
-            if (mTopEdgeEnabled) {
-                addTopStrip();
-            }
+            addTopStrip();
             if (mBottomStrip == null && mLeftStrip == null) {
                 mAttached = false;
                 if (!mAttachFailedLogged) {
@@ -236,23 +242,54 @@ public final class GestureNavigation {
         }
     }
 
+    /**
+     * Shifts the left and bottom strips to the right of a visible navigation rail so the
+     * gesture windows do not cover rail taps. {@code 0} keeps the strips on the screen edge.
+     */
+    public void setContentInsetPx(int px) {
+        int next = Math.max(0, px);
+        if (mContentInsetPx == next) {
+            return;
+        }
+        mContentInsetPx = next;
+        if (!mAttached) {
+            return;
+        }
+        if (mLeftStrip != null) {
+            remove(mLeftStrip);
+            mLeftStrip = null;
+            if (mLeftEdgeEnabled) {
+                addLeftStrip();
+            }
+        }
+        if (mBottomStrip != null) {
+            remove(mBottomStrip);
+            mBottomStrip = null;
+            addBottomStrip();
+        }
+        if (mTopStrip != null) {
+            remove(mTopStrip);
+            mTopStrip = null;
+            addTopStrip();
+        }
+    }
+
     /** Enables the top-edge shade gesture while a third-party full-screen app owns the display. */
     public void setTopEdgeEnabled(boolean enabled) {
         try {
-            if (mTopEdgeEnabled == enabled && (!enabled || mTopStrip != null || !mAttached)) {
+            if (mTopEdgeEnabled == enabled && mTopStrip != null) {
                 return;
             }
             mTopEdgeEnabled = enabled;
             if (!mAttached) {
                 return;
             }
-            if (enabled) {
+            if (mTopStrip == null) {
                 addTopStrip();
             } else {
-                remove(mTopStrip);
-                mTopStrip = null;
+                applyTopTouch();
             }
-            Log.i(TAG, "top-edge panel " + (enabled ? "enabled" : "disabled")
+            Log.i(TAG, "top-edge panel " + (enabled ? "enabled" : "hint only")
                     + " attached=" + (mTopStrip != null));
         } catch (Throwable t) {
             Log.w(TAG, "setTopEdgeEnabled(" + enabled + ") failed: " + t);
@@ -268,6 +305,7 @@ public final class GestureNavigation {
             left.setBackground(null);
             if (addStripView(left,
                     mLeftEdgePx, WindowManager.LayoutParams.MATCH_PARENT,
+                    mContentInsetPx, 0,
                     Gravity.LEFT | Gravity.TOP, "CarDeck.GestureBackLeft")) {
                 mLeftStrip = left;
             }
@@ -277,6 +315,43 @@ public final class GestureNavigation {
         }
     }
 
+    private void addBottomStrip() {
+        if (mBottomStrip != null || mWindowManager == null || !mAttached) {
+            return;
+        }
+        try {
+            StripView bottom = new StripView(MODE_HOME);
+            bottom.setBackground(null);
+            bottom.setWillNotDraw(false);
+            int width = Math.max(mBottomEdgePx, screenWidthPx() - mContentInsetPx);
+            if (addStripView(bottom, width, mBottomEdgePx, mContentInsetPx, 0,
+                    Gravity.LEFT | Gravity.BOTTOM, "CarDeck.GestureHome")) {
+                mBottomStrip = bottom;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "addBottomStrip failed: " + t);
+            mBottomStrip = null;
+        }
+    }
+
+    private int screenWidthPx() {
+        if (mWindowManager != null) {
+            try {
+                Display display = mWindowManager.getDefaultDisplay();
+                if (display != null) {
+                    display.getRealSize(mRealSize);
+                    if (mRealSize.x > 0) {
+                        return mRealSize.x;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Fall back to DisplayMetrics below.
+            }
+        }
+        int width = mContext.getResources().getDisplayMetrics().widthPixels;
+        return width > 0 ? width : 1920;
+    }
+
     private void addTopStrip() {
         if (mTopStrip != null || mWindowManager == null || !mAttached) {
             return;
@@ -284,10 +359,12 @@ public final class GestureNavigation {
         try {
             StripView top = new StripView(MODE_PANEL_TOP);
             top.setBackground(null);
-            if (addStripView(top,
-                    WindowManager.LayoutParams.MATCH_PARENT, TOP_EDGE_PX,
-                    Gravity.TOP | Gravity.FILL_HORIZONTAL, "CarDeck.GesturePanelTop")) {
+            top.setWillNotDraw(false);
+            int width = Math.max(TOP_EDGE_PX, screenWidthPx() - mContentInsetPx);
+            if (addStripView(top, width, TOP_EDGE_PX, mContentInsetPx, 0,
+                    Gravity.LEFT | Gravity.TOP, "CarDeck.GesturePanelTop")) {
                 mTopStrip = top;
+                applyTopTouch();
             }
         } catch (Throwable t) {
             Log.w(TAG, "addTopStrip failed: " + t);
@@ -301,7 +378,8 @@ public final class GestureNavigation {
      * {@code BadTokenException}, {@code InvalidDisplayException}, or duplicate-add failures never
      * escape to the main thread.
      */
-    private boolean addStripView(View view, int width, int height, int gravity, String title) {
+    private boolean addStripView(View view, int width, int height, int x, int y,
+                                  int gravity, String title) {
         if (view == null || mWindowManager == null) {
             return false;
         }
@@ -312,7 +390,7 @@ public final class GestureNavigation {
         for (int idx = startIdx; idx < WINDOW_TYPE_CHAIN.length; idx++) {
             int type = WINDOW_TYPE_CHAIN[idx];
             try {
-                mWindowManager.addView(view, buildParams(type, width, height, gravity, title));
+                mWindowManager.addView(view, buildParams(type, width, height, x, y, gravity, title));
                 mCurrentWindowTypeIndex = idx;
                 mCurrentWindowType = type;
                 return true;
@@ -333,6 +411,33 @@ public final class GestureNavigation {
         return false;
     }
 
+    /** The top pill stays visible on the desktop, but touches pass through until the shade gesture is on. */
+    private void applyTopTouch() {
+        if (mTopStrip == null || mWindowManager == null) {
+            return;
+        }
+        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) mTopStrip.getLayoutParams();
+        if (lp == null) {
+            return;
+        }
+        int flags = lp.flags;
+        if (mTopEdgeEnabled) {
+            flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        } else {
+            flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }
+        if (flags == lp.flags) {
+            return;
+        }
+        lp.flags = flags;
+        mTopStrip.setClickable(mTopEdgeEnabled);
+        try {
+            mWindowManager.updateViewLayout(mTopStrip, lp);
+        } catch (Throwable t) {
+            Log.w(TAG, "update top strip touch failed: " + t);
+        }
+    }
+
     private void remove(View view) {
         if (view == null || mWindowManager == null) {
             return;
@@ -345,13 +450,13 @@ public final class GestureNavigation {
     }
 
     private WindowManager.LayoutParams buildParams(int type, int width, int height,
-                                                   int gravity, String title) {
+                                                   int x, int y, int gravity, String title) {
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
         lp.type = type;
         lp.width = width;
         lp.height = height;
-        lp.x = 0;
-        lp.y = 0;
+        lp.x = x;
+        lp.y = y;
         lp.gravity = gravity;
         lp.format = PixelFormat.TRANSLUCENT;
         lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -371,16 +476,55 @@ public final class GestureNavigation {
         private float mBackDownRawY;
         private boolean mBackFired;
 
+        private final Paint mHintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF mHintF = new android.graphics.RectF();
+        private final int[] mHintLoc = new int[2];
+
         StripView(int mode) {
             super(mContext);
             mMode = mode;
-            setClickable(true);
+            setClickable(mode != MODE_PANEL_TOP || mTopEdgeEnabled);
             setFocusable(false);
+            if (mode == MODE_HOME || mode == MODE_PANEL_TOP) {
+                setWillNotDraw(false);
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            // Only the bottom bar draws an affordance; the top strip stays invisible (it is a pure
+            // touch target for the shade gesture, and a pill up there reads as a stray artefact).
+            if (mMode != MODE_HOME) {
+                return;
+            }
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0 || canvas == null) {
+                return;
+            }
+            float barW = Math.min(HINT_WIDTH_PX, Math.max(HINT_HEIGHT_PX, width - 48));
+            float barH = HINT_HEIGHT_PX;
+            // 底条窗口从侧栏右边开始（x = mContentInsetPx），若按窗口自身居中，指示条会随侧栏
+            // 一起右移。这里对准整屏中心再换算成窗口坐标。
+            int screenW = screenWidthPx();
+            int[] loc = mHintLoc;
+            getLocationOnScreen(loc);
+            float left = (screenW - barW) / 2f - loc[0];
+            float top = (height - barH) / 2f;
+            float radius = barH / 2f;
+            mHintF.set(left, top + 1f, left + barW, top + barH + 1f);
+            mHintPaint.setColor(0x59000000);
+            // API 19 has no Canvas.drawRoundRect(l,t,r,b,rx,ry,paint); the RectF overload is
+            // available since API 1, so keep the drawable path 4.4-safe.
+            canvas.drawRoundRect(mHintF, radius, radius, mHintPaint);
+            mHintF.set(left, top, left + barW, top + barH);
+            mHintPaint.setColor(0xD9FFFFFF);
+            canvas.drawRoundRect(mHintF, radius, radius, mHintPaint);
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent ev) {
-            if (ev == null) {
+            if (ev == null || (mMode == MODE_PANEL_TOP && !mTopEdgeEnabled)) {
                 return false;
             }
             try {
@@ -393,13 +537,11 @@ public final class GestureNavigation {
                         mArmed = false;
                         mFired = false;
                         mHandler.removeCallbacks(mRecentsRunnable);
+                    } else if (mMode == MODE_PANEL_TOP) {
+                        mPanelDownRawX = ev.getRawX();
+                        mPanelDownRawY = ev.getRawY();
+                        mPanelFired = false;
                     } else {
-                if (mMode == MODE_PANEL_TOP) {
-                    mPanelDownRawX = ev.getRawX();
-                    mPanelDownRawY = ev.getRawY();
-                    mPanelFired = false;
-                    return true;
-                }
                         mBackPointerId = ev.getPointerId(0);
                         mBackDownRawX = ev.getRawX();
                         mBackDownRawY = ev.getRawY();

@@ -10,6 +10,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -17,6 +19,7 @@ import android.widget.FrameLayout;
 
 import com.android.systemui.Diag;
 import com.android.systemui.car.CarPackages;
+import com.android.systemui.ui.CarDeckSettings;
 
 import java.util.List;
 
@@ -32,9 +35,14 @@ import java.util.List;
  *
  * <p>CarDeck runs with {@code sharedUserId="android.uid.system"} and {@code BIND_APPWIDGET}, so it
  * can bind the provider silently with {@link AppWidgetManager#bindAppWidgetIdIfAllowed}. On
- * non-system test builds (AVD without system permission) or when Amap does not export an
- * {@code AppWidgetProvider} (e.g. factory S311 {@code AutoMap}), {@link #attach} returns
- * {@code false} cleanly so the caller stays on the AIDL Surface / placeholder path.
+ * non-system test builds (AVD without system permission) or when the installed navigation app does
+ * not export an {@code AppWidgetProvider} (e.g. factory S311 {@code AutoMap}, or a slimmed Amap
+ * build with the widget classes stripped), {@link #attach} returns {@code false} cleanly so the
+ * caller stays on the AIDL Surface / placeholder path.
+ *
+ * <p>Provider lookup is not hard-wired to Amap: candidates are tried in {@link #CANDIDATE_PACKAGES}
+ * order (Amap first, then Tencent 车机版 {@code com.tencent.wecarnavi}), so a slimmed Amap that
+ * cannot draw still shows the Tencent map instead of the placeholder.
  */
 final class NavAppWidgetHost {
 
@@ -46,11 +54,18 @@ final class NavAppWidgetHost {
 
     static final String PROVIDER_4X3 = "com.autonavi.autowidget.AutoWidgetProvider";
     static final String PROVIDER_2X3 = "com.autonavi.autowidget.AutoWidgetProviderTwoXThree";
+    /** 腾讯地图车机版的导航卡 provider，取原厂 WT_Launcher 默认工作区 appwidget 配置。 */
+    static final String PROVIDER_TENCENT_NAVI = "com.tencent.wecarnavi.appwidget.NaviAppWidget";
     static final String ACTION_START_BACKGROUND = "AUTONAVI_START_BACKGROUND";
     static final String ACTION_AMAP_APPWIDGET_UPDATE = "com.autonavi.amapauto.APPWIDGET_UPDATE";
 
+    /** Lookup order: 高德 first (the card is documented as 优先高德), Tencent as the fallback. */
+    private static final String[] CANDIDATE_PACKAGES = {
+            CarPackages.NAVI_AMAP, CarPackages.NAVI_TENCENT};
+
     private final Context mContext;
-    private AppWidgetManager mManager;
+    private final Handler mMain = new Handler(Looper.getMainLooper());
+    private Runnable mPendingRetry;
     private AppWidgetHost mHost;
     private AppWidgetHostView mHostView;
     private View mAttachedRoot;
@@ -58,16 +73,28 @@ final class NavAppWidgetHost {
     private int mAppWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID;
     private boolean mListening;
     private boolean mBackgroundKickSent;
+    /** Last size pushed to the provider; repeated identical pushes make Amap re-render the widget. */
+    private int mPushedW;
+    private int mPushedH;
 
     NavAppWidgetHost(Context context) {
         mContext = context;
     }
 
     /**
-     * Checks whether an Amap {@code AppWidgetProvider} (4x3 or 2x3) is installed and available via
-     * {@link AppWidgetManager}.
+     * Picks the best available navigation AppWidget: Amap's 4x3 → Amap's 2x3 → any Amap provider →
+     * any Tencent 车机版 provider. Returns {@code null} when no candidate exports one.
      */
-    static AppWidgetProviderInfo findAmapProvider(Context context) {
+    static AppWidgetProviderInfo findProvider(Context context) {
+        return findProvider(context, CarDeckSettings.getNavProvider(context));
+    }
+
+    /**
+     * Same as {@link #findProvider(Context)} but honours the provider preference picked on the
+     * settings page: {@code tencent} keeps only 腾讯车机版 candidates (the factory WT_Launcher
+     * nav card), {@code amap} keeps only 高德, {@code auto} keeps the 高德 → 腾讯 order.
+     */
+    static AppWidgetProviderInfo findProvider(Context context, String providerPref) {
         try {
             AppWidgetManager mgr = AppWidgetManager.getInstance(context);
             if (mgr == null) {
@@ -77,30 +104,74 @@ final class NavAppWidgetHost {
             if (providers == null || providers.isEmpty()) {
                 return null;
             }
-            AppWidgetProviderInfo fallback2x3 = null;
-            AppWidgetProviderInfo fallbackAny = null;
+            AppWidgetProviderInfo best = null;
+            int bestRank = -1;
             for (AppWidgetProviderInfo info : providers) {
                 if (info == null || info.provider == null) {
                     continue;
                 }
-                if (!CarPackages.NAVI_AMAP.equals(info.provider.getPackageName())) {
+                if (!acceptsPackage(providerPref, info.provider.getPackageName())) {
                     continue;
                 }
-                String cls = info.provider.getClassName();
-                if (PROVIDER_4X3.equals(cls)) {
-                    return info;
+                int rank = rankOf(info);
+                if (rank < 0) {
+                    continue;
                 }
-                if (PROVIDER_2X3.equals(cls)) {
-                    fallback2x3 = info;
-                } else if (fallbackAny == null) {
-                    fallbackAny = info;
+                if (rank > bestRank || (rank == bestRank && area(info) > area(best))) {
+                    bestRank = rank;
+                    best = info;
                 }
             }
-            return fallback2x3 != null ? fallback2x3 : fallbackAny;
+            return best;
         } catch (Throwable t) {
-            Log.w(TAG, "findAmapProvider failed: " + t);
+            Log.w(TAG, "findProvider failed: " + t);
             return null;
         }
+    }
+
+    /** Pure filter for {@link #findProvider(Context, String)} so the preference is unit-testable. */
+    static boolean acceptsPackage(String providerPref, String packageName) {
+        if (CarDeckSettings.NAV_PROVIDER_TENCENT.equals(providerPref)) {
+            return CarPackages.NAVI_TENCENT.equals(packageName);
+        }
+        if (CarDeckSettings.NAV_PROVIDER_AMAP.equals(providerPref)) {
+            return CarPackages.NAVI_AMAP.equals(packageName);
+        }
+        return true;
+    }
+
+    /**
+     * Rank inside {@link #CANDIDATE_PACKAGES}: Amap 4x3 = 20, Amap 2x3 = 19, other Amap = 18,
+     * Tencent = 9 (any class). Negative means "not a candidate".
+     */
+    private static int rankOf(AppWidgetProviderInfo info) {
+        return providerRank(info.provider.getPackageName(), info.provider.getClassName());
+    }
+
+    /** Pure ranking used by {@link #rankOf} so the Amap-before-Tencent order is unit-testable. */
+    static int providerRank(String packageName, String className) {
+        for (int i = 0; i < CANDIDATE_PACKAGES.length; i++) {
+            if (!CANDIDATE_PACKAGES[i].equals(packageName)) {
+                continue;
+            }
+            int base = (CANDIDATE_PACKAGES.length - i) * 10;
+            if (!CarPackages.NAVI_AMAP.equals(packageName)) {
+                // 腾讯车机版的导航卡就是 NaviAppWidget；同包其它 provider 仍然可用但排在它后面。
+                return PROVIDER_TENCENT_NAVI.equals(className) ? base : base - 1;
+            }
+            if (PROVIDER_4X3.equals(className)) {
+                return base;
+            }
+            if (PROVIDER_2X3.equals(className)) {
+                return base - 1;
+            }
+            return base - 2;
+        }
+        return -1;
+    }
+
+    private static long area(AppWidgetProviderInfo info) {
+        return info == null ? -1L : (long) info.minWidth * (long) info.minHeight;
     }
 
     /**
@@ -108,47 +179,64 @@ final class NavAppWidgetHost {
      * {@link AppWidgetHostView} into {@code container}. Returns {@code true} if the widget view is
      * attached and listening.
      */
-    boolean attach(ViewGroup container, int widthPx, int heightPx) {
-        if (mHostView != null && mAttachedRoot != null && mAttachedRoot.getParent() == container) {
-            ensureListening();
-            updateSize(widthPx, heightPx);
-            return true;
+    boolean attach(ViewGroup container, int widthPx, int heightPx, Runnable retry) {
+        return attach(container, widthPx, heightPx, retry, null);
+    }
+
+    /**
+     * @param providerPref amap / tencent 时按 NavSource 当前实际使用的后端取卡片；null 走设置页偏好。
+     */
+    boolean attach(ViewGroup container, int widthPx, int heightPx, Runnable retry,
+            String providerPref) {
+        if (mPendingRetry != null) {
+            return false;
         }
+        int widgetId = AppWidgetManager.INVALID_APPWIDGET_ID;
         try {
-            AppWidgetProviderInfo info = findAmapProvider(mContext);
+            AppWidgetProviderInfo info = providerPref == null
+                    ? findProvider(mContext) : findProvider(mContext, providerPref);
             if (info == null) {
+                detach(container);
                 Diag.data(mContext, "NAV.widget", "state=no_provider");
                 return false;
+            }
+            if (mHostView != null) {
+                if (info.provider.equals(mBoundProvider) && mAttachedRoot != null
+                        && mAttachedRoot.getParent() == container) {
+                    ensureListening();
+                    updateSize(widthPx, heightPx);
+                    return true;
+                }
+                detach(container);
             }
             AppWidgetManager mgr = AppWidgetManager.getInstance(mContext);
             if (mgr == null) {
                 return false;
             }
-            mManager = mgr;
             if (mHost == null) {
                 mHost = new AppWidgetHost(mContext.getApplicationContext(), HOST_ID);
             }
             ensureListening();
 
-            int widgetId = restoreBoundId(mgr, info.provider);
+            widgetId = restoreBoundId(mgr, info.provider);
             if (widgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
                 widgetId = mHost.allocateAppWidgetId();
                 boolean bound = bindSilently(mgr, widgetId, info.provider);
                 if (!bound) {
-                    mHost.deleteAppWidgetId(widgetId);
+                    discardBoundId(widgetId);
                     Diag.data(mContext, "NAV.widget", "state=bind_denied provider="
                             + info.provider.flattenToShortString());
                     Log.w(TAG, "bindAppWidgetIdIfAllowed refused for " + info.provider);
+                    scheduleRetry(retry);
                     return false;
                 }
-                persistBoundId(widgetId, info.provider);
             }
 
             mAppWidgetId = widgetId;
             mBoundProvider = info.provider;
             AppWidgetHostView view = mHost.createView(mContext, widgetId, info);
             if (view == null) {
-                return false;
+                throw new IllegalStateException("AppWidgetHost.createView returned null");
             }
             view.setAppWidget(widgetId, info);
             view.setPadding(0, 0, 0, 0);
@@ -170,8 +258,9 @@ final class NavAppWidgetHost {
             container.addView(mAttachedRoot, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
+            persistBoundId(widgetId, info.provider);
             updateSize(widthPx, heightPx);
-            nudgeAmapWidget(true);
+            nudgeProvider(true);
             Diag.data(mContext, "NAV.widget", "state=attached id=" + widgetId
                     + " provider=" + info.provider.flattenToShortString()
                     + " size=" + widthPx + "x" + heightPx
@@ -182,13 +271,58 @@ final class NavAppWidgetHost {
             Log.w(TAG, "attach AppWidget failed: " + t);
             Diag.data(mContext, "NAV.widget", "state=error detail=" + t.getClass().getSimpleName());
             detach(container);
+            if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                discardBoundId(widgetId);
+                scheduleRetry(retry);
+            }
             return false;
         }
+    }
+
+    boolean isRetryPending() {
+        return mPendingRetry != null;
+    }
+
+    private void scheduleRetry(Runnable retry) {
+        if (retry == null) {
+            return;
+        }
+        mPendingRetry = () -> {
+            mPendingRetry = null;
+            retry.run();
+        };
+        mMain.postDelayed(mPendingRetry, 1000L);
+    }
+
+    /**
+     * 高德 {@code AutoWidgetProvider} 每次收到 {@code onAppWidgetOptionsChanged} 都会重建截图管线并
+     * 引入数秒延迟；氢桌面同样不调用 {@code updateAppWidgetOptions}，仅依赖容器与客户端缩放。
+     */
+    static boolean shouldPushWidgetOptions(String packageName) {
+        return !CarPackages.NAVI_AMAP.equals(packageName);
+    }
+
+    /**
+     * 高德已挂出视图且 {@link AppWidgetHost} 保持监听时，会持续主动推送 RemoteViews；每次回桌面再发
+     * {@code APPWIDGET_UPDATE} 反而会打断高德刷新节奏。仅在非高德（如腾讯）或高德视图尚未填充时催一次。
+     */
+    static boolean shouldNudgeOnResume(String packageName, int childCount) {
+        if (!CarPackages.NAVI_AMAP.equals(packageName)) {
+            return true;
+        }
+        return childCount <= 0;
     }
 
     /** Updates the widget's size options when the host card finishes measuring/layout. */
     void updateSize(int widthPx, int heightPx) {
         if (mHostView == null || widthPx <= 0 || heightPx <= 0) {
+            return;
+        }
+        if (mBoundProvider != null && !shouldPushWidgetOptions(mBoundProvider.getPackageName())) {
+            return;
+        }
+        if (widthPx == mPushedW && heightPx == mPushedH) {
+            // Same card size as last push: avoid redundant IPC and provider re-render.
             return;
         }
         try {
@@ -203,23 +337,32 @@ final class NavAppWidgetHost {
             opts.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, hDp);
             if (Build.VERSION.SDK_INT >= 16) {
                 mHostView.updateAppWidgetOptions(opts);
+                mPushedW = widthPx;
+                mPushedH = heightPx;
             }
         } catch (Throwable t) {
             Log.w(TAG, "updateSize failed: " + t);
         }
     }
 
-    /** Called when Home returns to foreground: ensure listener is active and nudge widget update. */
+    /** Called when Home returns to foreground: ensure listener is active; avoid interrupting Amap. */
     void onResume() {
         if (mHostView == null) {
             return;
         }
         ensureListening();
-        nudgeAmapWidget(false);
+        if (mBoundProvider != null && shouldNudgeOnResume(
+                mBoundProvider.getPackageName(), mHostView.getChildCount())) {
+            nudgeProvider(false);
+        }
     }
 
     /** Stops listening and removes the hosted view; keeps the allocated id for reuse. */
     void detach(ViewGroup container) {
+        if (mPendingRetry != null) {
+            mMain.removeCallbacks(mPendingRetry);
+            mPendingRetry = null;
+        }
         stopListening();
         if (mAttachedRoot != null) {
             try {
@@ -234,6 +377,8 @@ final class NavAppWidgetHost {
             mAttachedRoot = null;
         }
         mHostView = null;
+        mPushedW = 0;
+        mPushedH = 0;
     }
 
     private float currentDensity() {
@@ -289,7 +434,8 @@ final class NavAppWidgetHost {
     }
 
     String describeProvider() {
-        return mBoundProvider == null ? "" : mBoundProvider.getShortClassName();
+        return mBoundProvider == null
+                ? "" : mBoundProvider.getPackageName() + "/" + mBoundProvider.getShortClassName();
     }
 
     private void ensureListening() {
@@ -340,14 +486,23 @@ final class NavAppWidgetHost {
                 return savedId;
             }
             // Stale or provider changed (e.g. Amap reinstalled): reclaim old id.
-            if (mHost != null) {
-                mHost.deleteAppWidgetId(savedId);
-            }
-            sp.edit().remove(KEY_WIDGET_ID).remove(KEY_PROVIDER_CLASS).apply();
+            discardBoundId(savedId);
         } catch (Throwable t) {
             Log.w(TAG, "restoreBoundId failed: " + t);
         }
         return AppWidgetManager.INVALID_APPWIDGET_ID;
+    }
+
+    private void discardBoundId(int widgetId) {
+        mAppWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID;
+        mBoundProvider = null;
+        try {
+            mHost.deleteAppWidgetId(widgetId);
+        } catch (Throwable t) {
+            Log.w(TAG, "deleteAppWidgetId failed for " + widgetId, t);
+        }
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .remove(KEY_WIDGET_ID).remove(KEY_PROVIDER_CLASS).apply();
     }
 
     private void persistBoundId(int widgetId, ComponentName provider) {
@@ -363,26 +518,32 @@ final class NavAppWidgetHost {
     }
 
     /**
-     * Nudges Amap v9's {@code AutoStartupReceiver} (once per host lifecycle) and sends an explicit
-     * widget update broadcast to the bound provider so it renders its layout immediately without
-     * waiting for the user to open Amap first.
+     * Nudges the bound provider so it renders immediately without waiting for the user to open the
+     * nav app. Amap v9 additionally needs its {@code AutoStartupReceiver} kick (once per host
+     * lifecycle) and listens on its own update action; every other provider gets the standard
+     * {@link AppWidgetManager#ACTION_APPWIDGET_UPDATE}.
      */
-    private void nudgeAmapWidget(boolean startBackground) {
+    private void nudgeProvider(boolean startBackground) {
         try {
-            if (startBackground && !mBackgroundKickSent) {
+            if (mBoundProvider == null) {
+                return;
+            }
+            boolean amap = CarPackages.NAVI_AMAP.equals(mBoundProvider.getPackageName());
+            if (startBackground && !mBackgroundKickSent && amap) {
                 mBackgroundKickSent = true;
                 Intent bg = new Intent(ACTION_START_BACKGROUND);
                 bg.setPackage(CarPackages.NAVI_AMAP);
                 mContext.sendBroadcast(bg);
             }
-            if (mBoundProvider != null && mAppWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                Intent update = new Intent(ACTION_AMAP_APPWIDGET_UPDATE);
+            if (mAppWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                Intent update = new Intent(amap
+                        ? ACTION_AMAP_APPWIDGET_UPDATE : AppWidgetManager.ACTION_APPWIDGET_UPDATE);
                 update.setComponent(mBoundProvider);
                 update.putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, new int[]{mAppWidgetId});
                 mContext.sendBroadcast(update);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "nudgeAmapWidget failed: " + t);
+            Log.w(TAG, "nudgeProvider failed: " + t);
         }
     }
 }

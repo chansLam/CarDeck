@@ -19,6 +19,16 @@ public final class CarDeckActions {
     public static final String ACTION_SYSTEMUI_READY =
             "com.android.systemui.cardeck.action.SYSTEMUI_READY";
 
+    /** Sent when {@code cardeck_media_app} changed so the desktop media card re-binds at once. */
+    public static final String ACTION_MEDIA_APP_CHANGED =
+            "com.android.systemui.cardeck.action.MEDIA_APP_CHANGED";
+    /** Package carried by {@link #ACTION_MEDIA_APP_CHANGED}; empty means "follow the system". */
+    public static final String EXTRA_MEDIA_APP = "mediaApp";
+
+    /** Sent when the nav card source / provider preference changed so the card re-routes at once. */
+    public static final String ACTION_NAV_SOURCE_CHANGED =
+            "com.android.systemui.cardeck.action.NAV_SOURCE_CHANGED";
+
     private CarDeckActions() {
     }
 }

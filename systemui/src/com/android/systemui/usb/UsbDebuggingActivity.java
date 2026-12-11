@@ -16,11 +16,13 @@ import android.util.Log;
 public class UsbDebuggingActivity extends Activity {
     private static final String TAG = "CarDeck.UsbDebugging";
 
+    private AlertDialog mDialog;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         final String key = getIntent().getStringExtra("key");
-        new AlertDialog.Builder(this)
+        mDialog = new AlertDialog.Builder(this)
                 .setTitle("允许 USB 调试？")
                 .setMessage("这台计算机的 ADB 密钥指纹：\n" + (key != null ? key : "unknown"))
                 .setPositiveButton("允许", new DialogInterface.OnClickListener() {
@@ -37,7 +39,38 @@ public class UsbDebuggingActivity extends Activity {
                     }
                 })
                 .setCancelable(false)
-                .show();
+                .create();
+        mDialog.setOnCancelListener(new DialogInterface.OnCancelListener() {
+            @Override
+            public void onCancel(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                if (!isFinishing()) {
+                    finish();
+                }
+            }
+        });
+        mDialog.show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
+        }
+        super.onDestroy();
     }
 
     private void allowUsbDebugging(boolean alwaysAllow, String key) {

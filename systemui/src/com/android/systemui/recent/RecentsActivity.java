@@ -106,8 +106,12 @@ public class RecentsActivity extends Activity {
     private final List<Bitmap> mOwnedThumbs = new ArrayList<Bitmap>();
     private List<ActivityManager.RecentTaskInfo> mLastLoadedTasks =
             new ArrayList<ActivityManager.RecentTaskInfo>();
-    private boolean mDestroyed;
+    private volatile boolean mDestroyed;
+    private int mLastAppliedThemeKey = Integer.MIN_VALUE;
 
+    private static final int MAX_THUMB_DECODE_W = 720;
+    private static final int MAX_THUMB_DECODE_H = 270;
+    private static final Object REFLECT_LOCK = new Object();
     private static volatile Method sRemoveTask2;
     private static volatile Method sRemoveTask1;
     private static volatile boolean sRemoveTaskResolved;
@@ -117,6 +121,8 @@ public class RecentsActivity extends Activity {
     private static volatile Method sGetTaskThumbnail;
     private static volatile Field sMainThumbnailField;
     private static volatile boolean sThumbMethodsResolved;
+    private static volatile Field sPersistentIdField;
+    private static volatile boolean sPersistentIdResolved;
 
     private static final class TaskCardData {
         final ActivityManager.RecentTaskInfo info;
@@ -139,7 +145,6 @@ public class RecentsActivity extends Activity {
         // Frosted like the desktop cards: the switcher hangs on the shared blurred-wallpaper
         // slice (the same blur cache the launcher cards use) plus a 35% cockpit scrim.
         mRoot = buildContent();
-        mRoot.setBackground(Frost.scrim(this));
         setContentView(mRoot);
         applyThemeUi();
         refresh(false);
@@ -182,6 +187,11 @@ public class RecentsActivity extends Activity {
 
     private void applyThemeUi() {
         CarDeckTheme.Palette p = CarDeckTheme.current(this);
+        int themeKey = (p.themeId << 2) | (p.night ? 1 : 0);
+        if (themeKey == mLastAppliedThemeKey) {
+            return;
+        }
+        mLastAppliedThemeKey = themeKey;
         if (mRoot != null) {
             mRoot.setBackground(Frost.scrim(this));
             Frost.applyTheme(mRoot, p);
@@ -446,6 +456,7 @@ public class RecentsActivity extends Activity {
         RoundThumbView thumb = new RoundThumbView(this, STAGE_RADIUS, palette);
         thumb.setBitmap(data.thumbnail);
         thumb.setFallbackIcon(data.icon);
+        card.setThumb(thumb, data.thumbnail);
         FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(
                 mCardW, mThumbH, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         thumbLp.topMargin = STAGE_ICON_PX + 12;
@@ -517,6 +528,13 @@ public class RecentsActivity extends Activity {
         }
         // Remove the card immediately from the strip so UI feedback is instant (< 1 s).
         mStrip.removeView(card);
+        Bitmap cardThumb = card.detachThumb();
+        if (cardThumb != null) {
+            mOwnedThumbs.remove(cardThumb);
+            if (!cardThumb.isRecycled()) {
+                cardThumb.recycle();
+            }
+        }
         mLastLoadedTasks.remove(info);
         int remaining = mStrip.getChildCount();
         layoutStrip(remaining);
@@ -553,7 +571,7 @@ public class RecentsActivity extends Activity {
 
     private void killTaskAndProcess(ActivityManager.RecentTaskInfo info) {
         if (info == null) return;
-        removeTaskById(info.persistentId);
+        removeTaskById(taskId(info));
         ComponentName comp = info.baseIntent != null ? info.baseIntent.getComponent() : null;
         if (comp == null) return;
         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -576,8 +594,17 @@ public class RecentsActivity extends Activity {
         }
         try {
             if (!sForceStopResolved) {
-                sForceStopResolved = true;
-                sForceStop = ActivityManager.class.getMethod("forceStopPackage", String.class);
+                synchronized (REFLECT_LOCK) {
+                    if (!sForceStopResolved) {
+                        Method resolved = null;
+                        try {
+                            resolved = ActivityManager.class.getMethod("forceStopPackage", String.class);
+                        } catch (Throwable ignored) {
+                        }
+                        sForceStop = resolved;
+                        sForceStopResolved = true;
+                    }
+                }
             }
             if (sForceStop != null) {
                 sForceStop.invoke(am, pkg);
@@ -639,21 +666,62 @@ public class RecentsActivity extends Activity {
         return -1;
     }
 
+    /**
+     * Running-task id on API 19. {@code persistentId} is only read by reflection because the
+     * field does not exist on this head unit and a direct access throws {@code NoSuchFieldError}.
+     */
+    private static int taskId(ActivityManager.RecentTaskInfo info) {
+        if (info == null) {
+            return -1;
+        }
+        if (info.id >= 0) {
+            return info.id;
+        }
+        if (!sPersistentIdResolved) {
+            synchronized (REFLECT_LOCK) {
+                if (!sPersistentIdResolved) {
+                    Field resolved = null;
+                    try {
+                        resolved = ActivityManager.RecentTaskInfo.class.getField("persistentId");
+                    } catch (Throwable ignored) {
+                    }
+                    sPersistentIdField = resolved;
+                    sPersistentIdResolved = true;
+                }
+            }
+        }
+        Field field = sPersistentIdField;
+        if (field == null) {
+            return info.id;
+        }
+        try {
+            return field.getInt(info);
+        } catch (Throwable ignored) {
+            return info.id;
+        }
+    }
+
     /** {@code ActivityManager#removeTask} is {@code @hide} on API 19, so it goes through reflection. */
     private void removeTaskById(int taskId) {
         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
         if (!sRemoveTaskResolved) {
-            sRemoveTaskResolved = true;
-            try {
-                sRemoveTask2 = ActivityManager.class.getMethod("removeTask", int.class, int.class);
-            } catch (Throwable ignored) {
-                sRemoveTask2 = null;
-            }
-            if (sRemoveTask2 == null) {
-                try {
-                    sRemoveTask1 = ActivityManager.class.getMethod("removeTask", int.class);
-                } catch (Throwable ignored) {
-                    sRemoveTask1 = null;
+            synchronized (REFLECT_LOCK) {
+                if (!sRemoveTaskResolved) {
+                    Method m2 = null;
+                    Method m1 = null;
+                    try {
+                        m2 = ActivityManager.class.getMethod("removeTask", int.class, int.class);
+                    } catch (Throwable ignored) {
+                    }
+                    if (m2 == null) {
+                        try {
+                            m1 = ActivityManager.class.getMethod("removeTask", int.class);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    sRemoveTask2 = m2;
+                    sRemoveTask1 = m1;
+                    sRemoveTaskResolved = true;
                 }
             }
         }
@@ -751,7 +819,11 @@ public class RecentsActivity extends Activity {
                 || cls.contains(".carplay."));
     }
 
-    /** Downsamples task snapshot to card size in RGB_565 (~170KB vs ~5MB full-screen ARGB_8888). */
+    /**
+     * Downsamples task snapshot to at most {@value #MAX_THUMB_DECODE_W}x{@value #MAX_THUMB_DECODE_H}
+     * in RGB_565 (never upscaling smaller thumbnails; {@link RoundThumbView} scales via
+     * {@link BitmapShader} matrix).
+     */
     private static Bitmap downsampleThumbRgb565(Bitmap raw, int targetW, int targetH) {
         if (raw == null || raw.isRecycled()) {
             return null;
@@ -761,20 +833,27 @@ public class RecentsActivity extends Activity {
         if (rw <= 0 || rh <= 0 || targetW <= 0 || targetH <= 0) {
             return raw;
         }
-        if (rw <= targetW && rh <= targetH && raw.getConfig() == Bitmap.Config.RGB_565) {
+        int capW = Math.min(targetW, MAX_THUMB_DECODE_W);
+        int capH = Math.min(targetH, MAX_THUMB_DECODE_H);
+        float downScale = Math.min(capW / (float) rw, capH / (float) rh);
+        int outW;
+        int outH;
+        if (downScale < 1f) {
+            outW = Math.max(1, Math.round(rw * downScale));
+            outH = Math.max(1, Math.round(rh * downScale));
+        } else {
+            outW = rw;
+            outH = rh;
+        }
+        if (rw == outW && rh == outH && raw.getConfig() == Bitmap.Config.RGB_565) {
             return raw;
         }
         try {
-            Bitmap dst = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565);
+            Bitmap dst = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565);
             Canvas c = new Canvas(dst);
-            float scale = Math.max(targetW / (float) rw, targetH / (float) rh);
-            int srcW = Math.max(1, (int) (targetW / scale));
-            int srcH = Math.max(1, (int) (targetH / scale));
-            int left = Math.max(0, (rw - srcW) / 2);
-            int top = Math.max(0, (rh - srcH) / 2);
             Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
-            c.drawBitmap(raw, new Rect(left, top, left + srcW, top + srcH),
-                    new Rect(0, 0, targetW, targetH), p);
+            c.drawBitmap(raw, new Rect(0, 0, rw, rh),
+                    new Rect(0, 0, outW, outH), p);
             raw.recycle();
             return dst;
         } catch (Throwable t) {
@@ -786,23 +865,30 @@ public class RecentsActivity extends Activity {
         if (sThumbMethodsResolved) {
             return;
         }
-        sThumbMethodsResolved = true;
-        try {
-            sGetTaskTopThumbnail = ActivityManager.class.getMethod("getTaskTopThumbnail", int.class);
-        } catch (Throwable ignored) {
-            sGetTaskTopThumbnail = null;
-        }
-        try {
-            sGetTaskThumbnail = ActivityManager.class.getMethod("getTaskThumbnail", int.class);
-        } catch (Throwable ignored) {
-            sGetTaskThumbnail = null;
+        synchronized (REFLECT_LOCK) {
+            if (sThumbMethodsResolved) {
+                return;
+            }
+            Method topThumb = null;
+            Method thumb = null;
+            try {
+                topThumb = ActivityManager.class.getMethod("getTaskTopThumbnail", int.class);
+            } catch (Throwable ignored) {
+            }
+            try {
+                thumb = ActivityManager.class.getMethod("getTaskThumbnail", int.class);
+            } catch (Throwable ignored) {
+            }
+            sGetTaskTopThumbnail = topThumb;
+            sGetTaskThumbnail = thumb;
+            sThumbMethodsResolved = true;
         }
     }
 
     /** Hidden API also used by the factory: {@code ActivityManager#getTaskTopThumbnail(int)}. */
     private Bitmap loadThumbnail(ActivityManager.RecentTaskInfo info) {
         ensureThumbMethodsResolved();
-        Bitmap bitmap = invokeTopThumbnail(info.persistentId);
+        Bitmap bitmap = invokeTopThumbnail(taskId(info));
         if (bitmap == null) {
             bitmap = invokeTopThumbnail(info.id);
         }
@@ -850,10 +936,11 @@ public class RecentsActivity extends Activity {
     private void bringForward(ActivityManager.RecentTaskInfo info) {
         try {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            Log.d(TAG, "bringForward id=" + info.id + " persistentId=" + info.persistentId
+            int taskId = taskId(info);
+            Log.d(TAG, "bringForward id=" + info.id + " taskId=" + taskId
                     + " pkg=" + info.baseIntent.getComponent().getPackageName());
-            am.moveTaskToFront(info.persistentId, ActivityManager.MOVE_TASK_WITH_HOME);
-            Log.d(TAG, "moveTaskToFront ok for " + info.persistentId);
+            am.moveTaskToFront(taskId, ActivityManager.MOVE_TASK_WITH_HOME);
+            Log.d(TAG, "moveTaskToFront ok for " + taskId);
         } catch (Throwable t) {
             Log.w(TAG, "moveTaskToFront failed: " + t);
         }
@@ -873,10 +960,26 @@ public class RecentsActivity extends Activity {
     private static final class RecentsCardView extends FrameLayout {
         private boolean mFront;
         private boolean mLeaving;
+        private RoundThumbView mThumbView;
+        private Bitmap mThumbBitmap;
 
         RecentsCardView(Context context, int radius, CarDeckTheme.Palette palette) {
             super(context);
             setBackgroundColor(0);
+        }
+
+        void setThumb(RoundThumbView view, Bitmap bitmap) {
+            mThumbView = view;
+            mThumbBitmap = bitmap;
+        }
+
+        Bitmap detachThumb() {
+            if (mThumbView != null) {
+                mThumbView.setBitmap(null);
+            }
+            Bitmap b = mThumbBitmap;
+            mThumbBitmap = null;
+            return b;
         }
 
         /** Marks the task that is in front right now. */

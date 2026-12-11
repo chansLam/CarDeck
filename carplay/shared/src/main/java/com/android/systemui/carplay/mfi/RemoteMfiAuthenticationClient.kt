@@ -168,7 +168,7 @@ class RemoteMfiAuthenticationClient(
         val leafLength = readU32(encoded, 0)
         val intermediateLength = readU32(encoded, 4)
         if (leafLength <= 0 || intermediateLength <= 0 ||
-            BAA_PACKAGE_HEADER_BYTES + leafLength + intermediateLength != encoded.size) {
+            BAA_PACKAGE_HEADER_BYTES.toLong() + leafLength.toLong() + intermediateLength.toLong() != encoded.size.toLong()) {
             throw MfiInvalidDataException("BAA certificate package has invalid lengths")
         }
         val leafEnd = BAA_PACKAGE_HEADER_BYTES + leafLength

@@ -27,6 +27,7 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -178,31 +179,9 @@ public class SystemUIServiceRailVisibilityTest {
         Settings.System.putInt(context.getContentResolver(), "cardeck_gesture_nav", 1);
         Settings.System.putInt(context.getContentResolver(), "cardeck_home_foreground", 0);
         controller.startCommand(0, 1);
-
-        com.android.systemui.gesture.GestureNavigation nav = service.getGestureNavigationForTest();
-        assertTrue("GestureNavigation must be attached on SystemUIService start",
-                nav != null && nav.isAttached());
-        assertTrue("Left-edge back strip must be attached", nav.isLeftStripAttached());
-        assertFalse("Right-edge back strip must NOT exist to avoid false triggers", nav.hasRightStrip());
-        assertTrue("Left-edge grab width must be tuned in 24..40px for 1920px screen",
-                nav.getLeftEdgeWidthPx() >= 24 && nav.getLeftEdgeWidthPx() <= 40);
+        assertNull("Gesture strips belong to the launcher, not SystemUI",
+                service.getGestureNavigationForTest());
         assertNoNavigationBarWindowAdded(wm);
-
-        // Verify left-edge strip window title exists and no right-edge back window exists.
-        boolean sawLeft = false;
-        for (WindowManager.LayoutParams lp : wm.addedParams) {
-            String title = lp.getTitle() == null ? "" : lp.getTitle().toString();
-            assertFalse("Legacy right-edge back strip must never be added",
-                    "CarDeck.GestureBack".equals(title));
-            if ("CarDeck.GestureBackLeft".equals(title)) {
-                sawLeft = true;
-                assertEquals(nav.getLeftEdgeWidthPx(), lp.width);
-                assertTrue("Strip must use TYPE_SYSTEM_ERROR or TYPE_SYSTEM_ALERT (not nav bar panel)",
-                        lp.type == WindowTypes.TYPE_SYSTEM_ERROR
-                                || lp.type == WindowTypes.TYPE_SYSTEM_ALERT);
-            }
-        }
-        assertTrue("CarDeck.GestureBackLeft window must be added", sawLeft);
 
         // Verify synthetic inward swipe on left strip invokes onGestureBack() via raw coordinates.
         final int[] backHits = new int[] { 0 };
@@ -212,10 +191,32 @@ public class SystemUIServiceRailVisibilityTest {
                             @Override public void onGestureHome() {}
                             @Override public void onGestureBack() { backHits[0]++; }
                             @Override public void onGestureRecents() {}
-                        @Override public void onGesturePanel() {}
+                            @Override public void onGesturePanel() {}
                         });
         directNav.attach();
         directNav.setLeftEdgeEnabled(true);
+        assertTrue("GestureNavigation must attach from the launcher module", directNav.isAttached());
+        assertTrue("Left-edge back strip must be attached", directNav.isLeftStripAttached());
+        assertFalse("Right-edge back strip must NOT exist to avoid false triggers",
+                directNav.hasRightStrip());
+        assertTrue("Left-edge grab width must be tuned in 24..40px for 1920px screen",
+                directNav.getLeftEdgeWidthPx() >= 24 && directNav.getLeftEdgeWidthPx() <= 40);
+
+        boolean sawLeft = false;
+        for (WindowManager.LayoutParams lp : wm.addedParams) {
+            String title = lp.getTitle() == null ? "" : lp.getTitle().toString();
+            assertFalse("Legacy right-edge back strip must never be added",
+                    "CarDeck.GestureBack".equals(title));
+            if ("CarDeck.GestureBackLeft".equals(title)) {
+                sawLeft = true;
+                assertEquals(directNav.getLeftEdgeWidthPx(), lp.width);
+                assertTrue("Strip must use TYPE_SYSTEM_ERROR or TYPE_SYSTEM_ALERT (not nav bar panel)",
+                        lp.type == WindowTypes.TYPE_SYSTEM_ERROR
+                                || lp.type == WindowTypes.TYPE_SYSTEM_ALERT);
+            }
+        }
+        assertTrue("CarDeck.GestureBackLeft window must be added", sawLeft);
+
         View leftStrip = directNav.getLeftStripViewForTest();
         assertTrue(leftStrip != null);
 

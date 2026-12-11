@@ -73,6 +73,33 @@ class DiagnosticDownloadServerTest {
         assertEquals("192.168.43.1", picked!!.hostAddress)
     }
 
+    @Test fun uses128BitTokenAndClosesAfterInvalidProbeCap() {
+        val server = requireNotNull(DiagnosticDownloadServer.start("secret".toByteArray(), "report.txt", "127.0.0.1"))
+        try {
+            val token = server.url.substringAfterLast("/d/")
+            assertEquals("Expected 128-bit (32 hex char) token", 32, token.length)
+            assertTrue(token.all { it in '0'..'9' || it in 'a'..'f' })
+
+            val boundSocket = DiagnosticDownloadServer::class.java.getDeclaredField("socket")
+                .apply { isAccessible = true }.get(server) as java.net.ServerSocket
+            assertEquals("127.0.0.1", boundSocket.inetAddress.hostAddress)
+
+            repeat(DiagnosticDownloadServer.MAX_INVALID_TOKEN_PROBES) {
+                val res = http(server.url.substringBeforeLast("/") + "/wrong$it")
+                assertEquals(404, res.first)
+            }
+            waitUntil { boundSocket.isClosed }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test fun readHeadStopsAtCrLfCrLfEvenAfterExtraCr() {
+        val raw = "GET /d/tok HTTP/1.1\r\nX-A: 1\r\r\n\r\nTRAILING_BODY"
+        val head = readHead(raw.byteInputStream(Charsets.ISO_8859_1))
+        assertEquals("GET /d/tok HTTP/1.1\r\nX-A: 1\r\r\n\r\n", head)
+    }
+
     private fun http(url: String): Triple<Int, ByteArray, String> {
         var last: IOException? = null
         repeat(10) {

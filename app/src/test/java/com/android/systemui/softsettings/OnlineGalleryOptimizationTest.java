@@ -170,6 +170,36 @@ public class OnlineGalleryOptimizationTest {
         assertEquals(8 * 1024 * 1024, OnlineGallery.MEM_LRU_BYTES);
     }
 
+    @Test
+    public void updateManifestEnforcesHttpsAndParsesOptionalSha256() {
+        String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        // Reject cleartext http:// update URLs
+        org.junit.Assert.assertNull(OnlineGallery.parseUpdateJson(
+                "{\"version\":\"1.0.0\",\"url\":\"http://evil.example/app.apk\",\"size\":100}"));
+        // Reject malformed sha256
+        org.junit.Assert.assertNull(OnlineGallery.parseUpdateJson(
+                "{\"version\":\"1.0.0\",\"url\":\"https://ok.example/app.apk\",\"sha256\":\"short\"}"));
+        // Accept https:// with valid sha256
+        OnlineGallery.UpdateInfo ok = OnlineGallery.parseUpdateJson(
+                "{\"version\":\"1.0.0\",\"url\":\"https://ok.example/app.apk\",\"size\":100,\"sha256\":\""
+                        + sha.toUpperCase() + "\"}");
+        assertNotNull(ok);
+        assertEquals(sha, ok.sha256);
+
+        // GitHub release rejects http:// asset URL and parses digest:"sha256:..."
+        String httpRelease = "{\"tag_name\":\"v2.0.0\",\"assets\":[{\"name\":\"CarDeck-v2.0.0-full-release.apk\","
+                + "\"browser_download_url\":\"http://example.com/a.apk\",\"size\":10}]}";
+        org.junit.Assert.assertNull(OnlineGallery.parseGithubRelease(httpRelease, "1.0.0", "full"));
+
+        String httpsRelease = "{\"tag_name\":\"v2.0.0\",\"body\":\"notes\",\"assets\":[{"
+                + "\"name\":\"CarDeck-v2.0.0-full-release.apk\","
+                + "\"browser_download_url\":\"https://example.com/a.apk\","
+                + "\"digest\":\"sha256:" + sha + "\",\"size\":10}]}";
+        OnlineGallery.UpdateInfo gh = OnlineGallery.parseGithubRelease(httpsRelease, "1.0.0", "full");
+        assertNotNull(gh);
+        assertEquals(sha, gh.sha256);
+    }
+
     private static byte[] createSamplePngBytes(int w, int h) {
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
         ByteArrayOutputStream out = new ByteArrayOutputStream();

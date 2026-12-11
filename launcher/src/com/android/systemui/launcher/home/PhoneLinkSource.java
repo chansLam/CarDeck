@@ -314,6 +314,10 @@ public final class PhoneLinkSource {
         mMain.removeCallbacks(mSimScanEnd);
         if (mStartCount == 0) {
             mMain.removeCallbacks(mDeferredCarPlayQuery);
+            mMain.removeCallbacks(mBondTimeout);
+            unregisterBondReceiver();
+            mPending = null;
+            mPendingAutoCarPlay = true;
         }
         mScanRounds = MAX_SCAN_ROUNDS;
         mSimScanUntil = 0;
@@ -338,7 +342,7 @@ public final class PhoneLinkSource {
             mUsbKnown = false;
             mBtLinkedKnown = false;
         }
-        if (mStartCount == 0 && mPending == null && mWorkerThread != null) {
+        if (mStartCount == 0 && mWorkerThread != null) {
             mWorkerThread.quit();
             mWorkerThread = null;
             mWorker = null;
@@ -737,7 +741,7 @@ public final class PhoneLinkSource {
                         } else {
                             name = name.trim();
                         }
-                        boolean connected = mConnected.contains(addr) || isAclConnected(d);
+                        boolean connected = isTrackedConnected(addr) || isAclConnected(d);
                         candidates.add(new Device(name, addr, true, connected));
                     }
                     String savedAddr = readSavedAddress();
@@ -859,7 +863,7 @@ public final class PhoneLinkSource {
                         name = addr;
                     }
                     merged.put(addr, new Device(name, addr, true,
-                            mConnected.contains(addr) || isAclConnected(d)));
+                            isTrackedConnected(addr) || isAclConnected(d)));
                 }
             }
         } catch (Throwable t) {
@@ -880,7 +884,7 @@ public final class PhoneLinkSource {
             if (name == null || name.length() == 0) {
                 name = addr;
             }
-            merged.put(addr, new Device(name, addr, bonded, mConnected.contains(addr)));
+            merged.put(addr, new Device(name, addr, bonded, isTrackedConnected(addr)));
         }
         return new ArrayList<Device>(merged.values());
     }
@@ -1066,16 +1070,32 @@ public final class PhoneLinkSource {
             });
             return;
         }
-        // 先挂接收器 + 超时（主线程），再发起配对，避免漏掉快速完成的广播。
+        // 先在主线程挂好接收器与超时，确认注册完成后再回工作线程发起 createBond，避免漏掉快速完成的广播。
         mMain.post(new Runnable() {
             @Override
             public void run() {
-                if (mPending == device) {
-                    registerBondReceiver(device.address);
-                    mMain.postDelayed(mBondTimeout, BOND_TIMEOUT_MS);
+                if (mPending != device || mStartCount <= 0) {
+                    return;
+                }
+                registerBondReceiver(device.address);
+                mMain.removeCallbacks(mBondTimeout);
+                mMain.postDelayed(mBondTimeout, BOND_TIMEOUT_MS);
+                Handler w = mWorker;
+                if (w != null) {
+                    w.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            startBondOnWorker(remote, device);
+                        }
+                    });
+                } else {
+                    finishBond(false);
                 }
             }
         });
+    }
+
+    private void startBondOnWorker(BluetoothDevice remote, final Device device) {
         boolean started;
         try {
             // 隐藏 API：1 = TRANSPORT_BREDR（经典配对）；公开 createBond() 可能只配 LE。
@@ -1240,10 +1260,12 @@ public final class PhoneLinkSource {
             BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             String addr = d == null ? null : upper(d.getAddress());
             if (addr != null) {
-                if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
-                    mConnected.add(addr);
-                } else {
-                    mConnected.remove(addr);
+                synchronized (mConnected) {
+                    if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                        mConnected.add(addr);
+                    } else {
+                        mConnected.remove(addr);
+                    }
                 }
             }
             refresh();
@@ -1253,7 +1275,9 @@ public final class PhoneLinkSource {
                 int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 if (state == BluetoothAdapter.STATE_OFF) {
                     mScanning = false;
-                    mConnected.clear();
+                    synchronized (mConnected) {
+                        mConnected.clear();
+                    }
                 }
             }
             refresh();
@@ -1384,6 +1408,12 @@ public final class PhoneLinkSource {
     private void notifyResult(boolean ok, String message) {
         for (Listener l : snapshotListeners()) {
             l.onConnectResult(ok, message);
+        }
+    }
+
+    private boolean isTrackedConnected(String addr) {
+        synchronized (mConnected) {
+            return mConnected.contains(addr);
         }
     }
 

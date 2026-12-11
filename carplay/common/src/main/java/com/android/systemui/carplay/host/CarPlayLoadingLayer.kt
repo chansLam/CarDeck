@@ -14,7 +14,6 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
-import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -60,9 +59,6 @@ internal class CarPlayLoadingLayer(context: Context) : FrameLayout(context) {
             setTextColor(tokens.textPrimary)
             textSize = 24f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            if (Build.VERSION.SDK_INT >= 21) {
-                letterSpacing = 0.02f
-            }
             gravity = Gravity.CENTER
             text = "CarPlay"
             visibility = View.GONE

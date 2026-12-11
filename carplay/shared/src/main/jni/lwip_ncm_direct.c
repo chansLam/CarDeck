@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -65,31 +66,6 @@ static void init_direct_lwip_once(void) { lwip_init(); }
 static pthread_mutex_t direct_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *direct_live_contexts[MAX_LIVE_CONTEXTS];
 
-static void register_direct_ctx(void *ctx) {
-    pthread_mutex_lock(&direct_live_lock);
-    for (int i = 0; i < MAX_LIVE_CONTEXTS; i++) {
-        if (direct_live_contexts[i] == NULL) {
-            direct_live_contexts[i] = ctx;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&direct_live_lock);
-}
-
-static int unregister_direct_ctx(void *ctx) {
-    int found = 0;
-    pthread_mutex_lock(&direct_live_lock);
-    for (int i = 0; i < MAX_LIVE_CONTEXTS; i++) {
-        if (direct_live_contexts[i] == ctx) {
-            direct_live_contexts[i] = NULL;
-            found = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&direct_live_lock);
-    return found;
-}
-
 typedef struct {
     int active;
     struct tcp_pcb *lwip_pcb;
@@ -141,6 +117,7 @@ typedef struct {
     atomic_uint rx_write_pos; /* monotonically increasing modulo 2^32 */
     atomic_uint rx_read_pos;
     atomic_uint pending_recved;
+    atomic_uint stream_gen;
     atomic_int connected;
     atomic_int peer_eof;
     atomic_int closed;
@@ -197,6 +174,11 @@ typedef struct {
     pthread_mutex_t exit_mu;
     pthread_cond_t exit_cv;
 
+    /* Guarded by direct_live_lock: prevents nativeDestroy from freeing ctx while JNI calls run. */
+    int active_calls;
+    int destroying;
+    pthread_cond_t destroy_cv;
+
     uint32_t stats_rx_frames;
     uint32_t stats_rx_bytes;
     uint32_t stats_rx_drops;
@@ -208,6 +190,67 @@ typedef struct {
     uint32_t stats_direct_overflow;
     uint32_t stats_loopback_accepted;
 } DirectLwipContext;
+
+static int register_direct_ctx(DirectLwipContext *ctx) {
+    int registered = 0;
+    pthread_mutex_lock(&direct_live_lock);
+    for (int i = 0; i < MAX_LIVE_CONTEXTS; i++) {
+        if (direct_live_contexts[i] == NULL) {
+            direct_live_contexts[i] = ctx;
+            registered = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&direct_live_lock);
+    return registered;
+}
+
+static DirectLwipContext *acquire_direct_ctx(jlong handle) {
+    DirectLwipContext *candidate = (DirectLwipContext *)(intptr_t)handle;
+    if (candidate == NULL) return NULL;
+    DirectLwipContext *found = NULL;
+    pthread_mutex_lock(&direct_live_lock);
+    for (int i = 0; i < MAX_LIVE_CONTEXTS; i++) {
+        if (direct_live_contexts[i] == candidate) {
+            if (!candidate->destroying) {
+                candidate->active_calls++;
+                found = candidate;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&direct_live_lock);
+    return found;
+}
+
+static void release_direct_ctx(DirectLwipContext *ctx) {
+    if (ctx == NULL) return;
+    pthread_mutex_lock(&direct_live_lock);
+    ctx->active_calls--;
+    if (ctx->destroying && ctx->active_calls == 0) {
+        pthread_cond_broadcast(&ctx->destroy_cv);
+    }
+    pthread_mutex_unlock(&direct_live_lock);
+}
+
+static DirectLwipContext *begin_destroy_direct_ctx(jlong handle) {
+    DirectLwipContext *candidate = (DirectLwipContext *)(intptr_t)handle;
+    if (candidate == NULL) return NULL;
+    DirectLwipContext *found = NULL;
+    pthread_mutex_lock(&direct_live_lock);
+    for (int i = 0; i < MAX_LIVE_CONTEXTS; i++) {
+        if (direct_live_contexts[i] == candidate) {
+            if (!candidate->destroying) {
+                candidate->destroying = 1;
+                direct_live_contexts[i] = NULL;
+                found = candidate;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&direct_live_lock);
+    return found;
+}
 
 static void release_direct_tx_frame(DirectTxFrame *frame) {
     if (frame->data != NULL && frame->data != frame->inline_buf) free(frame->data);
@@ -710,16 +753,22 @@ static err_t direct_tcp_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
             detach_direct_stream_pcb_locked(ctx, direct, 1);
         }
         direct->lwip_pcb = newpcb;
+        pthread_mutex_lock(&direct->rx_mu);
+        atomic_fetch_add(&direct->stream_gen, 1);
+        atomic_store_explicit(&direct->rx_write_pos, 0, memory_order_release);
+        atomic_store_explicit(&direct->rx_read_pos, 0, memory_order_release);
+        atomic_store(&direct->pending_recved, 0);
         atomic_store(&direct->peer_eof, 0);
         atomic_store(&direct->connected, 1);
         atomic_store(&direct->backpressure_active, 0);
+        pthread_cond_broadcast(&direct->rx_cv);
+        pthread_mutex_unlock(&direct->rx_mu);
         ctx->stats_direct_accepted++;
 
         tcp_arg(newpcb, direct);
         tcp_recv(newpcb, direct_tcp_stream_recv);
         tcp_err(newpcb, direct_tcp_stream_err);
         tcp_poll(newpcb, direct_tcp_stream_poll, 2);
-        direct_stream_signal_rx(direct);
         LOGI("lwIP direct accepted TCP stream port=%d (no loopback)", port);
         return ERR_OK;
     }
@@ -970,50 +1019,64 @@ static void *direct_lwip_worker_thread(void *arg) {
         direct_check_loopback(ctx);
         direct_check_udp_loopback(ctx);
 
-        fd_set rfds;
-        fd_set wfds;
-        FD_ZERO(&rfds);
-        FD_ZERO(&wfds);
-        int max_fd = -1;
+        struct pollfd pfds[1 + MAX_RELAY_CONNS + MAX_UDP_RELAYS];
+        nfds_t nfds = 0;
+        int wake_pfd_idx = -1;
         int wake_rfd = ctx->wake_pipe[0];
         if (!atomic_load(&ctx->wake_pipe_closed) && wake_rfd >= 0) {
-            FD_SET(wake_rfd, &rfds);
-            max_fd = wake_rfd;
+            wake_pfd_idx = (int)nfds;
+            pfds[nfds].fd = wake_rfd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
         }
-        int has_wfds = 0;
 
         atomic_store(&ctx->wake_pending, 0);
 
         for (int i = 0; i < MAX_RELAY_CONNS; i++) {
             if (ctx->tcp_conns[i].active && ctx->tcp_conns[i].loopback_fd >= 0) {
-                int fd = ctx->tcp_conns[i].loopback_fd;
+                short events = 0;
                 if (!ctx->tcp_conns[i].loopback_connecting &&
                     ctx->tcp_conns[i].loopback_to_lwip_len < BUFFER_SIZE) {
-                    FD_SET(fd, &rfds);
-                    if (fd > max_fd) max_fd = fd;
+                    events |= POLLIN;
                 }
                 if (ctx->tcp_conns[i].loopback_connecting ||
                     ctx->tcp_conns[i].lwip_to_loopback_len > 0) {
-                    FD_SET(fd, &wfds);
-                    has_wfds = 1;
-                    if (fd > max_fd) max_fd = fd;
+                    events |= POLLOUT;
+                }
+                if (events != 0) {
+                    pfds[nfds].fd = ctx->tcp_conns[i].loopback_fd;
+                    pfds[nfds].events = events;
+                    pfds[nfds].revents = 0;
+                    nfds++;
                 }
             }
         }
         for (int i = 0; i < MAX_UDP_RELAYS; i++) {
             if (ctx->udp_relays[i].active && ctx->udp_relays[i].uplink &&
                 ctx->udp_relays[i].loopback_fd >= 0) {
-                int fd = ctx->udp_relays[i].loopback_fd;
-                FD_SET(fd, &rfds);
-                if (fd > max_fd) max_fd = fd;
+                pfds[nfds].fd = ctx->udp_relays[i].loopback_fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
             }
+        }
+
+        u32_t sleep_ms = sys_timeouts_sleeptime();
+        int poll_timeout_ms;
+        if (sleep_ms == SYS_TIMEOUTS_SLEEPTIME_INFINITE || sleep_ms > 250u) {
+            poll_timeout_ms = 250;
+        } else if (sleep_ms < 1u) {
+            poll_timeout_ms = 1;
+        } else {
+            poll_timeout_ms = (int)sleep_ms;
         }
 
         pthread_mutex_unlock(&direct_lwip_core_lock);
 
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
-        int sel = select(max_fd + 1, &rfds, has_wfds ? &wfds : NULL, NULL, &tv);
-        if (sel > 0 && wake_rfd >= 0 && !atomic_load(&ctx->wake_pipe_closed) && FD_ISSET(wake_rfd, &rfds)) {
+        int pr = poll(pfds, nfds, poll_timeout_ms);
+        if (pr > 0 && wake_pfd_idx >= 0 && !atomic_load(&ctx->wake_pipe_closed) &&
+            (pfds[wake_pfd_idx].revents & POLLIN)) {
             char drain[64];
             while (read(wake_rfd, drain, sizeof(drain)) > 0) { }
         }
@@ -1077,12 +1140,16 @@ static void direct_input_ethernet(DirectLwipContext *ctx, const uint8_t *data, i
 JNIEXPORT jlong JNICALL
 Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCreate(
         JNIEnv *env, jobject thiz, jbyteArray hostMacArr, jstring linkLocalStr) {
-    if (hostMacArr == NULL || linkLocalStr == NULL) return 0;
+    if (hostMacArr == NULL || linkLocalStr == NULL || (*env)->GetArrayLength(env, hostMacArr) < 6) {
+        return 0;
+    }
 
     DirectLwipContext *ctx = (DirectLwipContext *)calloc(1, sizeof(DirectLwipContext));
     if (ctx == NULL) return 0;
     ctx->wake_pipe[0] = -1;
     ctx->wake_pipe[1] = -1;
+    ctx->active_calls = 0;
+    ctx->destroying = 0;
     atomic_init(&ctx->running, 0);
     atomic_init(&ctx->started, 0);
     atomic_init(&ctx->wake_pending, 0);
@@ -1132,7 +1199,9 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCreate
     pthread_cond_init(&ctx->tx_cv, NULL);
     pthread_mutex_init(&ctx->exit_mu, NULL);
     pthread_cond_init(&ctx->exit_cv, NULL);
+    pthread_cond_init(&ctx->destroy_cv, NULL);
     for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
+        atomic_init(&ctx->direct_streams[i].stream_gen, 0);
         pthread_mutex_init(&ctx->direct_streams[i].rx_mu, NULL);
         pthread_cond_init(&ctx->direct_streams[i].rx_cv, NULL);
     }
@@ -1157,7 +1226,26 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCreate
     }
     pthread_mutex_unlock(&direct_lwip_core_lock);
 
-    register_direct_ctx(ctx);
+    if (!register_direct_ctx(ctx)) {
+        LOGE("DirectLwipContext registry full (max=%d)", MAX_LIVE_CONTEXTS);
+        pthread_mutex_lock(&direct_lwip_core_lock);
+        netif_remove(&ctx->ncm_netif);
+        pthread_mutex_unlock(&direct_lwip_core_lock);
+        direct_close_wake_pipe(ctx);
+        for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
+            pthread_cond_destroy(&ctx->direct_streams[i].rx_cv);
+            pthread_mutex_destroy(&ctx->direct_streams[i].rx_mu);
+        }
+        pthread_cond_destroy(&ctx->destroy_cv);
+        pthread_cond_destroy(&ctx->tx_cv);
+        pthread_mutex_destroy(&ctx->tx_mu);
+        pthread_mutex_destroy(&ctx->wake_mu);
+        pthread_cond_destroy(&ctx->exit_cv);
+        pthread_mutex_destroy(&ctx->exit_mu);
+        (*env)->DeleteGlobalRef(env, ctx->bridge_obj_global);
+        free(ctx);
+        return 0;
+    }
     LOGI("DirectLwipContext created");
     return (jlong)(intptr_t)ctx;
 }
@@ -1167,9 +1255,12 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeStart(
         JNIEnv *env, jobject thiz, jlong handle) {
     (void)env;
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
     if (ctx == NULL) return JNI_FALSE;
-    if (atomic_exchange(&ctx->started, 1) != 0) return JNI_TRUE;
+    if (atomic_exchange(&ctx->started, 1) != 0) {
+        release_direct_ctx(ctx);
+        return JNI_TRUE;
+    }
 
     atomic_store(&ctx->running, 1);
     atomic_store(&ctx->tx_exited, 0);
@@ -1185,8 +1276,18 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeStart(
     } else {
         atomic_store(&ctx->worker_exited, 1);
         atomic_store(&ctx->running, 0);
+        if (ctx->tx_started) {
+            pthread_mutex_lock(&ctx->tx_mu);
+            pthread_cond_broadcast(&ctx->tx_cv);
+            pthread_mutex_unlock(&ctx->tx_mu);
+            pthread_join(ctx->tx_thread, NULL);
+            ctx->tx_started = 0;
+        }
+        atomic_store(&ctx->started, 0);
+        release_direct_ctx(ctx);
         return JNI_FALSE;
     }
+    release_direct_ctx(ctx);
     return JNI_TRUE;
 }
 
@@ -1195,7 +1296,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeStop(
         JNIEnv *env, jobject thiz, jlong handle) {
     (void)env;
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
     if (ctx == NULL) return;
     atomic_store(&ctx->running, 0);
     atomic_store(&ctx->wake_pending, 0);
@@ -1210,30 +1311,39 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeStop(
             direct_stream_signal_rx(s);
         }
     }
+    release_direct_ctx(ctx);
 }
 
 JNIEXPORT void JNICALL
 Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeInputFrame(
         JNIEnv *env, jobject thiz, jlong handle, jbyteArray frameArr, jint length) {
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
-    if (ctx == NULL || !atomic_load(&ctx->running) || frameArr == NULL || length <= 0 || length > 65535) {
+    if (frameArr == NULL || length <= 0 || length > 65535) return;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
+    if (ctx == NULL) return;
+    if (!atomic_load(&ctx->running)) {
+        release_direct_ctx(ctx);
         return;
     }
     uint8_t stack_buf[NCM_TX_INLINE];
     uint8_t *copy = stack_buf;
     if (length > NCM_TX_INLINE) {
         copy = (uint8_t *)malloc((size_t)length);
-        if (copy == NULL) return;
+        if (copy == NULL) {
+            release_direct_ctx(ctx);
+            return;
+        }
     }
     (*env)->GetByteArrayRegion(env, frameArr, 0, length, (jbyte *)copy);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         if (copy != stack_buf) free(copy);
+        release_direct_ctx(ctx);
         return;
     }
     direct_input_ethernet(ctx, copy, length);
     if (copy != stack_buf) free(copy);
+    release_direct_ctx(ctx);
 }
 
 JNIEXPORT jint JNICALL
@@ -1242,8 +1352,9 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
         jboolean uplink, jboolean directStream) {
     (void)env;
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
-    if (ctx == NULL || port <= 0 || port > 65535 || (isTcp && uplink)) return -1;
+    if (port <= 0 || port > 65535 || (isTcp && uplink)) return -1;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
+    if (ctx == NULL) return -1;
 
     pthread_mutex_lock(&direct_lwip_core_lock);
     int stream_slot = -1;
@@ -1260,6 +1371,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
                     uint8_t *ring = (uint8_t *)malloc(DIRECT_RING_CAP);
                     if (ring == NULL) {
                         pthread_mutex_unlock(&direct_lwip_core_lock);
+                        release_direct_ctx(ctx);
                         return -1;
                     }
                     DirectTcpStream *s = &ctx->direct_streams[i];
@@ -1270,6 +1382,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
                     atomic_store(&s->rx_write_pos, 0);
                     atomic_store(&s->rx_read_pos, 0);
                     atomic_store(&s->pending_recved, 0);
+                    atomic_fetch_add(&s->stream_gen, 1);
                     atomic_store(&s->connected, 0);
                     atomic_store(&s->peer_eof, 0);
                     atomic_store(&s->closed, 0);
@@ -1284,6 +1397,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
         }
         if (stream_slot < 0) {
             pthread_mutex_unlock(&direct_lwip_core_lock);
+            release_direct_ctx(ctx);
             return -1;
         }
     }
@@ -1309,6 +1423,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
     }
     pthread_mutex_unlock(&direct_lwip_core_lock);
     direct_trigger_wake(ctx);
+    release_direct_ctx(ctx);
     return isTcp && directStream ? stream_slot : 0;
 }
 
@@ -1319,18 +1434,34 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
         JNIEnv *env, jobject thiz, jlong handle, jint streamId,
         jbyteArray outBuf, jint offset, jint length, jint timeoutMs) {
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
-    if (ctx == NULL || streamId < 0 || streamId >= MAX_DIRECT_PORTS ||
+    if (streamId < 0 || streamId >= MAX_DIRECT_PORTS ||
         outBuf == NULL || offset < 0 || length <= 0) {
         return -1;
     }
-    DirectTcpStream *s = &ctx->direct_streams[streamId];
-    if (!s->in_use || s->rx_buf == NULL) return -1;
+    jsize outLen = (*env)->GetArrayLength(env, outBuf);
+    if (length > outLen || offset > outLen - length) {
+        return -1;
+    }
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
+    if (ctx == NULL) return -1;
 
+    DirectTcpStream *s = &ctx->direct_streams[streamId];
+    if (!s->in_use || s->rx_buf == NULL) {
+        release_direct_ctx(ctx);
+        return -1;
+    }
+
+    uint32_t gen = atomic_load(&s->stream_gen);
     uint32_t avail = spsc_used(s);
     if (avail == 0) {
-        if (atomic_load(&s->closed) || !atomic_load(&ctx->running)) return -1;
-        if (atomic_load(&s->peer_eof)) return -1;
+        if (atomic_load(&s->closed) || !atomic_load(&ctx->running)) {
+            release_direct_ctx(ctx);
+            return -1;
+        }
+        if (atomic_load(&s->peer_eof)) {
+            release_direct_ctx(ctx);
+            return -1;
+        }
 
         struct timespec ts;
         if (timeoutMs > 0) {
@@ -1354,13 +1485,14 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
                 pthread_cond_wait(&s->rx_cv, &s->rx_mu);
             }
         }
-        pthread_mutex_unlock(&s->rx_mu);
+        gen = atomic_load(&s->stream_gen);
         avail = spsc_used(s);
+        pthread_mutex_unlock(&s->rx_mu);
         if (avail == 0) {
-            if (atomic_load(&s->closed) || atomic_load(&s->peer_eof) || !atomic_load(&ctx->running)) {
-                return -1;
-            }
-            return 0;
+            jint res = (atomic_load(&s->closed) || atomic_load(&s->peer_eof) || !atomic_load(&ctx->running))
+                ? -1 : 0;
+            release_direct_ctx(ctx);
+            return res;
         }
     }
 
@@ -1373,6 +1505,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
     (*env)->SetByteArrayRegion(env, outBuf, offset, (jsize)first, (const jbyte *)(s->rx_buf + pos));
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
+        release_direct_ctx(ctx);
         return -1;
     }
     if (to_read > first) {
@@ -1380,14 +1513,24 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
             env, outBuf, offset + (jint)first, (jsize)(to_read - first), (const jbyte *)s->rx_buf);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
+            release_direct_ctx(ctx);
             return -1;
         }
     }
 
-    atomic_store_explicit(&s->rx_read_pos, r + to_read, memory_order_release);
-    atomic_fetch_add(&s->pending_recved, to_read);
-    direct_trigger_wake(ctx);
-    return (jint)to_read;
+    int committed = 0;
+    pthread_mutex_lock(&s->rx_mu);
+    if (atomic_load(&s->stream_gen) == gen && !atomic_load(&s->closed)) {
+        atomic_store_explicit(&s->rx_read_pos, r + to_read, memory_order_release);
+        atomic_fetch_add(&s->pending_recved, to_read);
+        committed = 1;
+    }
+    pthread_mutex_unlock(&s->rx_mu);
+    if (committed) {
+        direct_trigger_wake(ctx);
+    }
+    release_direct_ctx(ctx);
+    return committed ? (jint)to_read : 0;
 }
 
 JNIEXPORT void JNICALL
@@ -1395,20 +1538,23 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCloseD
         JNIEnv *env, jobject thiz, jlong handle, jint streamId) {
     (void)env;
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
-    if (ctx == NULL || streamId < 0 || streamId >= MAX_DIRECT_PORTS) return;
+    if (streamId < 0 || streamId >= MAX_DIRECT_PORTS) return;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
+    if (ctx == NULL) return;
     DirectTcpStream *s = &ctx->direct_streams[streamId];
-    if (!s->in_use) return;
-    atomic_store(&s->closed, 1);
-    direct_stream_signal_rx(s);
-    direct_trigger_wake(ctx);
+    if (s->in_use) {
+        atomic_store(&s->closed, 1);
+        direct_stream_signal_rx(s);
+        direct_trigger_wake(ctx);
+    }
+    release_direct_ctx(ctx);
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeGetStats(
         JNIEnv *env, jobject thiz, jlong handle) {
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
     if (ctx == NULL) return (*env)->NewStringUTF(env, "direct handle null");
 
     pthread_mutex_lock(&direct_lwip_core_lock);
@@ -1434,6 +1580,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeGetSta
              ctx->stats_rx_frames, ctx->stats_rx_bytes, ctx->stats_rx_drops,
              ctx->stats_tx_frames, ctx->stats_tx_bytes);
     pthread_mutex_unlock(&direct_lwip_core_lock);
+    release_direct_ctx(ctx);
     return (*env)->NewStringUTF(env, buf);
 }
 
@@ -1441,9 +1588,8 @@ JNIEXPORT void JNICALL
 Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeDestroy(
         JNIEnv *env, jobject thiz, jlong handle) {
     (void)thiz;
-    DirectLwipContext *ctx = (DirectLwipContext *)(intptr_t)handle;
-    if (ctx == NULL) return;
-    if (!unregister_direct_ctx(ctx)) {
+    DirectLwipContext *ctx = begin_destroy_direct_ctx(handle);
+    if (ctx == NULL) {
         LOGW("direct nativeDestroy ignored duplicate/unknown handle");
         return;
     }
@@ -1483,6 +1629,13 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeDestro
         }
     }
 
+    /* Wait for all in-flight JNI calls (e.g. nativeReadDirect) to release ctx before freeing memory. */
+    pthread_mutex_lock(&direct_live_lock);
+    while (ctx->active_calls > 0) {
+        pthread_cond_wait(&ctx->destroy_cv, &direct_live_lock);
+    }
+    pthread_mutex_unlock(&direct_live_lock);
+
     direct_close_wake_pipe(ctx);
 
     pthread_mutex_lock(&direct_lwip_core_lock);
@@ -1508,11 +1661,13 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeDestro
     netif_remove(&ctx->ncm_netif);
     pthread_mutex_unlock(&direct_lwip_core_lock);
 
-    pthread_mutex_lock(&ctx->tx_mu);
-    for (int i = 0; i < NCM_TX_CAP; i++) release_direct_tx_frame(&ctx->tx_q[i]);
-    ctx->tx_head = 0;
-    ctx->tx_count = 0;
-    pthread_mutex_unlock(&ctx->tx_mu);
+    if (tx_joined) {
+        pthread_mutex_lock(&ctx->tx_mu);
+        for (int i = 0; i < NCM_TX_CAP; i++) release_direct_tx_frame(&ctx->tx_q[i]);
+        ctx->tx_head = 0;
+        ctx->tx_count = 0;
+        pthread_mutex_unlock(&ctx->tx_mu);
+    }
 
     if (worker_joined && tx_joined) {
         for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
@@ -1524,6 +1679,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeDestro
             pthread_cond_destroy(&s->rx_cv);
             pthread_mutex_destroy(&s->rx_mu);
         }
+        pthread_cond_destroy(&ctx->destroy_cv);
         pthread_cond_destroy(&ctx->tx_cv);
         pthread_mutex_destroy(&ctx->tx_mu);
         pthread_mutex_destroy(&ctx->wake_mu);

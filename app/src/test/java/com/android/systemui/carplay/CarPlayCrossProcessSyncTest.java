@@ -129,8 +129,14 @@ public class CarPlayCrossProcessSyncTest {
                 com.android.systemui.ui.CarDeckSettings.getCarPlayConnectionMode(context));
 
         // Switch to wired cross-process via CarPlayCore.switchConnectionMode.
+        org.robolectric.shadows.ShadowApplication application =
+                Shadows.shadowOf(RuntimeEnvironment.getApplication());
+        // Discard service starts queued during application initialization and settings reads.
+        while (application.getNextStartedService() != null) {
+            // Drain the queue before exercising the switch.
+        }
         CarPlayCore.switchConnectionMode(context, "wired", true);
-        Intent switchIntent = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService();
+        Intent switchIntent = application.getNextStartedService();
         assertNotNull(switchIntent);
         assertEquals(CarPlayConnectService.ACTION_SWITCH_CONNECTION_MODE, switchIntent.getAction());
         assertEquals("wired", switchIntent.getStringExtra(CarPlayConnectService.EXTRA_CONNECTION_MODE));

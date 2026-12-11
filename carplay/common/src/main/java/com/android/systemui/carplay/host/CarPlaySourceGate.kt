@@ -6,7 +6,7 @@ import android.os.Parcel
 import com.android.systemui.carplay.util.AppLog
 
 /**
- * Takes the head unit's `CARLIFE` source while CarPlay is in front.
+ * Takes the head unit's `CARLIFE` source while a CarPlay session should own next and previous.
  *
  * The factory `WT_MusicKeyManager` listens to `SOURCE_CHANGED` and sets an internal
  * `mIsInSource` flag when the new source is `CARLIFE`; its `KEY_CHANGED` receiver then returns
@@ -45,6 +45,13 @@ internal object CarPlaySourceGate {
     /** True while this process has asked the head unit to treat CarPlay as the media source. */
     val isHeld: Boolean
         get() = synchronized(lock) { held }
+
+    /** Live `coagent.source` name, or null when the service cannot be read. */
+    fun current(context: Context): String? = synchronized(lock) {
+        appContext = context.applicationContext
+        val service = binder?.takeIf { it.isBinderAlive } ?: service() ?: return null
+        currentSource(service)
+    }
 
     /**
      * Requests `CARLIFE` without showing the head unit's source UI. Idempotent.

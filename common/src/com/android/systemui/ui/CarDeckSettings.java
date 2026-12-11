@@ -1,5 +1,7 @@
 package com.android.systemui.ui;
 
+import com.android.systemui.PlatformSdk;
+
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.ContentObserver;
@@ -59,6 +61,20 @@ public final class CarDeckSettings {
 
     public static final String KEY_NAV_RAIL = "cardeck_nav_rail";
     public static final String KEY_GESTURE_NAV = "cardeck_gesture_nav";
+    /** Bottom pager dots/pill row under the app grid (1 = show, 0 = hide). */
+    public static final String KEY_PAGE_INDICATOR = "cardeck_page_indicator";
+    /** Package the media card should follow; empty = factory arbitration (WT / BT / radio). */
+    public static final String KEY_MEDIA_APP = "cardeck_media_app";
+    /** 导航卡数据源（NavSource 读同名 Settings.System 键）：auto / surface / surface_tencent / widget / placeholder。 */
+    public static final String KEY_NAV_SOURCE = "cardeck_nav_source";
+    /** {@link #KEY_NAV_SOURCE} 的取值：把 Surface 交给腾讯车机版渲染（实时地图，非快照）。 */
+    public static final String NAV_SOURCE_SURFACE_TENCENT = "surface_tencent";
+    /** 导航卡 AppWidget provider 偏好：auto / amap / tencent。 */
+    public static final String KEY_NAV_PROVIDER = "cardeck_nav_provider";
+    public static final String NAV_PROVIDER_AUTO = "auto";
+    public static final String NAV_PROVIDER_AMAP = "amap";
+    public static final String NAV_PROVIDER_TENCENT = "tencent";
+    public static final int DEFAULT_PAGE_INDICATOR = 1;
     public static final String KEY_DESKTOP_ORDER = "cardeck_desktop_order";
     public static final String KEY_DESKTOP_HIDDEN = "cardeck_desktop_hidden";
     public static final String KEY_RAIL_APPS = "cardeck_rail_apps";
@@ -194,6 +210,34 @@ public final class CarDeckSettings {
 
     public static boolean showDesktopLabels(Context context) {
         return getInt(context, KEY_DESKTOP_LABELS, DEFAULT_LABELS) != 0;
+    }
+
+    /** Bottom page indicator: on by default, can be switched off from the desktop tab. */
+    public static boolean showPageIndicator(Context context) {
+        return getInt(context, KEY_PAGE_INDICATOR, DEFAULT_PAGE_INDICATOR) != 0;
+    }
+
+    /** Selected third-party music package, or "" when the factory media arbitration is kept. */
+    public static String getMediaApp(Context context) {
+        return trimToEmpty(getString(context, KEY_MEDIA_APP));
+    }
+
+    /** 导航卡数据源：auto / surface / surface_tencent / widget / placeholder（NavSource 按此选路）。 */
+    public static String getNavSourceMode(Context context) {
+        String mode = trimToEmpty(getString(context, KEY_NAV_SOURCE));
+        return mode.isEmpty() ? "auto" : mode;
+    }
+
+    /**
+     * 导航卡 AppWidget provider 偏好：auto = 高德优先、拿不到再退腾讯；amap = 只用高德；
+     * tencent = 只用腾讯车机版（等价于原厂 WT_Launcher 的导航卡）。
+     */
+    public static String getNavProvider(Context context) {
+        String pref = trimToEmpty(getString(context, KEY_NAV_PROVIDER));
+        if (NAV_PROVIDER_AMAP.equals(pref) || NAV_PROVIDER_TENCENT.equals(pref)) {
+            return pref;
+        }
+        return NAV_PROVIDER_AUTO;
     }
 
     public static int getIconSize(Context context) {
@@ -569,7 +613,7 @@ public final class CarDeckSettings {
     private static final Map<String, Cached> READ_CACHE = new HashMap<String, Cached>();
     private static int sReadGeneration;
     private static volatile boolean sReadObserverRegistered;
-    private static Context sReadObserverContext;
+    private static volatile Context sReadObserverContext;
 
     private static boolean detectRobolectric() {
         try {
@@ -587,7 +631,7 @@ public final class CarDeckSettings {
     }
 
     private static boolean useSystemFirstFastPath() {
-        return android.os.Build.VERSION.SDK_INT < 23 && !sConfigFallbackWritten;
+        return PlatformSdk.get() < 23 && !sConfigFallbackWritten;
     }
 
     public static int getInt(Context context, String key, int def) {

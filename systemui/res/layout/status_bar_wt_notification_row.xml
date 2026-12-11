@@ -14,7 +14,10 @@
     <com.android.systemui.statusbar.LatestItemView android:layout_gravity="center_vertical"
         android:id="@id/content" android:focusable="true" android:clickable="true"
         android:layout_width="fill_parent" android:layout_height="fill_parent">
-        <com.android.internal.widget.SizeAdaptiveLayout
+        <!-- Factory used com.android.internal.widget.SizeAdaptiveLayout here; CarDeck always
+             supplies exactly one fixed row body, so a plain frame keeps the same slot without
+             depending on an internal widget that no longer exists on newer platforms. -->
+        <FrameLayout
             android:layout_gravity="center_vertical" android:id="@id/adaptive"
             android:layout_width="fill_parent" android:layout_height="wrap_content" />
     </com.android.systemui.statusbar.LatestItemView>

@@ -1,4 +1,8 @@
 import org.gradle.api.GradleException
+import org.gradle.api.DefaultTask
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.TaskAction
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import java.io.StringReader
@@ -66,13 +70,53 @@ val moduleTag = if (isFullBundle) "full" else moduleParts.joinToString("-")
 val moduleLabel = if (isFullBundle) "full" else moduleParts.joinToString("+")
 
 val customAppId = (project.findProperty("appId") as String?)?.trim()?.takeIf { it.isNotEmpty() }
-val resolvedAppId = customAppId ?: if (hasSystemUi) "com.android.systemui" else "com.cardeck.launcher"
+// -PoemHome=true ships the desktop under the factory launcher's own package name so it can be
+// installed as an update of com.android.launcherWT (same platform certificate, higher versionCode)
+// and therefore win HOME without fighting PackageManager preferences.
+val oemHome = (project.findProperty("oemHome") as String?)?.trim()?.toBoolean() ?: false
+val resolvedAppId = customAppId ?: when {
+    oemHome -> "com.android.launcherWT"
+    hasSystemUi -> "com.android.systemui"
+    else -> "com.cardeck.launcher"
+}
 
 val hasExplicitSharedUserId = project.hasProperty("sharedUserId")
 val explicitSharedUserId = (project.findProperty("sharedUserId") as String?)?.trim()
-val omitSharedUserId = hasExplicitSharedUserId && explicitSharedUserId.isNullOrEmpty()
-val releaseSharedUserId = if (hasExplicitSharedUserId) explicitSharedUserId.orEmpty() else "android.uid.system"
+val expectedReleaseSharedUserId = when (resolvedAppId) {
+    "com.android.systemui" -> "android.uid.systemui"
+    "com.android.launcherWT" -> "android.uid.system"
+    else -> ""
+}
+val releaseSharedUserId = if (hasExplicitSharedUserId) explicitSharedUserId.orEmpty() else expectedReleaseSharedUserId
 val debugSharedUserId = if (hasExplicitSharedUserId) explicitSharedUserId.orEmpty() else "android.uid.systemui.avd"
+
+abstract class ValidateReleaseIdentity : DefaultTask() {
+    @get:Input
+    abstract val conflict: Property<String>
+
+    @TaskAction
+    fun validate() {
+        val message = conflict.get()
+        if (message.isNotEmpty()) {
+            throw GradleException(message)
+        }
+    }
+}
+
+val releaseIdentityConflict = when {
+    oemHome && hasSystemUi ->
+        "-PoemHome=true conflicts with SystemUI in -Pmodules=${rawModulesProp ?: "all"}"
+    expectedReleaseSharedUserId.isNotEmpty() && releaseSharedUserId != expectedReleaseSharedUserId ->
+        "Release applicationId $resolvedAppId requires sharedUserId " +
+            "$expectedReleaseSharedUserId, got '$releaseSharedUserId'"
+    else -> ""
+}
+val validateReleaseIdentity = tasks.register<ValidateReleaseIdentity>("validateReleaseIdentity") {
+    conflict.set(releaseIdentityConflict)
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(validateReleaseIdentity)
+}
 
 val persistentProp = (project.findProperty("persistent") as String?)?.trim()?.lowercase()
 val cardeckPersistent = when (persistentProp) {
@@ -87,15 +131,23 @@ val configProviderProcess = if (hasSystemUi) resolvedAppId else ":config"
 // Reading via providers.fileContents keeps Gradle configuration-cache inputs tracked accurately.
 val manifestFragmentPaths = buildList {
     add("src/manifests/base/AndroidManifest.xml")
+    if (oemHome) add("src/manifests/oemhome/AndroidManifest.xml")
     if (hasSystemUi) add("src/manifests/systemui/AndroidManifest.xml")
     if (hasTv) add("src/manifests/tv/AndroidManifest.xml")
 }
 
-val uidModeTag = if (omitSharedUserId) "nouid" else "uid"
-val generatedManifestFile = layout.buildDirectory
-    .file("generated/cardeckManifest/$moduleTag-$uidModeTag/AndroidManifest.xml")
-    .get()
-    .asFile
+val oemModeTag = if (oemHome) "-oem" else ""
+val generatedManifestDir = layout.buildDirectory.dir("generated/cardeckManifest/$moduleTag$oemModeTag").get().asFile
+val generatedManifestFile = generatedManifestDir.resolve("AndroidManifest.xml")
+val sharedUidManifest = generatedManifestDir.resolve("sharedUid/AndroidManifest.xml")
+val sharedUidManifestText = """
+    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+        android:sharedUserId="${'$'}{sharedUserId}" />
+""".trimIndent()
+sharedUidManifest.parentFile.mkdirs()
+if (!sharedUidManifest.isFile || sharedUidManifest.readText() != sharedUidManifestText) {
+    sharedUidManifest.writeText(sharedUidManifestText)
+}
 
 run {
     val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
@@ -107,10 +159,7 @@ run {
 
     val baseDoc = parseXml(manifestFragmentPaths.first())
     val baseManifest = baseDoc.documentElement
-    if (omitSharedUserId) {
-        baseManifest.removeAttributeNS(androidNs, "sharedUserId")
-        baseManifest.removeAttribute("android:sharedUserId")
-    }
+    baseManifest.removeAttributeNS(androidNs, "sharedUserId")
     val baseApp = baseManifest.getElementsByTagName("application").item(0) as Element
 
     val existingPermissions = mutableSetOf<String>()
@@ -168,8 +217,8 @@ val releaseKeystorePath = (project.findProperty("keystorePath") as String?)?.tri
 val releaseKeystoreFile = file(releaseKeystorePath)
 val hasReleaseKeystore = releaseKeystoreFile.isFile
 
-val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-val appVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "0.1.0"
+val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 20000000
+val appVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "2.0.0"
 
 android {
     namespace = "com.android.systemui"
@@ -193,9 +242,6 @@ android {
         buildConfigField("boolean", "HAS_TV", hasTv.toString())
         buildConfigField("String", "CarDeck_MODULES", "\"$moduleLabel\"")
 
-        if (!omitSharedUserId) {
-            manifestPlaceholders["sharedUserId"] = releaseSharedUserId
-        }
         manifestPlaceholders["cardeckPersistent"] = cardeckPersistent.toString()
         manifestPlaceholders["configProviderProcess"] = configProviderProcess
 
@@ -206,6 +252,12 @@ android {
     }
 
     sourceSets {
+        if (debugSharedUserId.isNotEmpty()) {
+            getByName("debug").manifest.srcFile(sharedUidManifest)
+        }
+        if (releaseSharedUserId.isNotEmpty()) {
+            getByName("release").manifest.srcFile(sharedUidManifest)
+        }
         getByName("main") {
             manifest.srcFile(generatedManifestFile)
 
@@ -269,7 +321,7 @@ android {
             // AVD preview: a data-less shared uid, so the normal debug package installs on any
             // emulator; use -PsharedUserId=android.uid.system when re-signing with the platform key,
             // or -PsharedUserId= to omit sharedUserId completely.
-            if (!omitSharedUserId) {
+            if (debugSharedUserId.isNotEmpty()) {
                 manifestPlaceholders["sharedUserId"] = debugSharedUserId
             }
             // Opt-in (-PavdX86): also package x86 libs so Conscrypt (TLS 1.2 + GCM) loads on the
@@ -281,6 +333,9 @@ android {
             }
         }
         release {
+            if (releaseSharedUserId.isNotEmpty()) {
+                manifestPlaceholders["sharedUserId"] = releaseSharedUserId
+            }
             isMinifyEnabled = true
             isShrinkResources = false
             proguardFiles(

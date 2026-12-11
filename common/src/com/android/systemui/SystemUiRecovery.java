@@ -106,7 +106,9 @@ public final class SystemUiRecovery {
         Process proc = null;
         BufferedReader reader = null;
         try {
-            proc = Runtime.getRuntime().exec(cmd);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            proc = pb.start();
             reader = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
             StringBuilder sb = new StringBuilder(16 * 1024);
             String line;
@@ -123,6 +125,9 @@ public final class SystemUiRecovery {
                 try { reader.close(); } catch (Throwable ignored) {}
             }
             if (proc != null) {
+                try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+                try { proc.getErrorStream().close(); } catch (Throwable ignored) {}
+                try { proc.getInputStream().close(); } catch (Throwable ignored) {}
                 try { proc.destroy(); } catch (Throwable ignored) {}
             }
         }

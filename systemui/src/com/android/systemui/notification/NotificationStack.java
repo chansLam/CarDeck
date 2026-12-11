@@ -123,6 +123,56 @@ public final class NotificationStack {
         }
     }
 
+    /**
+     * Drops one row optimistically, the way the factory hides a swiped/vetoed row before the
+     * platform confirms the removal through {@link #onRemoved}.
+     */
+    public void remove(String key) {
+        if (key == null) {
+            return;
+        }
+        NotificationRecord removed = null;
+        int total;
+        synchronized (this) {
+            for (int i = 0; i < mRecords.size(); i++) {
+                if (mRecords.get(i).key.equals(key)) {
+                    removed = mRecords.remove(i);
+                    break;
+                }
+            }
+            total = mRecords.size();
+        }
+        if (removed != null) {
+            Log.i(TAG, "dropped " + key + " total=" + total);
+            dispatch(null, removed);
+        }
+    }
+
+    /**
+     * Drops every clearable record the way the factory's clear-all does; ongoing and user-locked
+     * notifications stay. The platform call still runs on top of this, this only makes the rows
+     * disappear without waiting for the removal callbacks (and without a bound listener service).
+     */
+    public int clearClearable() {
+        int cleared = 0;
+        synchronized (this) {
+            for (int i = mRecords.size() - 1; i >= 0; i--) {
+                NotificationRecord r = mRecords.get(i);
+                int flags = r.notification == null ? 0 : r.notification.flags;
+                if ((flags & Notification.FLAG_ONGOING_EVENT) == 0
+                        && (flags & Notification.FLAG_NO_CLEAR) == 0) {
+                    mRecords.remove(i);
+                    cleared++;
+                }
+            }
+        }
+        if (cleared > 0) {
+            Log.i(TAG, "cleared " + cleared + " clearable notifications");
+            dispatch(null, null);
+        }
+        return cleared;
+    }
+
     private void dispatch(final NotificationRecord added, final NotificationRecord removed) {
         if (mListeners.isEmpty()) {
             return;

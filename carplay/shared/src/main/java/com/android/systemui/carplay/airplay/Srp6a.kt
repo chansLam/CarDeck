@@ -1,6 +1,7 @@
 package com.android.systemui.carplay.airplay
 
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
@@ -102,7 +103,7 @@ class Srp6aSession internal constructor(
             Srp6a.pad(publicKeyB),
             sessionKey,
         )
-        if (!expected.contentEquals(clientProof)) return Srp6aResult(false)
+        if (!MessageDigest.isEqual(expected, clientProof)) return Srp6aResult(false)
 
         val serverProof = AirPlayCrypto.sha512(Srp6a.pad(a), clientProof, sessionKey)
         return Srp6aResult(true, sessionKey, serverProof)

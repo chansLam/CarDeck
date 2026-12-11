@@ -18,7 +18,7 @@ import android.util.SparseArray;
  */
 public final class IconTrimmer {
 
-    private static final SparseArray<Drawable> CACHE = new SparseArray<Drawable>();
+    private static final SparseArray<Bitmap> CACHE = new SparseArray<Bitmap>();
     /**
      * Bounded memory cache keyed by {@code pkg + ":" + targetPx} so installed-app icons are never
      * re-decoded or pixel-trimmed during desktop scrolling or resume refreshes (4 MB cap for KitKat).
@@ -46,10 +46,18 @@ public final class IconTrimmer {
 
     @SuppressWarnings("deprecation")
     public static Drawable preset(Context context, int resId, int targetPx) {
+        if (context == null || targetPx <= 0) {
+            return null;
+        }
         int key = resId * 31 + targetPx;
-        Drawable cached = CACHE.get(key);
-        if (cached != null) {
-            return cached;
+        Bitmap cachedBmp;
+        synchronized (CACHE) {
+            cachedBmp = CACHE.get(key);
+        }
+        if (cachedBmp != null && !cachedBmp.isRecycled()) {
+            BitmapDrawable d = new BitmapDrawable(context.getResources(), cachedBmp);
+            d.setBounds(0, 0, targetPx, targetPx);
+            return d;
         }
         Drawable raw;
         try {
@@ -58,8 +66,13 @@ public final class IconTrimmer {
             return null;
         }
         Drawable result = normalize(context, raw, targetPx);
-        if (result != null) {
-            CACHE.put(key, result);
+        if (result instanceof BitmapDrawable) {
+            Bitmap bmp = ((BitmapDrawable) result).getBitmap();
+            if (bmp != null && !bmp.isRecycled()) {
+                synchronized (CACHE) {
+                    CACHE.put(key, bmp);
+                }
+            }
         }
         return result;
     }

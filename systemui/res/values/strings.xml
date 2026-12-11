@@ -221,6 +221,7 @@ be monitored"</string>
     <string name="delete_all">Clear all</string>
     <string name="vol_phone">电话</string>
     <string name="vol_multimedia">多媒体</string>
+    <string name="vol_call">通话</string>
     <string name="vol_navi">导航</string>
     <string name="vo_tts">语音</string>
     <string name="vo_tbox">车联网</string>

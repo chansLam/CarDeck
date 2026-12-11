@@ -27,7 +27,7 @@ public final class CarDeckBgPool {
 
     private static final String TAG = "CarDeck.BgPool";
     public static final String THREAD_NAME_PREFIX = "cardeck-bg-";
-    private static final int CORE_POOL_SIZE = 2;
+    private static final int CORE_POOL_SIZE = 4;
     private static final int MAX_POOL_SIZE = 4;
     private static final long KEEP_ALIVE_SECONDS = 30L;
 

@@ -26,6 +26,8 @@ public class CustomSeekBar extends SeekBar {
     private final RectF mFillRect = new RectF();
     private int mAccent = 0xFF4A86B9;
     private int mAccentBright = 0xFF76A4CA;
+    private int mMarkerInactive = 0x66FFFFFF;
+    private boolean mThemeApplied;
     private float mLastTrackW = -1f;
     private boolean mShaderDirty = true;
 
@@ -49,12 +51,29 @@ public class CustomSeekBar extends SeekBar {
 
     public void applyTheme(CarDeckTheme.Palette palette) {
         if (palette == null) return;
+        if (mThemeApplied
+                && mAccent == palette.accent
+                && mAccentBright == palette.accentBright
+                && mMarkerInactive == palette.markerInactive) {
+            return;
+        }
+        mThemeApplied = true;
         mAccent = palette.accent;
         mAccentBright = palette.accentBright;
+        mMarkerInactive = palette.markerInactive;
         mTickPaint.setColor(palette.markerInactive);
         mMarkerPaint.setColor(palette.accentBright);
         mShaderDirty = true;
         invalidate();
+    }
+
+    @Override
+    public void setProgressDrawable(Drawable d) {
+        super.setProgressDrawable(d);
+        if (getWidth() > 0 && getHeight() > 0) {
+            updateTrackBounds(getWidth(), getHeight());
+        }
+        mShaderDirty = true;
     }
 
     @Override
@@ -88,7 +107,10 @@ public class CustomSeekBar extends SeekBar {
 
     @Override
     protected synchronized void onDraw(Canvas canvas) {
-        updateTrackBounds(getWidth(), getHeight());
+        Drawable d = getProgressDrawable();
+        if (d != null && d.getBounds().isEmpty() && getWidth() > 0 && getHeight() > 0) {
+            updateTrackBounds(getWidth(), getHeight());
+        }
         drawTrack(canvas);
         drawThumb(canvas);
     }

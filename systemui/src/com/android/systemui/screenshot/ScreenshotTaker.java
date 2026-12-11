@@ -23,6 +23,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Captures the whole display and saves it as a PNG.
@@ -40,7 +41,8 @@ public final class ScreenshotTaker {
     private static final String FOLDER = "Screenshots";
 
     private static final Executor EXEC = CarDeckBgPool.newSerialExecutor();
-    private static volatile boolean sBusy;
+    private static final AtomicBoolean sBusy = new AtomicBoolean(false);
+    private static final Object SCREENSHOT_REFLECT_LOCK = new Object();
     private static volatile Method sScreenshot2Arg;
     private static volatile Method sScreenshot3Arg;
     private static volatile boolean sScreenshotResolved;
@@ -50,24 +52,33 @@ public final class ScreenshotTaker {
 
     /** Captures on a worker thread; the notification reports success or failure. */
     public static void capture(final Context context) {
-        if (sBusy) {
+        if (context == null) {
+            return;
+        }
+        if (!sBusy.compareAndSet(false, true)) {
             Log.d(TAG, "capture skipped: previous one still running");
             return;
         }
-        sBusy = true;
-        EXEC.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    doCapture(context.getApplicationContext());
-                } catch (Throwable t) {
-                    Log.e(TAG, "capture failed", t);
-                    notifyResult(context, false, null);
-                } finally {
-                    sBusy = false;
+        final Context appContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        try {
+            EXEC.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        doCapture(appContext);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "capture failed", t);
+                        notifyResult(appContext, false, null);
+                    } finally {
+                        sBusy.set(false);
+                    }
                 }
-            }
-        });
+            });
+        } catch (Throwable t) {
+            sBusy.set(false);
+            Log.e(TAG, "capture dispatch failed", t);
+        }
     }
 
     private static void doCapture(Context context) {
@@ -81,6 +92,7 @@ public final class ScreenshotTaker {
             notifyResult(context, false, null);
             return;
         }
+        File targetFile = null;
         File saved = null;
         BufferedOutputStream out = null;
         try {
@@ -89,24 +101,29 @@ public final class ScreenshotTaker {
             if (!dir.exists() && !dir.mkdirs()) {
                 Log.w(TAG, "cannot create " + dir);
             }
-            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-            saved = new File(dir, "Screenshot_" + stamp + ".png");
-            out = new BufferedOutputStream(new FileOutputStream(saved), 32 * 1024);
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+                    .format(new Date());
+            targetFile = new File(dir, "Screenshot_" + stamp + ".png");
+            out = new BufferedOutputStream(new FileOutputStream(targetFile), 32 * 1024);
             if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                 Log.w(TAG, "PNG encode failed");
-                saved = null;
             } else {
                 out.flush();
+                saved = targetFile;
             }
         } catch (Throwable t) {
             Log.w(TAG, "save failed: " + t);
-            saved = null;
         } finally {
             if (out != null) {
                 try {
                     out.close();
                 } catch (Throwable ignored) {
                     // best effort
+                }
+            }
+            if (saved == null && targetFile != null && targetFile.exists()) {
+                if (!targetFile.delete()) {
+                    Log.w(TAG, "failed to delete partial screenshot " + targetFile);
                 }
             }
             bitmap.recycle();
@@ -156,22 +173,28 @@ public final class ScreenshotTaker {
         return out;
     }
 
-    /** Hidden API: {@code SurfaceControl.screenshot(int width, int height)} and older 3-arg form. */
+    /** Hidden API: KitKat {@code Surface.screenshot}, then {@code SurfaceControl.screenshot}. */
     private static Bitmap grabScreen(int width, int height) {
         try {
             if (!sScreenshotResolved) {
-                sScreenshotResolved = true;
-                Class<?> cls = Class.forName("android.view.SurfaceControl");
-                try {
-                    sScreenshot2Arg = cls.getMethod("screenshot", int.class, int.class);
-                } catch (NoSuchMethodException e) {
-                    Log.d(TAG, "SurfaceControl.screenshot(w,h) absent");
-                }
-                if (sScreenshot2Arg == null) {
-                    try {
-                        sScreenshot3Arg = cls.getMethod("screenshot", int.class, int.class, int.class);
-                    } catch (NoSuchMethodException e) {
-                        Log.d(TAG, "SurfaceControl.screenshot(w,h,rotation) absent");
+                synchronized (SCREENSHOT_REFLECT_LOCK) {
+                    if (!sScreenshotResolved) {
+                        Method m2 = findScreenshot(new String[] {
+                                "android.view.SurfaceControl",
+                                "android.view.Surface"
+                        });
+                        Method m3 = null;
+                        if (m2 == null) {
+                            try {
+                                Class<?> cls = Class.forName("android.view.SurfaceControl");
+                                m3 = cls.getMethod("screenshot", int.class, int.class, int.class);
+                            } catch (Throwable ignored) {
+                                Log.d(TAG, "SurfaceControl.screenshot(w,h,rotation) absent");
+                            }
+                        }
+                        sScreenshot2Arg = m2;
+                        sScreenshot3Arg = m3;
+                        sScreenshotResolved = true;
                     }
                 }
             }
@@ -187,9 +210,23 @@ public final class ScreenshotTaker {
                     return (Bitmap) bitmap;
                 }
             }
-            Log.w(TAG, "no usable SurfaceControl.screenshot signature");
+            Log.w(TAG, "no usable screenshot signature");
         } catch (Throwable t) {
             Log.w(TAG, "screenshot reflection failed: " + t);
+        }
+        return null;
+    }
+
+    private static Method findScreenshot(String[] classNames) {
+        for (int i = 0; i < classNames.length; i++) {
+            try {
+                Class<?> cls = Class.forName(classNames[i]);
+                Method method = cls.getMethod("screenshot", int.class, int.class);
+                Log.i(TAG, "screenshot via " + classNames[i]);
+                return method;
+            } catch (Throwable ignored) {
+                // try the next class
+            }
         }
         return null;
     }

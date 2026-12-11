@@ -1,6 +1,7 @@
 package com.android.systemui.softsettings;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -26,6 +27,8 @@ import android.widget.TextView;
 import com.android.systemui.carplay.CarPlayDiagnostics;
 import com.android.systemui.carplay.DiagnosticExportStore;
 import com.android.systemui.carplay.connect.DiagnosticDownloadServer;
+import com.android.systemui.factory.FactoryBackup;
+import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.ui.CarDeckSettings;
 import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.HomeMetrics;
@@ -85,6 +88,10 @@ final class AboutTabController {
 
     private TextView mResetAllBtn;
     private boolean mResetAllArmed;
+    private TextView mBackupStatusText;
+    private TextView mRestoreBtn;
+    private TextView mUninstallBtn;
+    private AlertDialog mFactoryProgress;
     private TextView mCacheInfoText;
     private TextView mCleanCacheBtn;
     private volatile boolean mCacheCleanInProgress;
@@ -161,21 +168,42 @@ final class AboutTabController {
 
         DisplayMetrics dm = mActivity.getResources().getDisplayMetrics();
         String screen = dm.widthPixels + "×" + dm.heightPixels + " @" + dm.densityDpi + "dpi";
-        String cpu = readCpuSummary();
-        String mem = readMemSummary();
-        String storage = readStorageSummary();
-        String carType = readCarType();
+        final TextView cpuTv = mUi.primaryText("读取中…", 15);
+        final TextView memTv = mUi.primaryText("读取中…", 15);
+        final TextView storageTv = mUi.primaryText("读取中…", 15);
+        final TextView carTypeTv = mUi.primaryText("读取中…", 15);
 
         col.addView(groupHeader("硬件信息"), groupHeaderLp(14));
         col.addView(mUi.flatKvRow("屏幕", mUi.primaryText(screen, 16)), infoRowLp());
         col.addView(mUi.divider(), hDivLp());
-        col.addView(mUi.flatKvRow("处理器", mUi.primaryText(cpu, 15)), infoRowLp());
+        col.addView(mUi.flatKvRow("处理器", cpuTv), infoRowLp());
         col.addView(mUi.divider(), hDivLp());
-        col.addView(mUi.flatKvRow("内存", mUi.primaryText(mem, 15)), infoRowLp());
+        col.addView(mUi.flatKvRow("内存", memTv), infoRowLp());
         col.addView(mUi.divider(), hDivLp());
-        col.addView(mUi.flatKvRow("存储 (/data)", mUi.primaryText(storage, 15)), infoRowLp());
+        col.addView(mUi.flatKvRow("存储 (/data)", storageTv), infoRowLp());
         col.addView(mUi.divider(), hDivLp());
-        col.addView(mUi.flatKvRow("车机类型", mUi.primaryText(carType, 15)), infoRowLp());
+        col.addView(mUi.flatKvRow("车机类型", carTypeTv), infoRowLp());
+
+        final Context appCtx = mActivity.getApplicationContext();
+        CarDeckBgPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String cpu = readCpuSummary();
+                final String mem = readMemSummary();
+                final String storage = readStorageSummary();
+                final String carType = readCarType(appCtx);
+                mMain.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mActivity.isFinishing()) return;
+                        cpuTv.setText(cpu);
+                        memTv.setText(mem);
+                        storageTv.setText(storage);
+                        carTypeTv.setText(carType);
+                    }
+                });
+            }
+        });
         return col;
     }
 
@@ -326,12 +354,27 @@ final class AboutTabController {
 
         col.addView(mUi.divider(), sectionDivLp());
 
-        // ---- Section 4: 恢复默认 & Footer ----
-        col.addView(groupHeader("恢复默认"), groupHeaderLp(0));
+        // ---- Section 4: 恢复默认 / 原厂回退 ----
+        col.addView(groupHeader("恢复默认 / 原厂回退"), groupHeaderLp(0));
 
-        TextView note = mUi.secondaryText("清空所有 cardeck_* 设置并恢复出厂默认，已配对的 CarPlay 手机记录会保留。", 14);
-        note.setMaxLines(2);
-        col.addView(note, mUi.topMargin(ViewGroup.LayoutParams.WRAP_CONTENT, 8));
+        TextView note = mUi.secondaryText("恢复出厂＝先装备份的原厂包再替换本应用，不会黑屏；恢复全部默认只清设置。", 13);
+        note.setSingleLine(true);
+        note.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(note, mUi.topMargin(ViewGroup.LayoutParams.WRAP_CONTENT, 2));
+
+        mBackupStatusText = mUi.secondaryText("正在读取原厂备份…", 13);
+        mBackupStatusText.setSingleLine(true);
+        mBackupStatusText.setEllipsize(TextUtils.TruncateAt.END);
+        mBackupStatusText.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBackupDetails();
+            }
+        });
+        col.addView(mBackupStatusText, mUi.topMargin(ViewGroup.LayoutParams.WRAP_CONTENT, 2));
+
+        LinearLayout resetRow = new LinearLayout(mActivity);
+        resetRow.setOrientation(LinearLayout.HORIZONTAL);
 
         mResetAllBtn = mUi.actionChip("恢复全部默认设置");
         mResetAllBtn.setOnClickListener(new View.OnClickListener() {
@@ -340,9 +383,31 @@ final class AboutTabController {
                 onResetAllClicked();
             }
         });
-        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(mUi.dp(260), mUi.dp(44));
-        resetLp.topMargin = mUi.dp(12);
-        col.addView(mResetAllBtn, resetLp);
+        resetRow.addView(mResetAllBtn, new LinearLayout.LayoutParams(0, mUi.dp(44), 1.15f));
+
+        mRestoreBtn = mUi.actionChip("恢复出厂版本");
+        mRestoreBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onRestoreFactoryClicked();
+            }
+        });
+        LinearLayout.LayoutParams restoreLp = new LinearLayout.LayoutParams(0, mUi.dp(44), 1.1f);
+        restoreLp.leftMargin = mUi.dp(10);
+        resetRow.addView(mRestoreBtn, restoreLp);
+
+        mUninstallBtn = mUi.actionChip("卸载本应用");
+        mUninstallBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onUninstallClicked();
+            }
+        });
+        LinearLayout.LayoutParams uninstallLp = new LinearLayout.LayoutParams(0, mUi.dp(44), 0.95f);
+        uninstallLp.leftMargin = mUi.dp(10);
+        resetRow.addView(mUninstallBtn, uninstallLp);
+        col.addView(resetRow, mUi.topMargin(mUi.dp(44), 8));
+        refreshBackupUi();
 
         // Push footer neatly to the bottom of the right column
         col.addView(new View(mActivity), new LinearLayout.LayoutParams(
@@ -381,8 +446,8 @@ final class AboutTabController {
     private LinearLayout.LayoutParams sectionDivLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, mUi.dp(1));
-        lp.topMargin = mUi.dp(18);
-        lp.bottomMargin = mUi.dp(16);
+        lp.topMargin = mUi.dp(12);
+        lp.bottomMargin = mUi.dp(10);
         return lp;
     }
 
@@ -428,10 +493,11 @@ final class AboutTabController {
     }
 
     private void downloadPendingUpdate() {
-        if (mPendingUpdate == null) return;
-        mUpdateStatusText.setText("正在下载 " + mPendingUpdate.version + " …");
+        final OnlineGallery.UpdateInfo pending = mPendingUpdate;
+        if (pending == null) return;
+        mUpdateStatusText.setText("正在下载 " + pending.version + " …");
         mDownloadApkBtn.setEnabled(false);
-        OnlineGallery.downloadUpdateApk(mPendingUpdate, new OnlineGallery.DownloadCallback() {
+        OnlineGallery.downloadUpdateApk(mActivity, pending, new OnlineGallery.DownloadCallback() {
             @Override
             public void onResult(File file, String statusMessage) {
                 if (mActivity.isFinishing()) return;
@@ -440,8 +506,37 @@ final class AboutTabController {
                     mUpdateStatusText.setText(TextUtils.isEmpty(statusMessage) ? "下载失败" : statusMessage);
                     return;
                 }
-                mUpdateStatusText.setText("已下载到：" + file.getAbsolutePath() + "（请使用系统文件管理器安装）");
-                mUi.toast("已下载：" + file.getAbsolutePath());
+                mUpdateStatusText.setText("已下载，正在校验并安装…");
+                final File apk = file;
+                final Context appCtx = mActivity.getApplicationContext();
+                CarDeckBgPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        final boolean verified = UpdateInstaller.verifyApkForInstall(
+                                appCtx, apk, appCtx.getPackageName(), true, pending.sha256);
+                        if (!verified) {
+                            apk.delete();
+                            mActivity.runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (mActivity.isFinishing()) return;
+                                    mUpdateStatusText.setText("安装包安全校验失败，已取消安装");
+                                }
+                            });
+                            return;
+                        }
+                        final boolean ok = UpdateInstaller.install(appCtx, apk);
+                        mActivity.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (mActivity.isFinishing()) return;
+                                mUpdateStatusText.setText(ok
+                                        ? "正在安装 " + apk.getName() + "，完成后桌面会自动重启"
+                                        : "自动安装失败，安装包在 " + apk.getAbsolutePath());
+                            }
+                        });
+                    }
+                });
             }
         });
     }
@@ -494,12 +589,17 @@ final class AboutTabController {
 
         final Context appCtx = mActivity.getApplicationContext();
         final String fileName = reportFileName();
+        final int qrSizePx = mUi.dp(208);
         new Thread(new Runnable() {
             @Override
             public void run() {
                 DiagnosticExportStore.SavedReport saved = null;
                 String report = null;
                 byte[] reportBytes = null;
+                DiagnosticDownloadServer server = null;
+                Bitmap qrBitmap = null;
+                String downloadUrl = null;
+                String scanHint = "当前未连接局域网或车机热点，无法生成扫码链接；可直接查看报告或从上述路径拷出。";
                 Throwable error = null;
                 try {
                     CarPlayDiagnostics.requestFlushLogs(appCtx);
@@ -513,13 +613,59 @@ final class AboutTabController {
                     if (report != null) {
                         reportBytes = report.getBytes("UTF-8");
                     }
+                    if (saved != null && reportBytes != null) {
+                        final DiagnosticExportStore.SavedReport savedForCallback = saved;
+                        try {
+                            server = CarPlayDiagnostics.startDownloadServer(reportBytes, fileName, new Runnable() {
+                                @Override
+                                public void run() {
+                                    // The phone now holds the report, so the on-unit copy is redundant. Delete it
+                                    // instead of leaving a stale export behind on /sdcard or the USB stick.
+                                    final boolean deleted = savedForCallback.delete(appCtx);
+                                    mMain.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (mActivity.isFinishing()) return;
+                                            if (deleted) {
+                                                mLastDiagPath = "";
+                                                mDiagPathText.setText("报告已通过扫码下载，本地文件已删除");
+                                                mCopyDiagBtn.setVisibility(View.GONE);
+                                                mUi.toast("手机已下载诊断报告，本地文件已删除");
+                                            } else {
+                                                mUi.toast("手机已下载诊断报告（本地文件删除失败）");
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            if (server != null) {
+                                downloadUrl = server.getUrl();
+                                qrBitmap = CarPlayDiagnostics.renderQrBitmap(downloadUrl, qrSizePx);
+                                scanHint = "手机连接车机热点或同一 Wi-Fi 后扫码下载，关闭此窗口或下载一次后链接自动失效。";
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "QR download server unavailable: " + t);
+                            if (server != null) {
+                                try {
+                                    server.close();
+                                } catch (Throwable ignored) {
+                                }
+                                server = null;
+                            }
+                            qrBitmap = null;
+                            downloadUrl = null;
+                        }
+                    }
                 } catch (Throwable t) {
                     error = t;
                     Log.w(TAG, "exportDiagnosticReport failed: " + t);
                 }
                 final DiagnosticExportStore.SavedReport finalSaved = saved;
                 final String finalReport = report;
-                final byte[] finalReportBytes = reportBytes;
+                final DiagnosticDownloadServer finalServer = server;
+                final Bitmap finalQrBitmap = qrBitmap;
+                final String finalDownloadUrl = downloadUrl;
+                final String finalScanHint = scanHint;
                 final Throwable finalError = error;
                 mMain.post(new Runnable() {
                     @Override
@@ -532,8 +678,28 @@ final class AboutTabController {
                         if (mChooseLocationBtn != null) {
                             mChooseLocationBtn.setEnabled(true);
                         }
-                        if (mActivity.isFinishing()) return;
+                        if (mActivity.isFinishing()) {
+                            if (finalServer != null) {
+                                try {
+                                    finalServer.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            if (finalQrBitmap != null && !finalQrBitmap.isRecycled()) {
+                                finalQrBitmap.recycle();
+                            }
+                            return;
+                        }
                         if (finalError != null || finalSaved == null || finalReport == null) {
+                            if (finalServer != null) {
+                                try {
+                                    finalServer.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            if (finalQrBitmap != null && !finalQrBitmap.isRecycled()) {
+                                finalQrBitmap.recycle();
+                            }
                             mDiagPathText.setText("诊断报告保存失败，请检查存储空间或选择其他位置");
                             mCopyDiagBtn.setVisibility(View.GONE);
                             mUi.showConfirmDialog(
@@ -550,7 +716,8 @@ final class AboutTabController {
                                     null);
                             return;
                         }
-                        onDiagnosticReportSaved(finalSaved, finalReport, finalReportBytes, fileName);
+                        onDiagnosticReportSaved(finalSaved, finalReport, fileName,
+                                finalServer, finalQrBitmap, finalDownloadUrl, finalScanHint);
                     }
                 });
             }
@@ -589,8 +756,11 @@ final class AboutTabController {
 
     private void onDiagnosticReportSaved(DiagnosticExportStore.SavedReport saved,
                                          final String report,
-                                         byte[] reportBytes,
-                                         String fileName) {
+                                         String fileName,
+                                         DiagnosticDownloadServer server,
+                                         Bitmap qrBitmap,
+                                         String downloadUrl,
+                                         String scanHint) {
         String displayPath = saved.getFilePath();
         if (TextUtils.isEmpty(displayPath)) {
             displayPath = "Download/CarDeck/" + fileName;
@@ -614,55 +784,6 @@ final class AboutTabController {
                 mActiveExportDialog.dismiss();
             } catch (Throwable ignored) {
             }
-        }
-
-        DiagnosticDownloadServer server = null;
-        Bitmap qrBitmap = null;
-        String downloadUrl = null;
-        String scanHint = "当前未连接局域网或车机热点，无法生成扫码链接；可直接查看报告或从上述路径拷出。";
-        try {
-            if (reportBytes == null) {
-                reportBytes = report.getBytes("UTF-8");
-            }
-            final android.content.Context appCtx = mActivity.getApplicationContext();
-            final boolean savedCopy = saved != null;
-            server = CarPlayDiagnostics.startDownloadServer(reportBytes, fileName, new Runnable() {
-                @Override
-                public void run() {
-                    // The phone now holds the report, so the on-unit copy is redundant. Delete it
-                    // instead of leaving a stale export behind on /sdcard or the USB stick.
-                    final boolean deleted = savedCopy && saved.delete(appCtx);
-                    mMain.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (mActivity.isFinishing()) return;
-                            if (deleted) {
-                                mLastDiagPath = "";
-                                mDiagPathText.setText("报告已通过扫码下载，本地文件已删除");
-                                mCopyDiagBtn.setVisibility(View.GONE);
-                                mUi.toast("手机已下载诊断报告，本地文件已删除");
-                            } else {
-                                mUi.toast(savedCopy
-                                        ? "手机已下载诊断报告（本地文件删除失败）"
-                                        : "手机已下载诊断报告");
-                            }
-                        }
-                    });
-                }
-            });
-            if (server != null) {
-                downloadUrl = server.getUrl();
-                qrBitmap = CarPlayDiagnostics.renderQrBitmap(downloadUrl, mUi.dp(208));
-                scanHint = "手机连接车机热点或同一 Wi-Fi 后扫码下载，关闭此窗口或下载一次后链接自动失效。";
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "QR download server unavailable: " + t);
-            if (server != null) {
-                server.close();
-                server = null;
-            }
-            qrBitmap = null;
-            downloadUrl = null;
         }
 
         mActiveDownloadServer = server;
@@ -759,10 +880,22 @@ final class AboutTabController {
     }
 
     private void openTerminal() {
-        if (mTerminal == null) {
-            mTerminal = new TerminalDialogController(mActivity, mUi);
-        }
-        mTerminal.show();
+        mUi.showConfirmDialog(
+                "打开系统权限终端",
+                "本终端以系统级权限（android.uid.system）运行，误操作可能导致车机系统异常或数据丢失。仅限专业调试使用，确认继续打开吗？",
+                "继续打开",
+                "取消",
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mActivity.isFinishing()) return;
+                        if (mTerminal == null) {
+                            mTerminal = new TerminalDialogController(mActivity, mUi);
+                        }
+                        mTerminal.show();
+                    }
+                },
+                null);
     }
 
     private void startCacheClean() {
@@ -817,6 +950,183 @@ final class AboutTabController {
                 });
             }
         }, "cardeck-cache-size").start();
+    }
+
+    private void refreshBackupUi() {
+        if (mBackupStatusText == null) return;
+        boolean any = FactoryRollback.canRestoreAny(mActivity);
+        boolean self = FactoryRollback.canRestoreSelf(mActivity);
+        mBackupStatusText.setText(FactoryRollback.statusText(mActivity));
+        setChipEnabled(mRestoreBtn, any);
+        setChipEnabled(mUninstallBtn, self);
+    }
+
+    private void setChipEnabled(TextView chip, boolean enabled) {
+        if (chip == null) return;
+        chip.setEnabled(enabled);
+        chip.setAlpha(enabled ? 1f : 0.45f);
+    }
+
+    private void rescanFactoryBackup() {
+        if (mBackupStatusText != null) {
+            mBackupStatusText.setText("正在扫描系统分区与备份目录…");
+        }
+        FactoryBackup.refreshAsync(mActivity, true, new Runnable() {
+            @Override
+            public void run() {
+                refreshBackupUi();
+                List<FactoryBackup.Entry> list = FactoryBackup.report(mActivity);
+                mUi.toast(list.isEmpty()
+                        ? "仍未找到原厂 APK，请把原厂 launcherWT / systemui 的 APK 放到备份目录"
+                        : "已备份 " + list.size() + " 个原厂包");
+            }
+        });
+    }
+
+    private void showBackupDetails() {
+        List<FactoryBackup.Entry> list = FactoryBackup.report(mActivity);
+        StringBuilder sb = new StringBuilder();
+        if (list.isEmpty()) {
+            File ext = FactoryBackup.externalDir();
+            sb.append("尚未抓到原厂 APK。\n\n请把原厂 launcherWT / systemui 的 APK 放进：\n")
+                    .append(ext == null ? "内部存储不可用" : ext.getAbsolutePath())
+                    .append("\n\n然后点“重新扫描备份”。在备份完成前不要卸载本应用。");
+        } else {
+            for (FactoryBackup.Entry e : list) {
+                sb.append(e.packageName).append('\n')
+                        .append("  ").append(e.versionName).append(" (").append(e.versionCode)
+                        .append(")  ").append(FactoryBackup.mb(e.bytes)).append('\n')
+                        .append("  来自 ").append(e.sourcePath).append('\n');
+            }
+            File store = FactoryBackup.storeDir(mActivity);
+            if (store != null) {
+                sb.append("\n存放目录：\n").append(store.getAbsolutePath());
+            }
+        }
+        new AlertDialog.Builder(mActivity)
+                .setTitle("原厂备份详情")
+                .setMessage(sb.toString())
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("重新扫描", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        rescanFactoryBackup();
+                    }
+                })
+                .show();
+    }
+
+    private void onRestoreFactoryClicked() {
+        List<FactoryBackup.Entry> list = FactoryBackup.report(mActivity);
+        if (list.isEmpty()) {
+            mUi.toast("没有原厂备份，已取消恢复");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (FactoryBackup.Entry e : list) {
+            sb.append("- ").append(e.packageName).append(' ').append(e.versionName)
+                    .append(" (").append(e.versionCode).append(")\n");
+        }
+        new AlertDialog.Builder(mActivity)
+                .setTitle("恢复出厂版本")
+                .setMessage("将用备份中的原厂包覆盖安装，并替换当前 CarDeck：\n" + sb
+                        + "\n安装时本应用会被替换，界面会短暂黑屏后由原厂桌面接管。"
+                        + "如果失败，不会删除任何东西，CarDeck 继续可用。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始恢复", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        startFactoryRestore();
+                    }
+                })
+                .show();
+    }
+
+    private void startFactoryRestore() {
+        showFactoryProgress("正在安装原厂版本，完成后由原厂桌面接管…");
+        FactoryRollback.restoreAsync(mActivity, new FactoryRollback.Callback() {
+            @Override
+            public void onDone(String summary, boolean replacedThisBuild) {
+                if (mActivity.isFinishing()) return;
+                if (replacedThisBuild) {
+                    // The install replaced this package; the process is about to die and the
+                    // factory SystemUI takes over. Keep the progress dialog on screen so the user
+                    // is not left with an empty window during the switch.
+                    if (mFactoryProgress != null) {
+                        mFactoryProgress.setTitle("正在切换");
+                        mFactoryProgress.setMessage("原厂版本已安装，正在切换到原厂界面…");
+                    }
+                    return;
+                }
+                dismissFactoryProgress();
+                refreshBackupUi();
+                new AlertDialog.Builder(mActivity)
+                        .setTitle("恢复结果")
+                        .setMessage(summary)
+                        .setPositiveButton("确定", null)
+                        .show();
+            }
+        });
+    }
+
+    private void onUninstallClicked() {
+        if (!FactoryRollback.canRestoreSelf(mActivity)) {
+            mUi.toast("没有当前包的原厂备份，已禁止卸载");
+            return;
+        }
+        File ext = FactoryBackup.externalDir();
+        String dir = ext == null ? "内部存储（不可用）" : ext.getAbsolutePath();
+        new AlertDialog.Builder(mActivity)
+                .setTitle("卸载 CarDeck（本应用）")
+                .setMessage("本机的桌面与状态栏就是 CarDeck 的包，卸载后它们会立刻消失，"
+                        + "直到你重新安装原厂包为止。\n\n卸载前会先把原厂包导出到：\n" + dir
+                        + "\n\n卸载后请马上用原厂安装器（或 ES 文件浏览器）安装该目录里的 APK，"
+                        + "先装 launcherWT，再装 systemui。\n\n"
+                        + "更推荐用“恢复出厂版本”：它会先装原厂包再替换本应用，不会黑屏。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("仍要卸载", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        startSelfUninstall();
+                    }
+                })
+                .show();
+    }
+
+    private void startSelfUninstall() {
+        showFactoryProgress("正在导出原厂备份…");
+        FactoryRollback.uninstallSelfAsync(mActivity, new FactoryRollback.Callback() {
+            @Override
+            public void onDone(String summary, boolean replacedThisBuild) {
+                if (mActivity.isFinishing()) return;
+                dismissFactoryProgress();
+                refreshBackupUi();
+                new AlertDialog.Builder(mActivity)
+                        .setTitle("已取消卸载")
+                        .setMessage(summary)
+                        .setPositiveButton("确定", null)
+                        .show();
+            }
+        });
+    }
+
+    private void showFactoryProgress(String message) {
+        dismissFactoryProgress();
+        mFactoryProgress = new AlertDialog.Builder(mActivity)
+                .setTitle("请稍候")
+                .setMessage(message)
+                .setCancelable(false)
+                .show();
+    }
+
+    private void dismissFactoryProgress() {
+        if (mFactoryProgress == null) return;
+        try {
+            mFactoryProgress.dismiss();
+        } catch (Throwable ignored) {
+            // activity may already be gone
+        }
+        mFactoryProgress = null;
     }
 
     private void onResetAllClicked() {
@@ -992,16 +1302,16 @@ final class AboutTabController {
      * property back. The factory launcher uses this same string to decide whether the 环视行车记录仪
      * tile exists, and SystemUI uses it to pick the dual-zone A/C panel.
      */
-    private String readCarType() {
-        String sim = CarDeckSettings.getString(mActivity, "cardeck_status_sim_cartype");
+    private static String readCarType(Context ctx) {
+        String sim = CarDeckSettings.getString(ctx, "cardeck_status_sim_cartype");
         if (!TextUtils.isEmpty(sim) && !TextUtils.isEmpty(sim.trim())) {
             return sim.trim();
         }
-        String user = CarDeckSettings.getString(mActivity, "cardeck_cartype_override");
+        String user = CarDeckSettings.getString(ctx, "cardeck_cartype_override");
         if (!TextUtils.isEmpty(user) && !TextUtils.isEmpty(user.trim())) {
             return user.trim();
         }
-        return com.android.systemui.car.CarTypeProvider.describe(mActivity);
+        return com.android.systemui.car.CarTypeProvider.describe(ctx);
     }
 
     static String formatBytes(long bytes) {
@@ -1009,7 +1319,8 @@ final class AboutTabController {
     }
 
     void destroy() {
-        mMain.removeCallbacks(mDisarmResetAll);
+        mMain.removeCallbacksAndMessages(null);
+        dismissFactoryProgress();
         closeActiveDownloadServer();
         if (mTerminal != null) {
             mTerminal.dismiss();

@@ -205,7 +205,8 @@ Java_com_android_systemui_carplay_xcertplay_transport_LegacyUsbHostNative_bulkTr
 
     int result = ioctl(file_descriptor, USBDEVFS_BULK, &bulk);
     int saved_errno = errno;
-    (*env)->ReleaseByteArrayElements(env, data, buffer, result >= 0 ? 0 : JNI_ABORT);
+    int is_in = (endpoint & 0x80) != 0;
+    (*env)->ReleaseByteArrayElements(env, data, buffer, (is_in && result >= 0) ? 0 : JNI_ABORT);
 
     if (result < 0) return saved_errno != 0 ? -saved_errno : -EIO;
     return result;

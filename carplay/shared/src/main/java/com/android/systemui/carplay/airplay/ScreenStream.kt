@@ -146,7 +146,7 @@ class ScreenStream(
             stats.reading()
             if (!readInto(input, header, HEADER_LEN)) break
             val bodySize = readU32Le(header, 0)
-            if (bodySize > MAX_BODY) break
+            if (bodySize < 0 || bodySize > MAX_BODY) break
             body = ensure(body, bodySize)
             if (!readInto(input, body, bodySize)) break
             val arrivalNanos = System.nanoTime()
@@ -159,35 +159,43 @@ class ScreenStream(
     private fun onMessage(header: ByteArray, body: ByteArray, bodySize: Int, stats: StreamReceiveStats, arrivalNanos: Long) {
         when (header[OPCODE_OFFSET].toInt() and 0xff) {
             OP_VIDEO_FRAME -> {
-                val payloadLength = if (bodySize >= ScreenCodec.TAG_SIZE) {
-                    bodySize - ScreenCodec.TAG_SIZE
-                } else {
-                    bodySize.coerceAtLeast(0)
-                }
-                val payload = if (bodySize >= ScreenCodec.TAG_SIZE) {
-                    val start = System.nanoTime()
-                    try {
-                        ScreenCodec.decryptFrameInto(key, frameCounter.get(), header, body, bodySize)
-                            .also {
-                                stats.decrypted(System.nanoTime() - start, bodySize)
-                                frameCounter.incrementAndGet()
-                                decryptFailures.set(0)
-                            }
-                    } catch (error: Exception) {
-                        // A single corrupt frame (transient USB bit error, #180) must not
-                        // kill the whole screen stream: the per-frame nonce is an
-                        // independent counter, so consuming this frame's nonce keeps us in
-                        // sync with the iPhone and the stream survives.
-                        val consecutive = decryptFailures.incrementAndGet()
-                        frameCounter.incrementAndGet()
-                        AppLog.w(TAG, "video frame auth failed, skipping frame (consecutive=$consecutive)", error)
-                        onDiagnostic("video frame auth failed, skipped consecutive=$consecutive")
-                        listener.onFrameDropped()
-                        if (consecutive >= MAX_CONSECUTIVE_DECRYPT_FAILURES) throw error
-                        return
+                if (bodySize < ScreenCodec.TAG_SIZE) {
+                    val consecutive = decryptFailures.incrementAndGet()
+                    frameCounter.incrementAndGet()
+                    AppLog.w(
+                        TAG,
+                        "video frame shorter than AEAD tag ($bodySize < ${ScreenCodec.TAG_SIZE}), skipping frame (consecutive=$consecutive)",
+                    )
+                    onDiagnostic("video frame auth failed (short body=$bodySize), skipped consecutive=$consecutive")
+                    listener.onFrameDropped()
+                    if (consecutive >= MAX_CONSECUTIVE_DECRYPT_FAILURES) {
+                        throw IllegalArgumentException(
+                            "video frame shorter than AEAD tag ($bodySize < ${ScreenCodec.TAG_SIZE})",
+                        )
                     }
-                } else {
-                    body.copyOf(payloadLength)
+                    return
+                }
+                val payloadLength = bodySize - ScreenCodec.TAG_SIZE
+                val start = System.nanoTime()
+                val payload = try {
+                    ScreenCodec.decryptFrameInto(key, frameCounter.get(), header, body, bodySize)
+                        .also {
+                            stats.decrypted(System.nanoTime() - start, bodySize)
+                            frameCounter.incrementAndGet()
+                            decryptFailures.set(0)
+                        }
+                } catch (error: Exception) {
+                    // A single corrupt frame (transient USB bit error, #180) must not
+                    // kill the whole screen stream: the per-frame nonce is an
+                    // independent counter, so consuming this frame's nonce keeps us in
+                    // sync with the iPhone and the stream survives.
+                    val consecutive = decryptFailures.incrementAndGet()
+                    frameCounter.incrementAndGet()
+                    AppLog.w(TAG, "video frame auth failed, skipping frame (consecutive=$consecutive)", error)
+                    onDiagnostic("video frame auth failed, skipped consecutive=$consecutive")
+                    listener.onFrameDropped()
+                    if (consecutive >= MAX_CONSECUTIVE_DECRYPT_FAILURES) throw error
+                    return
                 }
                 ScreenCodec.lengthPrefixedToAnnexB(payload, payloadLength)
                 if (firstFrameLogged.compareAndSet(false, true)) {
@@ -279,7 +287,7 @@ object ScreenCodec {
         bodyLength: Int = body.size,
     ): ByteArray {
         if (bodyLength < TAG_SIZE) {
-            return body.copyOf(bodyLength.coerceAtLeast(0))
+            throw IllegalArgumentException("sealed video frame shorter than tag ($bodyLength < $TAG_SIZE)")
         }
         val plainLength = bodyLength - TAG_SIZE
         val storage = VideoFrameBuffers.take(plainLength)

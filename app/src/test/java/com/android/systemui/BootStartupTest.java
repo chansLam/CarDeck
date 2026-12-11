@@ -54,7 +54,8 @@ public class BootStartupTest {
 
         Intent home = application.getNextStartedActivity();
         assertNotNull(home);
-        assertEquals("com.android.systemui.launcher.HomeActivity", home.getComponent().getClassName());
+        // Since 1204k the boot takeover aims at the factory launcher, which still owns HOME.
+        assertEquals("com.android.launcherWT.MainActivity", home.getComponent().getClassName());
         assertEquals(Intent.ACTION_MAIN, home.getAction());
         assertTrue(home.hasCategory(Intent.CATEGORY_HOME));
         assertTrue((home.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0);
@@ -65,6 +66,41 @@ public class BootStartupTest {
     }
 
     @Test
+    public void bootStartsCarPlayWhenAutoConnectIsOn() {
+        Settings.System.putInt(context.getContentResolver(),
+                com.android.systemui.ui.CarDeckSettings.KEY_CARPLAY_AUTOCONNECT, 1);
+        new BootReceiver().onReceive(context, new Intent(Intent.ACTION_BOOT_COMPLETED));
+        assertNull(startedCarPlay());
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(8, TimeUnit.SECONDS);
+        Intent carplay = startedCarPlay();
+        assertNotNull(carplay);
+        assertEquals("com.android.systemui.carplay.CONNECT_START", carplay.getAction());
+        assertEquals("com.android.systemui.carplay.CarPlayConnectService",
+                carplay.getComponent().getClassName());
+    }
+
+    @Test
+    public void bootSkipsCarPlayWhenAutoConnectIsOff() {
+        Settings.System.putInt(context.getContentResolver(),
+                com.android.systemui.ui.CarDeckSettings.KEY_CARPLAY_AUTOCONNECT, 0);
+        new BootReceiver().onReceive(context, new Intent(Intent.ACTION_BOOT_COMPLETED));
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(8, TimeUnit.SECONDS);
+        assertNull(startedCarPlay());
+    }
+
+    private Intent startedCarPlay() {
+        Intent intent;
+        while ((intent = application.getNextStartedService()) != null) {
+            if (intent.getComponent() != null
+                    && "com.android.systemui.carplay.CarPlayConnectService"
+                    .equals(intent.getComponent().getClassName())) {
+                return intent;
+            }
+        }
+        return null;
+    }
+
+    @Test
     public void liveHomeTaskSkipsRecoveryEvenIfPersistedFlagIsZero() {
         Settings.System.putInt(context.getContentResolver(), "cardeck_home_foreground", 0);
         setTopActivity("com.android.systemui.launcher.HomeActivity", 1);
@@ -72,10 +108,9 @@ public class BootStartupTest {
         new BootReceiver().onReceive(context, new Intent(Intent.ACTION_BOOT_COMPLETED));
 
         assertTrue(DesktopWatchdogService.isDesktopForeground(context));
+        // A live desktop task means no recovery launch. The watchdog service is still started —
+        // since 1204k it always claims the role — but it must not steal focus back on its own.
         assertNull(application.getNextStartedActivity());
-        Intent service = application.getNextStartedService();
-        assertTrue(service == null || !DesktopWatchdogService.class.getName().equals(
-                service.getComponent().getClassName()));
     }
 
     @Test

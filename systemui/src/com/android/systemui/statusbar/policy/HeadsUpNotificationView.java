@@ -34,11 +34,33 @@ public class HeadsUpNotificationView extends LinearLayout {
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private FrameLayout mContentHolder;
     private NotificationRecord mRecord;
+    private ObjectAnimator mAnimator;
 
     private final Runnable mDismiss = new Runnable() {
         @Override
         public void run() {
             hide();
+        }
+    };
+
+    private final Runnable mShowAnimRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (mAnimator != null) {
+                mAnimator.cancel();
+            }
+            setTranslationY(-getHeight());
+            mAnimator = ObjectAnimator.ofFloat(HeadsUpNotificationView.this, View.TRANSLATION_Y, 0f);
+            mAnimator.setDuration(200);
+            mAnimator.start();
+        }
+    };
+
+    private final Runnable mHideCommitRunnable = new Runnable() {
+        @Override
+        public void run() {
+            setVisibility(GONE);
+            setTranslationY(0f);
         }
     };
 
@@ -58,9 +80,28 @@ public class HeadsUpNotificationView extends LinearLayout {
         Frost.bindAll(this);
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        mHandler.removeCallbacks(mDismiss);
+        removeCallbacks(mShowAnimRunnable);
+        removeCallbacks(mHideCommitRunnable);
+        if (mAnimator != null) {
+            mAnimator.cancel();
+            mAnimator = null;
+        }
+        super.onDetachedFromWindow();
+    }
+
     public void show(NotificationRecord record) {
         if (record == null || mContentHolder == null) {
             return;
+        }
+        mHandler.removeCallbacks(mDismiss);
+        removeCallbacks(mHideCommitRunnable);
+        removeCallbacks(mShowAnimRunnable);
+        if (mAnimator != null) {
+            mAnimator.cancel();
+            mAnimator = null;
         }
         mRecord = record;
         CarDeckTheme.Palette palette = CarDeckTheme.current(getContext());
@@ -68,33 +109,22 @@ public class HeadsUpNotificationView extends LinearLayout {
         mContentHolder.removeAllViews();
         mContentHolder.addView(buildContent(record, getContext(), palette));
         setVisibility(VISIBLE);
-        mHandler.removeCallbacks(mDismiss);
         mHandler.postDelayed(mDismiss, AUTO_DISMISS_MS);
-
-        post(new Runnable() {
-            @Override
-            public void run() {
-                setTranslationY(-getHeight());
-                ObjectAnimator.ofFloat(HeadsUpNotificationView.this, View.TRANSLATION_Y, 0f)
-                        .setDuration(200)
-                        .start();
-            }
-        });
+        post(mShowAnimRunnable);
     }
 
     public void hide() {
         mHandler.removeCallbacks(mDismiss);
+        removeCallbacks(mShowAnimRunnable);
+        removeCallbacks(mHideCommitRunnable);
+        if (mAnimator != null) {
+            mAnimator.cancel();
+        }
         mRecord = null;
-        ObjectAnimator anim = ObjectAnimator.ofFloat(this, View.TRANSLATION_Y, -getHeight());
-        anim.setDuration(150);
-        anim.start();
-        postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                setVisibility(GONE);
-                setTranslationY(0f);
-            }
-        }, 160);
+        mAnimator = ObjectAnimator.ofFloat(this, View.TRANSLATION_Y, -getHeight());
+        mAnimator.setDuration(150);
+        mAnimator.start();
+        postDelayed(mHideCommitRunnable, 160);
     }
 
     public NotificationRecord getRecord() {

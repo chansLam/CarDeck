@@ -2,16 +2,12 @@
 package com.android.systemui.carplay
 
 import android.content.Context
-import com.android.systemui.carplay.host.R
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
-import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.os.SystemClock
 import android.util.LruCache
 
 /**
@@ -21,8 +17,35 @@ import android.util.LruCache
  * intents only; icons are loaded lazily and downsampled into a small LRU cache.
  */
 object CarAppCatalog {
+    interface DesktopSource {
+        fun desktopApps(): DesktopSnapshot
+        fun logCarPlayApps(message: String)
+    }
 
-    private const val CACHE_TTL_MS = 120_000L
+    data class DesktopSnapshot(val apps: List<App>, val hidden: Int)
+
+    @Volatile
+    private var lastDesktopSnapshot: DesktopSnapshot? = null
+
+    fun cachedDesktopApps(): DesktopSnapshot? = lastDesktopSnapshot
+
+    fun loadDesktopApps(context: Context): DesktopSnapshot? {
+        return try {
+            (context.applicationContext as DesktopSource).desktopApps().also {
+                lastDesktopSnapshot = it
+            }
+        } catch (failure: Exception) {
+            android.util.Log.w("CarDeck.CP", "CP.apps enumeration failed count=" +
+                (lastDesktopSnapshot?.apps?.size ?: 0), failure)
+            lastDesktopSnapshot
+        }
+    }
+
+    fun logDesktopApps(context: Context, snapshot: DesktopSnapshot?, source: String) {
+        val message = "count=${snapshot?.apps?.size ?: 0} hidden=${snapshot?.hidden ?: 0} source=$source"
+        (context.applicationContext as? DesktopSource)?.logCarPlayApps(message)
+    }
+
     private const val ICON_CACHE_ENTRIES = 28
 
     data class App(
@@ -33,14 +56,7 @@ object CarAppCatalog {
         val activityName: String? = null,
     )
 
-    @Volatile
-    private var cache: List<App>? = null
-    @Volatile
-    private var cachedAtElapsed = 0L
-
     private val iconCache = object : LruCache<String, Drawable>(ICON_CACHE_ENTRIES) {}
-
-    fun peek(): List<App>? = cache
 
     /** True when the package is a preinstalled / updated system app. */
     fun isSystemApp(context: Context, packageName: String): Boolean = try {
@@ -49,28 +65,6 @@ object CarAppCatalog {
             flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0
     } catch (_: Exception) {
         false
-    }
-
-    fun isStale(): Boolean {
-        val at = cachedAtElapsed
-        return cache == null || SystemClock.elapsedRealtime() - at >= CACHE_TTL_MS
-    }
-
-    fun invalidate() {
-        cache = null
-        cachedAtElapsed = 0L
-        synchronized(iconCache) { iconCache.evictAll() }
-    }
-
-    fun enumerate(context: Context, forceRefresh: Boolean = false): List<App> {
-        if (!forceRefresh) {
-            val hit = cache
-            if (hit != null && !isStale()) return hit
-        }
-        val list = enumerateFresh(context.applicationContext)
-        cache = list
-        cachedAtElapsed = SystemClock.elapsedRealtime()
-        return list
     }
 
     /** Downsampled icon for [app]; safe to call from the UI thread (cache hit) or a worker. */
@@ -82,62 +76,6 @@ object CarAppCatalog {
         val scaled = loadScaledIcon(context.applicationContext, app, sizePx.coerceAtLeast(24)) ?: return null
         synchronized(iconCache) { iconCache.put(key, scaled) }
         return scaled
-    }
-
-    private fun enumerateFresh(context: Context): List<App> {
-        val pm = context.packageManager
-        val byPackage = LinkedHashMap<String, App>()
-
-        fun add(packageName: String, label: String, launch: Intent, activityName: String?) {
-            // Do NOT exclude DiPlay itself: the home software list intentionally shows the
-            // current app so it can also be uninstalled from the head unit.
-            if (byPackage.containsKey(packageName)) return
-            byPackage[packageName] = App(
-                label = label,
-                launch = launch,
-                packageName = packageName,
-                activityName = activityName,
-            )
-        }
-
-        fun addResolve(info: ResolveInfo) {
-            val activity = info.activityInfo ?: return
-            val packageName = activity.packageName ?: return
-            if (activity.name == "com.android.systemui.carplay.CarAppLauncherActivity") return
-            val launch = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-                setClassName(packageName, activity.name)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val label = try {
-                info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
-            } catch (_: Exception) {
-                null
-            } ?: packageName
-            add(packageName, label, launch, activity.name)
-        }
-
-        // KitKat has no package-visibility filter: LAUNCHER (+ LEANBACK) is enough and avoids a
-        // full getInstalledApplications() scan that loads ApplicationInfo for every package.
-        queryActivities(pm, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
-            .forEach(::addResolve)
-        queryActivities(pm, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))
-            .forEach(::addResolve)
-
-        // 安卓设置：系统设置入口已从 DiPlay 设置面板移除，改为应用列表里的启动图标。
-        // 车机 ROM 常删去 Settings 的 LAUNCHER 入口，这里显式补一个虚拟启动项。
-        byPackage.putIfAbsent(
-            "com.android.settings",
-            App(
-                label = context.getString(R.string.catalog_android_settings),
-                launch = Intent(android.provider.Settings.ACTION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                packageName = "com.android.settings",
-                activityName = null,
-            ),
-        )
-
-        return byPackage.values.sortedBy { it.label.lowercase() }
     }
 
     private fun loadScaledIcon(context: Context, app: App, sizePx: Int): Drawable? {
@@ -177,10 +115,5 @@ object CarAppCatalog {
         }
     }
 
-    private fun queryActivities(pm: PackageManager, intent: Intent): List<ResolveInfo> = try {
-        @Suppress("DEPRECATION")
-        pm.queryIntentActivities(intent, 0)
-    } catch (_: Exception) {
-        emptyList()
-    }
+
 }

@@ -157,23 +157,24 @@ class SwcSourceDispatcherTest {
         assertEquals(listOf("answer", "end"), sink.events)
     }
 
-    @Test fun `SRC triggers map view on short UP and head-unit-only keys are ignored`() {
+    @Test fun `SRC stays with the head unit and volume or voice keys are ignored`() {
         val sink = FakeSink()
         val scheduler = FakeScheduler()
         val dispatcher = SwcSourceDispatcher(sink, scheduler::schedule)
 
-        // SRC short press -> UP triggers map view; LONG_EVENT ignored
-        assertFalse(dispatcher.onKey(key("SRC", HeadUnitKeyState.DOWN), 100L))
-        assertTrue(dispatcher.onKey(key("SRC", HeadUnitKeyState.UP), 180L))
-        assertFalse(dispatcher.onKey(key("SRC", HeadUnitKeyState.LONG_EVENT), 800L))
-        assertFalse(dispatcher.onKey(key("SRC", HeadUnitKeyState.LONG_UP), 1_200L))
-
-        // VR / VOLUP / VOLDOWN / MUTE stay head-unit-only
+        for (state in listOf(
+            HeadUnitKeyState.DOWN,
+            HeadUnitKeyState.UP,
+            HeadUnitKeyState.LONG_EVENT,
+            HeadUnitKeyState.LONG_UP,
+        )) {
+            assertFalse(dispatcher.onKey(key("SRC", state), 100L))
+        }
         for (token in listOf("VR", "VOLUP", "VOLDOWN", "MUTE")) {
             assertFalse(dispatcher.onKey(key(token, HeadUnitKeyState.DOWN), 2_000L))
             assertFalse(dispatcher.onKey(key(token, HeadUnitKeyState.UP), 2_080L))
         }
 
-        assertEquals(listOf("map"), sink.events)
+        assertTrue(sink.events.isEmpty())
     }
 }

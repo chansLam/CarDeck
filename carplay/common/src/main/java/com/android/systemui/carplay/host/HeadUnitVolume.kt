@@ -286,11 +286,18 @@ object HeadUnitVolume {
         }
         try {
             val settings = currentSettings()
+            // Stream 10 (navigation) only exposes 0..10. Using that reading as the MCU
+            // level pins the HUD at 10 and writes 10 back to setNaviVolume.
             val current = when (setTx) {
                 TX_SET_PHONE_VOLUME -> settings?.phoneVolume
                 TX_SET_NAVI_VOLUME -> settings?.navigationVolume
                 else -> settings?.mediaVolume
-            } ?: am.getStreamVolume(stream).coerceIn(0, HEAD_UNIT_OUTPUT_MAX_VOLUME)
+            }
+            if (current == null) {
+                AppLog.w(TAG, "$label stream=$stream skipped: head-unit volume unread")
+                diag("$label s$stream skipped:no-mcu")
+                return
+            }
             val next = nextHeadUnitVolume(current, direction)
             val streamMax = am.getStreamMaxVolume(stream)
             if (am.getStreamVolume(stream) != streamMax) am.setStreamVolume(stream, streamMax, 0)

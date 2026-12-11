@@ -17,7 +17,15 @@ internal class UsbMuxFrameBuffer(private val diagnostic: (String) -> Unit = {}) 
     val bufferedBytes: Int get() = bytes.size
 
     fun append(transfer: ByteArray) {
+        if (transfer.isEmpty()) return
         lastUsbReadBytes = transfer.size
+        val needed = bytes.size.toLong() + transfer.size.toLong()
+        if (needed > MAX_BUFFER_BYTES.toLong()) {
+            bytes = ByteArray(0)
+            optionalReplyPadding = null
+            report("USBMUX receive buffer overflow needed=$needed limit=$MAX_BUFFER_BYTES")
+            throw IphoneUsbException.Protocol("USBMUX receive buffer exceeded $MAX_BUFFER_BYTES bytes")
+        }
         bytes += transfer
     }
 
@@ -126,6 +134,7 @@ internal class UsbMuxFrameBuffer(private val diagnostic: (String) -> Unit = {}) 
         const val HEADER_BYTES = 16
         const val TCP_HEADER_BYTES = 20
         const val MAX_FRAME_BYTES = 65_536
+        const val MAX_BUFFER_BYTES = 256 * 1024
         const val VERSION_BYTES = 20
         const val PADDING_BYTES = 4
         const val MAX_PADDING_REPORTS = 4

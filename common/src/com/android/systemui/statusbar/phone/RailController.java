@@ -62,10 +62,14 @@ public final class RailController {
     public static final int PLATE_VERTICAL_INSET_PX = 10;
 
     private final Context mContext;
+    private final android.os.Handler mMainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
     private LinearLayout mPlate;
     private final List<String> mPkgs = new ArrayList<>();
     private String mActivePkg;
     private Dialog mDialog;
+    private int mPickerGen;
+    private boolean mPickerLoading;
     private SettingsObserver mObserver;
     private CarDeckTheme.Watcher mThemeWatcher;
     private GlassSurface mPlateGlass;
@@ -482,18 +486,52 @@ public final class RailController {
     }
 
     private void showPickerDialog(final String replacePkg) {
+        if ((mDialog != null && mDialog.isShowing()) || mPickerLoading) {
+            return;
+        }
+        mPickerLoading = true;
+        final int gen = ++mPickerGen;
+        final Set<String> pinnedSnapshot = new HashSet<String>(mPkgs);
+        com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                final List<Candidate> loaded = loadCandidates(pinnedSnapshot);
+                final String replaceLabel = replacePkg != null ? label(replacePkg) : null;
+                mMainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != mPickerGen) {
+                            return;
+                        }
+                        mPickerLoading = false;
+                        if (mPlate == null) {
+                            return;
+                        }
+                        if (mContext instanceof android.app.Activity
+                                && ((android.app.Activity) mContext).isFinishing()) {
+                            return;
+                        }
+                        presentPickerDialog(replacePkg, replaceLabel, loaded);
+                    }
+                });
+            }
+        });
+    }
+
+    private void presentPickerDialog(final String replacePkg, final String replaceLabel,
+            final List<Candidate> candidates) {
         if (mDialog != null && mDialog.isShowing()) {
             return;
         }
         final boolean isReplace = replacePkg != null;
-        final List<Candidate> candidates = candidates();
+        final String resolvedLabel = replaceLabel != null ? replaceLabel : replacePkg;
         final CarDeckTheme.Palette palette = CarDeckTheme.current(mContext);
         LinearLayout root = new LinearLayout(mContext);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundDrawable(GlassSurface.forDialog(palette, dp(GlassSurface.RADIUS_DIALOG)));
 
         TextView title = new TextView(mContext);
-        title.setText(isReplace ? "更换侧栏应用（" + label(replacePkg) + "）" : "添加应用到侧栏");
+        title.setText(isReplace ? "更换侧栏应用（" + resolvedLabel + "）" : "添加应用到侧栏");
         title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 28);
         title.setTextColor(palette.textPrimary);
         title.setPadding(dp(24), dp(18), dp(24), dp(6));
@@ -514,7 +552,7 @@ public final class RailController {
 
         if (isReplace) {
             TextView removeBtn = new TextView(mContext);
-            removeBtn.setText("移除此应用（" + label(replacePkg) + "）");
+            removeBtn.setText("移除此应用（" + resolvedLabel + "）");
             removeBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 22);
             removeBtn.setTextColor(CarDeckTheme.SEMANTIC_DANGER);
             removeBtn.setGravity(Gravity.CENTER);
@@ -593,8 +631,13 @@ public final class RailController {
         window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-        mDialog.show();
-        HudMetrics.animateIn(mDialog.getWindow().getDecorView());
+        try {
+            mDialog.show();
+            HudMetrics.animateIn(mDialog.getWindow().getDecorView());
+        } catch (Throwable t) {
+            Log.w(TAG, "show picker dialog failed: " + t);
+            return;
+        }
         com.android.systemui.Diag.data(mContext, "PANEL RAILPICKER",
                 "mode=" + (isReplace ? "replace" : "add")
                         + " w=" + HudMetrics.HUD_WIDTH + " h=wrap x="
@@ -603,17 +646,25 @@ public final class RailController {
     }
 
     private void dismissPicker() {
-        if (mDialog != null && mDialog.isShowing()) {
-            mDialog.dismiss();
+        mPickerGen++;
+        mPickerLoading = false;
+        if (mDialog != null) {
+            try {
+                if (mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+            mDialog = null;
         }
     }
 
-    private List<Candidate> candidates() {
+    private List<Candidate> loadCandidates(Set<String> pinned) {
         // Share the exact same unfiltered launchable app catalog and sanitized labels as DesktopApps.
         List<CarApp> apps = com.android.systemui.car.AppCatalog.loadLaunchableApps(mContext, null);
         List<Candidate> out = new ArrayList<>(apps.size());
         for (CarApp app : apps) {
-            if (mPkgs.contains(app.pkg)) {
+            if (pinned.contains(app.pkg)) {
                 continue;
             }
             Drawable icon = app.iconDrawable != null ? app.iconDrawable : iconFor(app);

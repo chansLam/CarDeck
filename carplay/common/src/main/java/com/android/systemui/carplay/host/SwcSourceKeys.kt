@@ -16,13 +16,13 @@ import com.android.systemui.carplay.util.AppLog
  * Steering wheel in source hand-off mode.
  *
  * CarPlay has asked `coagent.source` for `CARLIFE`; `WT_MusicKeyManager` sees that source and
- * returns before handling `NEXT`, `PRE` or `SRC`. This receiver then consumes the ordinary
- * `KEY_CHANGED` notice. Nothing is swallowed globally, so the factory volume, mute and voice
- * paths keep working, and an unmapped key needs no re-broadcast.
+ * returns before handling `NEXT` or `PRE`. This receiver then consumes those keys. SRC is not
+ * a CarPlay key. Nothing is swallowed globally, so the factory volume, mute and voice paths
+ * keep working, and an unmapped key needs no re-broadcast.
  *
  * 只认本车原有方控的固定键名（不支持通用方控 / 学习）。状态语义对齐车机固件 `KeyHandleService`：
  *  - `NEXT` / `PRE`：短按在 `UP` 触发切歌；长按 `LONG_EVENT` 开始按节流周期发送快进/快退，`LONG_UP` 停止。
- *  - `SRC`：短按在 `UP` 触发切地图视图（避免长按 SRC 息屏时误触）。
+ *  - `SRC`：不消费，留给车机切源。
  *  - `TEL` / `HANDUP`：仅当 CarPlay 会话存在活动通话（含响铃/拨出/通话中/保持）时在 `UP` 消费，
  *    避免与车机原厂蓝牙通话路径双响应。
  */

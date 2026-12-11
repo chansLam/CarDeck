@@ -59,12 +59,12 @@ public final class Frost {
             return;
         }
         try {
-            ensureBlurNonBlocking(root, palette);
             int sig = paletteSig(palette);
             Object prev = root.getTag(TAG_PALETTE_KEY);
             if (prev instanceof Integer && ((Integer) prev).intValue() == sig) {
                 return;
             }
+            ensureBlurNonBlocking(root, palette);
             applyThemeTree(root, palette);
             root.setTag(TAG_PALETTE_KEY, Integer.valueOf(sig));
         } catch (Throwable t) {

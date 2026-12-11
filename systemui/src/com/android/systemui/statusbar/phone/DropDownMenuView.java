@@ -72,6 +72,33 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     private int mLastBtState = -1;
     private int mLastMuteState = -1;
     private String mLastNotificationSig;
+    /**
+     * Factory row behaviour: a tap opens the notification and folds the panel, the veto disc and a
+     * left swipe clear that one row. Both paths go through the listener service so the platform
+     * stack stays in sync.
+     */
+    private final NotificationRowBinder.Actions mRowActions =
+            new NotificationRowBinder.Actions() {
+                @Override
+                public void onOpened(NotificationRecord record) {
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            collapse();
+                        }
+                    });
+                }
+
+                @Override
+                public void onDismissed(NotificationRecord record) {
+                    SystemUiNotificationListener listener =
+                            SystemUiNotificationListener.getInstance();
+                    if (listener != null) {
+                        listener.cancel(record);
+                    }
+                    NotificationStack.get().remove(record.key);
+                }
+            };
     private TextView mMediaTitle;
     private TextView mMediaArtist;
     private TextView mMediaPlay;
@@ -115,6 +142,8 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
             mDownOnPlate = isOnPlate(event.getX(), event.getY());
         } else if (event.getActionMasked() == MotionEvent.ACTION_UP && !mDownOnPlate) {
+            com.android.systemui.Diag.data(getContext(), "PANEL SHADE",
+                    "backdrop collapse x=" + (int) event.getX() + " y=" + (int) event.getY());
             collapse();
             return true;
         }
@@ -168,41 +197,33 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         }
 
         mWifi = (ImageView) findViewById(R.id.wifi_wt);
-        if (mWifi != null) {
-            mWifi.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    toggleWifi();
-                }
-            });
-        }
+        bindToggleTarget(mWifi, new Runnable() {
+            @Override
+            public void run() {
+                toggleWifi();
+            }
+        });
         mBluetooth = (ImageView) findViewById(R.id.bluetooth_wt);
-        if (mBluetooth != null) {
-            mBluetooth.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    toggleBluetooth();
-                }
-            });
-        }
+        bindToggleTarget(mBluetooth, new Runnable() {
+            @Override
+            public void run() {
+                toggleBluetooth();
+            }
+        });
         mMute = (ImageView) findViewById(R.id.mute_wt);
-        if (mMute != null) {
-            mMute.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    toggleMute();
-                }
-            });
-        }
+        bindToggleTarget(mMute, new Runnable() {
+            @Override
+            public void run() {
+                toggleMute();
+            }
+        });
         mScreenOff = findViewById(R.id.close_screen_wt);
-        if (mScreenOff != null) {
-            mScreenOff.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    goToSleep();
-                }
-            });
-        }
+        bindToggleTarget(mScreenOff, new Runnable() {
+            @Override
+            public void run() {
+                goToSleep();
+            }
+        });
         mIdleDiscViews = new View[] {
                 close,
                 findViewById(R.id.duomeiti_jian),
@@ -213,6 +234,26 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         bindMediaStrip();
         bindBrightness();
         bindNotifications();
+    }
+
+    /**
+     * The disc is only 76 px inside a much wider column. Clicks on the label or the
+     * padding used to miss that disc and land on the neighbouring column, so the
+     * switch next to the one the driver pressed changed instead.
+     */
+    private void bindToggleTarget(View icon, final Runnable action) {
+        if (icon == null || action == null) {
+            return;
+        }
+        icon.setClickable(false);
+        View target = icon.getParent() instanceof View ? (View) icon.getParent() : icon;
+        target.setClickable(true);
+        target.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                action.run();
+            }
+        });
     }
 
     private void bindMediaVolume() {
@@ -395,8 +436,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     }
 
     private void bindNotifications() {
-        mPile = (NotificationRowLayout) findViewById(R.id.latestItems);
-        mNoNotifications = (TextView) findViewById(R.id.no_notifications_text);
+        mPile = (NotificationRowLayout) findViewById(R.id.latestItems);        mNoNotifications = (TextView) findViewById(R.id.no_notifications_text);
         mNotifyCount = (TextView) findViewById(R.id.cardeck_shade_notify_count);
         mClearAllButton = findViewById(R.id.wt_clear_all_button);
         if (mClearAllButton != null) {
@@ -407,12 +447,12 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
                     if (listener != null) {
                         listener.cancelAll();
                     }
+                    // Factory clear-all wipes the clearable rows at once; ongoing notifications stay.
+                    NotificationStack.get().clearClearable();
                 }
             });
         }
         refreshNotifications();
-        NotificationStack.get().addListener(this);
-        mNotifListenerRegistered = true;
     }
 
     @Override
@@ -438,7 +478,8 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         mPile.removeAllViews();
         int rowHeight = mPile.getRowHeight();
         for (NotificationRecord record : records) {
-            View row = NotificationRowBinder.createRow(getContext(), record, rowHeight);
+            View row = NotificationRowBinder.createRow(getContext(), record, rowHeight,
+                    mRowActions);
             mPile.addView(row, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     rowHeight > 0 ? rowHeight : ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -494,6 +535,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         MediaStateHub.removeListener(mMediaListener);
         if (mAirCard != null) {
             mAirCard.detach();
+            mAirCard = null;
         }
         if (mNotifListenerRegistered) {
             NotificationStack.get().removeListener(this);
@@ -662,9 +704,11 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     private void toggleWifi() {
         CarStateHub hub = CarStateHub.get(getContext());
         hub.refresh();
-        hub.setWifiEnabled(!hub.isWifiEnabled());
+        boolean next = !hub.isWifiEnabled();
+        paintToggle(mWifi, next);
+        mLastWifiState = next ? 1 : 0;
+        hub.setWifiEnabled(next);
         WTClickAgent.onEvent(getContext(), BuriedPointUtil.WIFI);
-        syncToggles();
     }
 
     private boolean isBluetoothEnabled() {
@@ -680,28 +724,64 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         if (!hub.isBluetoothAvailable()) {
             return;
         }
-        hub.setBluetoothEnabled(!hub.isBluetoothEnabled());
+        boolean next = !hub.isBluetoothEnabled();
+        hub.setBluetoothEnabled(next);
+        paintToggle(mBluetooth, next);
+        mLastBtState = next ? 1 : 0;
         WTClickAgent.onEvent(getContext(), BuriedPointUtil.BLUETOOTH);
-        syncToggles();
+    }
+
+    /** Paints one disc immediately so the pressed switch is the one that changes. */
+    private void paintToggle(View icon, boolean on) {
+        if (!(icon instanceof ImageView)) {
+            return;
+        }
+        ImageView image = (ImageView) icon;
+        CarDeckTheme.Palette palette = CarDeckTheme.current(getContext());
+        image.setBackground(Frost.discDrawable(palette, on));
+        image.setColorFilter(on ? palette.accentBright : palette.textPrimary, PorterDuff.Mode.SRC_IN);
+        image.setAlpha(on ? 1f : 0.72f);
     }
 
     private void toggleMute() {
-        try {
-            HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(getContext());
-            if (hw.isAvailable()) {
-                HeadUnitVolumeBridge.Snapshot after = hw.toggleMute();
-                Diag.data(getContext(), "VOLUME.shade", "mute hw="
-                        + (after != null && after.muted));
-            } else {
-                boolean muted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
-                mAudioManager.setStreamMute(AudioManager.STREAM_MUSIC, !muted);
-                Diag.data(getContext(), "VOLUME.shade", "mute stream=" + !muted);
+        final Context appCtx = getContext().getApplicationContext() != null
+                ? getContext().getApplicationContext() : getContext();
+        final HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(appCtx);
+        if (hw.isAvailable()) {
+            boolean optimistic = mLastMuteState != 1;
+            paintToggle(mMute, optimistic);
+            mLastMuteState = optimistic ? 1 : 0;
+            com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        final HeadUnitVolumeBridge.Snapshot after = hw.toggleMute();
+                        final boolean actual = after != null && after.muted;
+                        Diag.data(appCtx, "VOLUME.shade", "mute hw=" + actual);
+                        post(new Runnable() {
+                            @Override
+                            public void run() {
+                                paintToggle(mMute, actual);
+                                mLastMuteState = actual ? 1 : 0;
+                            }
+                        });
+                    } catch (Throwable t) {
+                        Log.w(TAG, "toggle mute failed: " + t);
+                    }
+                }
+            });
+        } else {
+            try {
+                boolean next = !mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+                mAudioManager.setStreamMute(AudioManager.STREAM_MUSIC, next);
+                paintToggle(mMute, next);
+                mLastMuteState = next ? 1 : 0;
+                Diag.data(getContext(), "VOLUME.shade", "mute stream=" + next);
+            } catch (Throwable t) {
+                Log.w(TAG, "toggle mute failed: " + t);
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "toggle mute failed: " + t);
         }
         WTClickAgent.onEvent(getContext(), BuriedPointUtil.MUTE);
-        syncToggles();
     }
 
     private void goToSleep() {

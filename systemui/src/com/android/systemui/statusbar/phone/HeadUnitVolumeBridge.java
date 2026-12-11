@@ -61,8 +61,8 @@ public final class HeadUnitVolumeBridge {
      * "minus" look like "plus" once the readback caught up. For a short window we step from our
      * own target instead.
      */
-    private int mPendingVolume = -1;
-    private long mPendingAt;
+    private volatile int mPendingVolume = -1;
+    private volatile long mPendingAt;
     private static final long PENDING_WINDOW_MS = 900L;
 
     /** Snapshot of the MCU volume channels read from {@code getSettingsInfo()}. */

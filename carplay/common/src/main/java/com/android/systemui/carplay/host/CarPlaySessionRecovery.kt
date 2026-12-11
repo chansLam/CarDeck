@@ -78,6 +78,7 @@ internal class CarPlaySessionRecovery(context: Context) {
         connectedReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action != ConnectBroadcasts.ACTION_CONNECTED) return
+                if (!ConnectBroadcasts.isTrustedInternal(appContext, intent)) return
                 // Passive state-query replies (e.g. opening the Settings CarPlay tab) must NEVER
                 // auto-launch CarPlayHostActivity.
                 if (intent.getBooleanExtra(ConnectBroadcasts.EXTRA_STATE_QUERY_ONLY, false)) return

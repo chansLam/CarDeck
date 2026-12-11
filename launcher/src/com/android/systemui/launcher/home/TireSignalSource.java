@@ -8,6 +8,7 @@ import com.incall.proxy.can.TpmsInfo.TyreWarningState;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
 import android.database.ContentObserver;
 import android.os.Binder;
 import android.os.Handler;
@@ -96,8 +97,16 @@ final class TireSignalSource {
     private static final int CB_TPMS_INFO = 4;
     private static final int CB_ECO_INFO = 6;
     private static final int CB_MAINTAIN_INFO = 9;
+    /** {@code onCarSettingsChangeNotify(option, value)} — light height, smart ventilate, … */
+    private static final int CB_CAR_SETTINGS = 14;
     private static final int CB_CAR_COMPUTER_INFO = 15;
     private static final int CB_TOTAL_ODOMETER = 23;
+    /** Same relay SystemUI listens on; the launcher owns the one working callback slot. */
+    static final String ACTION_CAN_CAR_SETTINGS =
+            "com.android.systemui.cardeck.action.CAN_CAR_SETTINGS";
+    static final String EXTRA_CAN_OPTION = "option";
+    static final String EXTRA_CAN_VALUE = "value";
+    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
 
     private static final String SERVICE_SOURCE = "coagent.source";
     private static final String SOURCE_DESCRIPTOR =
@@ -110,8 +119,7 @@ final class TireSignalSource {
     private static final int CB_SOURCE_PROTOCOL = 3;
 
     private static final long MCU_DTE_REQUEST_INTERVAL_MS = 30000L;
-    private static final float MIN_PLAUSIBLE_BAR = 0.2f;
-    private static final float MAX_PLAUSIBLE_BAR = 8.0f;
+    private static final long REJECT_LOG_INTERVAL_MS = 60_000L;
 
     /** One snapshot of everything the card renders. Pressures in bar, NaN = unknown. */
     static final class Snapshot {
@@ -144,25 +152,31 @@ final class TireSignalSource {
     }
 
     private final Context mContext;
-    private final Listener mListener;
+    private volatile Listener mListener;
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private Handler mWorker;
+    private volatile Handler mWorker;
     private HandlerThread mThread;
     private ContentObserver mObserver;
 
     // Synchronized via mReal / mIncallReal locks (mutated from Binder callback threads & worker).
     private final Snapshot mReal = new Snapshot();
     private final Snapshot mIncallReal = new Snapshot();
+    private final Snapshot mLastPressure = new Snapshot();
+    private long mLastCanRejectAt = -1;
+    private long mLastIncallRejectAt = -1;
     /** Standalone warning flags from incall.canstatus (-1 = unknown, 0 = normal, 1 = warn, 2 = alarm). */
     private final int[] mIncallWarn = {-1, -1, -1, -1};
     private IBinder mCan;
+    private IBinder.DeathRecipient mCanDeath;
     private IBinder mCallback;
     private boolean mRegistered;
     private IBinder mSourceBinder;
+    private IBinder.DeathRecipient mSourceDeath;
     private IBinder mSourceCallback;
     private boolean mSourceRegistered;
     private long mLastMcuDteRequestAt;
     private IBinder mIncallBinder;
+    private IBinder.DeathRecipient mIncallDeath;
     private Binder mIncallListener;
     private boolean mIncallRegistered;
     private volatile boolean mIncallHasData;
@@ -173,13 +187,14 @@ final class TireSignalSource {
     private String mLastTpmsDiag;
     private volatile String mLastIncallDiag;
     private volatile boolean mRunning;
+    private volatile boolean mPaused;
 
     /** Re-pulls the CAN snapshot while the card is alive: callbacks only fire on change. */
     private final Runnable mPoller = new Runnable() {
         @Override
         public void run() {
             Handler worker = mWorker;
-            if (!mRunning || worker == null) {
+            if (!mRunning || mPaused || worker == null) {
                 return;
             }
             if (!"sim".equals(mode())) {
@@ -190,12 +205,15 @@ final class TireSignalSource {
                 maybeRequestMcuDteLocked(false);
                 refreshLocked();
             }
-            worker.postDelayed(this, 5000L);
+            if (mRunning && !mPaused) {
+                worker.postDelayed(this, 5000L);
+            }
         }
     };
 
     TireSignalSource(Context context, Listener listener) {
-        mContext = context;
+        mContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
         mListener = listener;
         mReal.real = false;
     }
@@ -223,11 +241,26 @@ final class TireSignalSource {
             @Override
             public void run() {
                 refreshLocked();
-                if (mRunning) {
+                if (mRunning && !mPaused) {
                     worker.postDelayed(mPoller, 5000L);
                 }
             }
         });
+    }
+
+    void setPaused(boolean paused) {
+        if (mPaused == paused) {
+            return;
+        }
+        mPaused = paused;
+        Handler worker = mWorker;
+        if (worker == null || !mRunning) {
+            return;
+        }
+        worker.removeCallbacks(mPoller);
+        if (!paused) {
+            worker.post(mPoller);
+        }
     }
 
     void stop() {
@@ -235,11 +268,15 @@ final class TireSignalSource {
             return;
         }
         mRunning = false;
+        mListener = null;
         com.android.systemui.core.perf.MainThreadAndObservers
                 .unregisterObserverSafe(mContext, mObserver);
         final HandlerThread thread = mThread;
         final Handler worker = mWorker;
+        mWorker = null;
+        mThread = null;
         if (worker != null) {
+            worker.removeCallbacksAndMessages(null);
             worker.post(new Runnable() {
                 @Override
                 public void run() {
@@ -251,9 +288,9 @@ final class TireSignalSource {
                     }
                 }
             });
+        } else if (thread != null) {
+            thread.quit();
         }
-        mWorker = null;
-        mThread = null;
     }
 
     // ------------------------------------------------------------------ worker thread
@@ -264,6 +301,9 @@ final class TireSignalSource {
     }
 
     private void refreshLocked() {
+        if (!mRunning) {
+            return;
+        }
         String mode = mode();
         boolean useReal = false;
         if ("sim".equals(mode)) {
@@ -286,7 +326,6 @@ final class TireSignalSource {
             boolean anyIncall;
             synchronized (mReal) {
                 for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
-                    snapshot.pressure[i] = mReal.pressure[i];
                     snapshot.state[i] = mReal.state[i];
                 }
                 snapshot.rangeKm = mReal.rangeKm;
@@ -295,10 +334,11 @@ final class TireSignalSource {
             }
             synchronized (mIncallReal) {
                 for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
-                    if (!Float.isNaN(mIncallReal.pressure[i])) {
-                        snapshot.pressure[i] = mIncallReal.pressure[i];
+                    if (!Float.isNaN(mIncallReal.pressure[i])
+                            && snapshot.state[i] == CarOutlineView.STATE_NO_SIGNAL) {
                         snapshot.state[i] = mIncallReal.state[i];
-                    } else if (mIncallWarn[i] > 0) {
+                    }
+                    if (mIncallWarn[i] > 0) {
                         // Escalate warning from incall.canstatus when CAN hasn't already flagged
                         // a more severe alarm on this wheel.
                         if (mIncallWarn[i] >= 2) {
@@ -325,6 +365,12 @@ final class TireSignalSource {
             mSource = "sim";
             snapshot = readSim();
         }
+        if (useReal) {
+            synchronized (mLastPressure) {
+                System.arraycopy(mLastPressure.pressure, 0, snapshot.pressure, 0,
+                        snapshot.pressure.length);
+            }
+        }
         publish(snapshot);
     }
 
@@ -349,7 +395,7 @@ final class TireSignalSource {
             reply.readException();
             mIncallRegistered = true;
             try {
-                mIncallBinder.linkToDeath(new IBinder.DeathRecipient() {
+                IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
                     @Override
                     public void binderDied() {
                         Handler worker = mWorker;
@@ -359,6 +405,7 @@ final class TireSignalSource {
                                 public void run() {
                                     mIncallRegistered = false;
                                     mIncallBinder = null;
+                                    mIncallDeath = null;
                                     mIncallHasData = false;
                                     synchronized (mIncallReal) {
                                         for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
@@ -375,7 +422,9 @@ final class TireSignalSource {
                             });
                         }
                     }
-                }, 0);
+                };
+                mIncallBinder.linkToDeath(death, 0);
+                mIncallDeath = death;
             } catch (Throwable ignored) {
                 // linkToDeath is best effort; next refresh checks isBinderAlive().
             }
@@ -393,6 +442,13 @@ final class TireSignalSource {
     }
 
     private void unregisterIncallLocked() {
+        if (mIncallBinder != null && mIncallDeath != null) {
+            try {
+                mIncallBinder.unlinkToDeath(mIncallDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mIncallDeath = null;
         if (mIncallRegistered && mIncallBinder != null) {
             try {
                 Parcel data = Parcel.obtain();
@@ -593,6 +649,7 @@ final class TireSignalSource {
         float[] pressure = new float[CarOutlineView.WHEEL_COUNT];
         int[] state = new int[CarOutlineView.WHEEL_COUNT];
         int[] warnOut = {-1, -1, -1, -1};
+        StringBuilder rejected = new StringBuilder();
 
         for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
             pressure[i] = Float.NaN;
@@ -610,17 +667,17 @@ final class TireSignalSource {
                 continue;
             }
             double value = o.optDouble(PRESSURE_KEYS[i], Double.NaN);
-            if (Double.isNaN(value) || value <= 0) {
-                continue;
-            }
             float bar = toBar((float) value);
-            if (bar < MIN_PLAUSIBLE_BAR || bar > MAX_PLAUSIBLE_BAR) {
+            state[i] = warnOut[i] >= 2 ? CarOutlineView.STATE_ALARM
+                    : warnOut[i] == 1 ? CarOutlineView.STATE_WARNING
+                    : warnOut[i] == 0 ? CarOutlineView.STATE_NORMAL
+                    : CarOutlineView.STATE_NO_SIGNAL;
+            String reason = pressureRejection(bar, state[i]);
+            if (reason != null) {
+                appendRejection(rejected, i, value, bar, state[i], reason);
                 continue;
             }
             pressure[i] = bar;
-            state[i] = warnOut[i] >= 2 ? CarOutlineView.STATE_ALARM
-                    : warnOut[i] == 1 ? CarOutlineView.STATE_WARNING
-                    : CarOutlineView.STATE_NORMAL;
             pressureChanged = true;
         }
 
@@ -637,6 +694,7 @@ final class TireSignalSource {
             if (pressureChanged) {
                 for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
                     if (!Float.isNaN(pressure[i])) {
+                        rememberPressure(i, pressure[i]);
                         mIncallReal.pressure[i] = pressure[i];
                         mIncallReal.state[i] = state[i];
                     }
@@ -654,6 +712,7 @@ final class TireSignalSource {
             }
             mIncallReal.real = pressureChanged || hasTrip || warnChanged;
         }
+        logRejectedPressure(false, rejected);
         if (pressureChanged || hasTrip || warnChanged) {
             mIncallHasData = true;
             mIncallReason = "json ok p=" + (pressureChanged ? "yes" : "no")
@@ -724,7 +783,7 @@ final class TireSignalSource {
             mCan.transact(TX_REGISTER_CALLBACK, data, reply, 0);
             reply.readException();
             mRegistered = true;
-            mCan.linkToDeath(new IBinder.DeathRecipient() {
+            IBinder.DeathRecipient canDeath = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
                     Handler worker = mWorker;
@@ -734,6 +793,7 @@ final class TireSignalSource {
                             public void run() {
                                 mRegistered = false;
                                 mCan = null;
+                                mCanDeath = null;
                                 synchronized (mReal) {
                                     for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
                                         mReal.state[i] = CarOutlineView.STATE_NO_SIGNAL;
@@ -749,7 +809,9 @@ final class TireSignalSource {
                         });
                     }
                 }
-            }, 0);
+            };
+            mCan.linkToDeath(canDeath, 0);
+            mCanDeath = canDeath;
             Log.i(TAG, "coagent.can callback registered");
             mCanReason = "registered";
         } catch (Throwable t) {
@@ -769,8 +831,16 @@ final class TireSignalSource {
     }
 
     private void unregisterLocked() {
+        if (mCan != null && mCanDeath != null) {
+            try {
+                mCan.unlinkToDeath(mCanDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mCanDeath = null;
         if (!mRegistered || mCan == null) {
             mRegistered = false;
+            mCan = null;
             return;
         }
         Parcel data = Parcel.obtain();
@@ -786,6 +856,7 @@ final class TireSignalSource {
             reply.recycle();
             data.recycle();
             mRegistered = false;
+            mCan = null;
         }
     }
 
@@ -961,6 +1032,11 @@ final class TireSignalSource {
                                     });
                                 }
                             }
+                        } else if (code == CB_CAR_SETTINGS) {
+                            data.enforceInterface(CAN_CALLBACK_DESCRIPTOR);
+                            String option = data.readString();
+                            String value = data.readString();
+                            relayCarSetting(option, value);
                         } else if (code == CB_TOTAL_ODOMETER) {
                             data.enforceInterface(CAN_CALLBACK_DESCRIPTOR);
                             if (applyTotalOdometerFloat(data.readFloat())) {
@@ -989,15 +1065,38 @@ final class TireSignalSource {
     }
 
     /**
+     * Relays {@code onCarSettingsChangeNotify} to SystemUI.
+     *
+     * <p>{@code coagent.can} behaves like a single-slot callback proxy: the launcher is the client
+     * whose binder keeps receiving (TPMS keeps refreshing), while a second registration from
+     * SystemUI can silently replace or be replaced. Car settings therefore never reach SystemUI on
+     * its own, which is why the headlight-height plate never came up. Every option/value pair is
+     * forwarded and SystemUI decides what to display.
+     */
+    private void relayCarSetting(String option, String value) {
+        if (option == null) {
+            return;
+        }
+        Diag.data(mContext, "CAN.setting", option + "=" + value);
+        try {
+            Intent intent = new Intent(ACTION_CAN_CAR_SETTINGS);
+            intent.setPackage(SYSTEMUI_PACKAGE);
+            intent.putExtra(EXTRA_CAN_OPTION, option);
+            intent.putExtra(EXTRA_CAN_VALUE, value);
+            mContext.sendBroadcast(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "car setting relay failed: " + t);
+        }
+    }
+
+    /**
      * Decodes {@link TpmsInfo} from {@code coagent.can}.
      *
-     * <p>When the vehicle is parked or sensors have just woken up, the MCU often reports
-     * {@code mStatus=LAST} or {@code signalReliable=false} while still holding the last valid
-     * pressures. Accept any plausible bar pressure unless the wheel is explicitly flagged
-     * {@code LOST_SENSOR_WARN} / {@code SENSOR_FAILURE} or out of range.
+     * <p>Wheel status drives the display colours independently of pressure acceptance.
      */
     private void parseTpms(Parcel in) {
         TpmsInfo info = TpmsInfo.CREATOR.createFromParcel(in);
+        StringBuilder rejected = new StringBuilder();
         synchronized (mReal) {
             float[] raw = {info.pressureFL, info.pressureFR, info.pressureRL, info.pressureRR};
             TyreWarningState[] warn = {info.warningFL, info.warningFR, info.warningRL, info.warningRR};
@@ -1008,20 +1107,18 @@ final class TireSignalSource {
                 int state = mapWarning(warn[i], tempWarn[i]);
                 float value = raw[i];
                 float bar = Float.isNaN(value) ? Float.NaN : toBar(value);
-                boolean sensorLost = state == CarOutlineView.STATE_NO_SIGNAL;
-                boolean plausible = !Float.isNaN(bar) && value > 0f
-                        && bar >= MIN_PLAUSIBLE_BAR && bar <= MAX_PLAUSIBLE_BAR;
-                boolean usable = plausible && !sensorLost;
-                if (!usable) {
-                    state = CarOutlineView.STATE_NO_SIGNAL;
-                } else {
+                String reason = pressureRejection(bar, state);
+                if (reason == null) {
                     anyUsable = true;
+                    rememberPressure(i, bar);
+                } else {
+                    appendRejection(rejected, i, value, bar, state, reason);
                 }
                 mReal.state[i] = state;
-                mReal.pressure[i] = usable ? bar : Float.NaN;
             }
             mReal.real = anyUsable || mReal.rangeKm > 0 || mReal.odometerKm > 0;
         }
+        logRejectedPressure(true, rejected);
         mCanReason = (mReal.real ? "tpms ok" : "tpms unusable")
                 + " fl=" + info.pressureFL + " fr=" + info.pressureFR
                 + " rl=" + info.pressureRL + " rr=" + info.pressureRR
@@ -1161,7 +1258,7 @@ final class TireSignalSource {
             reply.readException();
             mSourceRegistered = true;
             try {
-                mSourceBinder.linkToDeath(new IBinder.DeathRecipient() {
+                IBinder.DeathRecipient srcDeath = new IBinder.DeathRecipient() {
                     @Override
                     public void binderDied() {
                         Handler worker = mWorker;
@@ -1171,12 +1268,15 @@ final class TireSignalSource {
                                 public void run() {
                                     mSourceRegistered = false;
                                     mSourceBinder = null;
+                                    mSourceDeath = null;
                                     mSourceReason = "binder died";
                                 }
                             });
                         }
                     }
-                }, 0);
+                };
+                mSourceBinder.linkToDeath(srcDeath, 0);
+                mSourceDeath = srcDeath;
             } catch (Throwable ignored) {
                 // best effort
             }
@@ -1194,6 +1294,13 @@ final class TireSignalSource {
     }
 
     private void unregisterSourceLocked() {
+        if (mSourceBinder != null && mSourceDeath != null) {
+            try {
+                mSourceBinder.unlinkToDeath(mSourceDeath, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        mSourceDeath = null;
         if (mSourceRegistered && mSourceBinder != null) {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -1347,6 +1454,41 @@ final class TireSignalSource {
         return CarOutlineView.STATE_WARNING;
     }
 
+    /** Each wheel rejects non-physical values, including a sentinel repeated on all four. */
+    static String pressureRejection(float bar, int state) {
+        if (Float.isNaN(bar) || Float.isInfinite(bar)) return "non-finite";
+        // 0.8–3.2 bar covers every road-car tyre; 350 kPa (3.5 bar) and 0 sentinels fall outside.
+        if (bar < 0.8f || bar > 3.2f) return "out-of-range";
+        // A real low/high reading must still be shown (the colour carries the warning), so only
+        // "sensor lost / no signal" discards the number.
+        return state == CarOutlineView.STATE_NO_SIGNAL ? "wheel-status" : null;
+    }
+
+    private void rememberPressure(int wheel, float bar) {
+        synchronized (mLastPressure) {
+            mLastPressure.pressure[wheel] = bar;
+        }
+    }
+
+    private static void appendRejection(StringBuilder rejected, int wheel, double raw,
+            float bar, int state, String reason) {
+        rejected.append(" wheel=").append(wheel).append(" raw=").append(raw)
+                .append(" bar=").append(bar).append(" state=").append(state)
+                .append(" reason=").append(reason);
+    }
+
+    private void logRejectedPressure(boolean can, StringBuilder rejected) {
+        if (rejected.length() == 0) return;
+        synchronized (mLastPressure) {
+            long now = SystemClock.elapsedRealtime();
+            long last = can ? mLastCanRejectAt : mLastIncallRejectAt;
+            if (last >= 0 && now - last < REJECT_LOG_INTERVAL_MS) return;
+            if (can) mLastCanRejectAt = now;
+            else mLastIncallRejectAt = now;
+        }
+        Diag.data(mContext, "TPMS.reject", "source=" + (can ? "can" : "incall") + rejected);
+    }
+
     /** The proxy reports either bar or kPa depending on the vehicle; normalise to bar. */
     static float toBar(float value) {
         return value > 20f ? value / 100f : value;
@@ -1382,8 +1524,9 @@ final class TireSignalSource {
         mMain.post(new Runnable() {
             @Override
             public void run() {
-                if (mRunning) {
-                    mListener.onTireSnapshot(snapshot);
+                Listener listener = mListener;
+                if (mRunning && listener != null) {
+                    listener.onTireSnapshot(snapshot);
                 }
             }
         });

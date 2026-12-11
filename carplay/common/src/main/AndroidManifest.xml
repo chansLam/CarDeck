@@ -105,8 +105,9 @@
             android:windowSoftInputMode="adjustResize">
         </activity>
 
-        <!-- Disabled by default per CarDeck process policy: boot only starts launcher + systemui;
-             :carplay spawns strictly on-demand (user launch or USB attach). -->
+        <!-- The main-process BootReceiver starts CarPlayConnectService when
+             cardeck_carplay_autoconnect is on. This copy stays disabled so boot does not
+             spawn :carplay only to read a preference. -->
         <receiver
             android:name="com.android.systemui.carplay.BootReceiver"
             android:enabled="false"

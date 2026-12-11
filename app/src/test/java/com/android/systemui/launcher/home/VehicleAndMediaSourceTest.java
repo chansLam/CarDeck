@@ -14,6 +14,25 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class VehicleAndMediaSourceTest {
+    @Test
+    public void tirePressureRequiresFinitePhysicalValue() {
+        int ok = CarOutlineView.STATE_NORMAL;
+        assertEquals(null, TireSignalSource.pressureRejection(0.8f, ok));
+        assertEquals(null, TireSignalSource.pressureRejection(3.2f, ok));
+        for (float raw : new float[] {350f, 350f, 350f, 350f, 3.5f, 0.79f, 3.21f}) {
+            assertEquals("out-of-range",
+                    TireSignalSource.pressureRejection(TireSignalSource.toBar(raw), ok));
+        }
+        assertEquals("non-finite", TireSignalSource.pressureRejection(Float.NaN, ok));
+        assertEquals("non-finite", TireSignalSource.pressureRejection(Float.POSITIVE_INFINITY, ok));
+        // Real low/high readings keep their number; only a lost sensor drops it.
+        assertEquals(null, TireSignalSource.pressureRejection(
+                2.4f, CarOutlineView.STATE_WARNING));
+        assertEquals(null, TireSignalSource.pressureRejection(
+                2.4f, CarOutlineView.STATE_ALARM));
+        assertEquals("wheel-status", TireSignalSource.pressureRejection(
+                2.4f, CarOutlineView.STATE_NO_SIGNAL));
+    }
 
     @Test
     public void carComputerDecodesRangeAndFiltersInvalidSentinel() {

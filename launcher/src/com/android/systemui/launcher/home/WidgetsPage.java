@@ -27,6 +27,7 @@ import java.util.Locale;
 import com.android.systemui.car.CarApp;
 import com.android.systemui.R;
 import com.android.systemui.car.CarAppLauncher;
+import com.android.systemui.car.CarPackages;
 import com.android.systemui.car.CarApps;
 import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.GlassSurface;
@@ -40,6 +41,8 @@ public final class WidgetsPage extends ViewGroup {
     private static final int CARD_FILL = 0x1FFFFFFF;
     private static final int CARD_STROKE = 0x40FFFFFF;
     private static final int TEXT_PRIMARY = Color.WHITE;
+    /** 胎压正常态固定用纯白，刻意不跟主题的 textPrimary 走。 */
+    private static final int TIRE_NORMAL_COLOR = 0xFFFFFFFF;
     private static final int TEXT_SECONDARY = 0xB3E6EDF5;
     private static final int TEXT_MUTED = 0x99E6EDF5;
     private static final int BUTTON_BLUE = 0x665C93CF;
@@ -77,7 +80,6 @@ public final class WidgetsPage extends ViewGroup {
     private CarOutlineView mCar;
     private final TextView[] mWheelValue = new TextView[CarOutlineView.WHEEL_COUNT];
     private final TextView[] mWheelUnit = new TextView[CarOutlineView.WHEEL_COUNT];
-    private final GradientDrawable[] mWheelDot = new GradientDrawable[CarOutlineView.WHEEL_COUNT];
     private final View[] mWheelBlock = new View[CarOutlineView.WHEEL_COUNT];
     private static final String[] WHEEL_NAMES = {"前左", "前右", "后左", "后右"};
     private TextView mRangeValue;
@@ -104,6 +106,7 @@ public final class WidgetsPage extends ViewGroup {
     private TextView mAcFan;
     private FanSpeedBars mAcFanBars;
     private ImageView mAcModeIcon;
+    private ImageView mAcCircleIcon;
     private AcSource mAcSource;
     private AcSource.Snapshot mAcSnapshot;
 
@@ -121,22 +124,32 @@ public final class WidgetsPage extends ViewGroup {
     private GlyphView mMediaQueue;
     private MediaSource mMediaSource;
     private MediaSource.Snapshot mMediaSnapshot;
+    /** Package the user picked in the desktop tab ("" = keep the factory arbitration). */
+    private String mMediaAppPkg = "";
+    private String mMediaAppLabel = "";
+    private android.graphics.drawable.Drawable mMediaAppDrawable;
+    private String mMediaAppLoadedPkg = "";
+    private Runnable mNoticeRunnable;
+    private android.content.BroadcastReceiver mMediaAppReceiver;
     private Bitmap mShownArt;
     private int mShownFallbackIcon = Integer.MIN_VALUE;
     private String mAcSubShown;
     private int mAcModeIconRes = Integer.MIN_VALUE;
     private int mAcModeTint = Integer.MIN_VALUE;
+    private int mAcCircleIconRes = Integer.MIN_VALUE;
     private boolean mAcFanCleared;
     /**
      * Staggered widget data-source startup delays so Frame 1 paints the desktop with zero
-     * background thread/Binder/network/Amap contention.
+     * background thread/Binder/network contention. NavSource runs on its own background thread
+     * and only needs Frame 1 to finish before binding/attaching the nav card.
      */
     private static final long LOCAL_SOURCES_DELAY_MS = 1500L;
     private static final long WEATHER_SOURCE_DELAY_MS = 3000L;
-    private static final long NAV_SOURCE_DELAY_MS = 4500L;
+    private static final long NAV_SOURCE_DELAY_MS = 150L;
 
     private final boolean mPreviewMode;
     private boolean mAttached;
+    private boolean mPaused;
     private boolean mLocalSourcesStarted;
     private boolean mWeatherSourceStarted;
     private boolean mNavSourceStarted;
@@ -170,6 +183,22 @@ public final class WidgetsPage extends ViewGroup {
             tickMedia();
         }
     };
+
+    /** True while a page swipe is in flight: card tickers stand down so their redraw cannot
+     * land on the first scroll frame (the i.MX6 "first swipe after idle stalls" report). */
+    private boolean mQuietWhileSwiping;
+
+    void setQuietWhileSwiping(boolean quiet) {
+        if (mQuietWhileSwiping == quiet) {
+            return;
+        }
+        mQuietWhileSwiping = quiet;
+        if (quiet) {
+            removeCallbacks(mMediaTicker);
+        } else {
+            tickMedia();
+        }
+    }
 
     public WidgetsPage(Context context) {
         this(context, false, null);
@@ -217,14 +246,13 @@ public final class WidgetsPage extends ViewGroup {
     private void populatePreviewValues() {
         // Clean realistic sample readings so the preview's Page 0 looks crisp and authentic.
         if (mWheelValue[0] != null) {
-            int okColor = mPalette != null ? mPalette.textPrimary : TEXT_PRIMARY;
+            int okColor = TIRE_NORMAL_COLOR;
             for (int i = 0; i < CarOutlineView.WHEEL_COUNT; i++) {
                 if (mWheelValue[i] != null) {
                     mWheelValue[i].setText("2.4");
                     mWheelValue[i].setTextColor(okColor);
                 }
                 if (mWheelUnit[i] != null) mWheelUnit[i].setTextColor(okColor);
-                if (mWheelDot[i] != null) mWheelDot[i].setColor(okColor);
                 if (mCar != null) mCar.setTireState(i, CarOutlineView.STATE_NORMAL);
             }
         }
@@ -516,20 +544,11 @@ public final class WidgetsPage extends ViewGroup {
         positionParams.topMargin = dp(4);
         block.addView(position, positionParams);
 
-        View dot = new View(context);
-        GradientDrawable dotBg = new GradientDrawable();
-        dotBg.setCornerRadius(dp(1));
-        dotBg.setColor(TEXT_PRIMARY);
-        dot.setBackgroundDrawable(dotBg);
-        LinearLayout.LayoutParams tickParams = new LinearLayout.LayoutParams(dp(2), dp(6));
-        tickParams.topMargin = dp(5);
-        block.addView(dot, tickParams);
         FrameLayout.LayoutParams blockParams = new FrameLayout.LayoutParams(
                 dp(92), LayoutParams.WRAP_CONTENT, gravity);
         parent.addView(block, blockParams);
         mWheelValue[wheel] = value;
         mWheelUnit[wheel] = unit;
-        mWheelDot[wheel] = dotBg;
         mWheelBlock[wheel] = block;
     }
 
@@ -608,14 +627,13 @@ public final class WidgetsPage extends ViewGroup {
                     : s != null ? s.state[i] : CarOutlineView.STATE_NO_SIGNAL;
             float bar = s != null ? s.pressure[i] : Float.NaN;
             int color = state == CarOutlineView.STATE_NORMAL
-                    ? (mPalette != null ? mPalette.textPrimary : TEXT_PRIMARY)
+                    ? TIRE_NORMAL_COLOR
                     : CarOutlineView.colorFor(state, mPalette);
-            mWheelValue[i].setText(state == CarOutlineView.STATE_NO_SIGNAL || Float.isNaN(bar)
+            setTextIfChanged(mWheelValue[i], Float.isNaN(bar)
                     ? "--" : String.format(Locale.US, "%.1f", displayPressureBar(bar)));
-            // 数值、单位与刻度同步着色，轮位和状态同时提供给无障碍服务。
+            // 正常轮胎固定白色（不随主题漂移），异常才用状态色。
             mWheelValue[i].setTextColor(color);
             mWheelUnit[i].setTextColor(color);
-            mWheelDot[i].setColor(color);
             String suffix = state == CarOutlineView.STATE_WARNING ? " 警告"
                     : state == CarOutlineView.STATE_ALARM ? " 异常"
                     : state == CarOutlineView.STATE_NO_SIGNAL ? " 无信号" : "";
@@ -623,9 +641,10 @@ public final class WidgetsPage extends ViewGroup {
                     + mWheelValue[i].getText() + " bar" + suffix);
             mCar.setTireState(i, state);
         }
-        mRangeValue.setText(s == null || s.rangeKm <= 0 ? "—" : String.valueOf(s.rangeKm));
+        setTextIfChanged(mRangeValue, s == null || s.rangeKm <= 0 ? "—" : String.valueOf(s.rangeKm));
         if (mOdoValue != null) {
-            mOdoValue.setText(s == null || s.odometerKm <= 0 ? "—" : String.valueOf(s.odometerKm));
+            setTextIfChanged(mOdoValue,
+                    s == null || s.odometerKm <= 0 ? "—" : String.valueOf(s.odometerKm));
         }
     }
 
@@ -674,6 +693,9 @@ public final class WidgetsPage extends ViewGroup {
             });
         }
         mTireSource.start();
+        if (mPaused) {
+            mTireSource.setPaused(true);
+        }
         if (mAcSource == null) {
             mAcSource = new AcSource(getContext(), new AcSource.Listener() {
                 @Override
@@ -683,6 +705,16 @@ public final class WidgetsPage extends ViewGroup {
             });
         }
         mAcSource.start();
+        startMediaSourceIfNeeded();
+        mMediaSource.start();
+        if (mPaused) {
+            mMediaSource.setPaused(true);
+        }
+        startNoticeChannel();
+    }
+
+    /** Creates the factory media arbitration channel once (also used by the settings switch). */
+    private void startMediaSourceIfNeeded() {
         if (mMediaSource == null) {
             mMediaSource = new MediaSource(getContext(), new MediaSource.Listener() {
                 @Override
@@ -691,7 +723,129 @@ public final class WidgetsPage extends ViewGroup {
                 }
             });
         }
-        mMediaSource.start();
+    }
+
+    /**
+     * Third-party players (酷我 / 酷狗 car builds) have no MediaSession on 4.4, so their state is
+     * read from their own notification. The listener is enabled from here; a refusal only means the
+     * card keeps showing the factory channel instead of that app.
+     */
+    private void startNoticeChannel() {
+        com.android.systemui.media.MediaNoticeHub.ensureEnabled(getContext());
+        if (mNoticeRunnable == null) {
+            mNoticeRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    if (!mQuietWhileSwiping) {
+                        applyMedia(mMediaSnapshot);
+                    }
+                }
+            };
+            com.android.systemui.media.MediaNoticeHub.addListener(mNoticeRunnable);
+        }
+        if (mMediaAppReceiver == null) {
+            mMediaAppReceiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, android.content.Intent intent) {
+                    // 先把上一家播放器停掉，再切新应用：否则两个播放器同时唱，媒体键还在旧的那家手里。
+                    String oldPkg = mMediaAppPkg;
+                    String newPkg = intent == null ? ""
+                            : intent.getStringExtra(
+                                    com.android.systemui.CarDeckActions.EXTRA_MEDIA_APP);
+                    if (newPkg == null) {
+                        newPkg = "";
+                    }
+                    if (oldPkg.length() > 0 && !oldPkg.equals(newPkg)) {
+                        pausePreviousMediaApp(oldPkg);
+                    }
+                    mMediaAppLoadedPkg = null;
+                    applyMedia(mMediaSnapshot);
+                }
+            };
+            try {
+                getContext().registerReceiver(mMediaAppReceiver, new android.content.IntentFilter(
+                        com.android.systemui.CarDeckActions.ACTION_MEDIA_APP_CHANGED));
+            } catch (Throwable t) {
+                mMediaAppReceiver = null;
+            }
+        }
+        mMediaAppLoadedPkg = null;
+        applyMedia(mMediaSnapshot);
+    }
+
+    /** Re-reads {@code cardeck_media_app} and its label/icon only when the value changed. */
+    private void ensureMediaAppIdentity() {
+        String pkg = com.android.systemui.ui.CarDeckSettings.getMediaApp(getContext());
+        if (mMediaAppLoadedPkg != null && mMediaAppLoadedPkg.equals(pkg)) {
+            return;
+        }
+        mMediaAppLoadedPkg = pkg;
+        mMediaAppPkg = pkg;
+        mMediaAppLabel = "";
+        mMediaAppDrawable = null;
+        if (pkg.length() > 0) {
+            com.android.systemui.media.MusicApps.App app =
+                    com.android.systemui.media.MusicApps.byPackage(getContext(), pkg);
+            if (app != null) {
+                mMediaAppLabel = app.label;
+                mMediaAppDrawable = app.icon;
+            } else {
+                mMediaAppLabel = pkg;
+            }
+        }
+    }
+
+    /** True when the picked app is the one currently playing, per its own notification. */
+    private boolean noticeActive() {
+        if (mMediaAppPkg.length() == 0) {
+            return false;
+        }
+        com.android.systemui.media.MediaNoticeHub.State st =
+                com.android.systemui.media.MediaNoticeHub.stateFor(mMediaAppPkg);
+        return st != null && st.hasTrack();
+    }
+
+    /**
+     * 选中第三方播放器时的播放/暂停。所选应用没在播（多半是上一个应用还占着媒体键）时，先全局
+     * 暂停把上一家停掉，再把「播放」显式投给所选应用，避免点了播放又去放上一家的歌。
+     */
+    private void sendSelectedMediaPlayPause() {
+        android.content.Context ctx = getContext();
+        if (noticeActive()) {
+            com.android.systemui.media.MediaKeySender.sendTo(ctx, mMediaAppPkg,
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+            return;
+        }
+        com.android.systemui.media.MediaKeySender.pauseAll(ctx);
+        com.android.systemui.media.MediaKeySender.sendTo(ctx, mMediaAppPkg,
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY);
+    }
+
+    /** 换音乐应用时把上一家停掉：它不退出就会和新的同时唱，媒体键也还握在它手里。 */
+    private void pausePreviousMediaApp(String oldPkg) {
+        if (oldPkg == null || oldPkg.length() == 0) {
+            return;
+        }
+        android.content.Context ctx = getContext();
+        com.android.systemui.media.MediaKeySender.sendTo(ctx, oldPkg,
+                android.view.KeyEvent.KEYCODE_MEDIA_PAUSE);
+        com.android.systemui.media.MediaKeySender.pauseAll(ctx);
+    }
+
+    private void launchSelectedMediaApp() {
+        if (mMediaAppPkg.length() == 0) {
+            return;
+        }
+        try {
+            android.content.Intent launch = getContext().getPackageManager()
+                    .getLaunchIntentForPackage(mMediaAppPkg);
+            if (launch != null) {
+                launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(launch);
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("CarDeck.Widgets", "launch media app failed " + mMediaAppPkg, t);
+        }
     }
 
     private void startWeatherSource() {
@@ -719,19 +873,50 @@ public final class WidgetsPage extends ViewGroup {
             });
         }
         mNavSource.start();
+        if (mPaused) {
+            mNavSource.setPaused(true);
+        }
     }
 
     /**
-     * 桌面回到前台时调用：让导航卡再绑一次高德。部分 ROM（华为 iaware）会拦「第三方拉起别人的
-     * 服务」，被拒后 {@code bindService} 返回 false；等高德自己被打开过一次、进程常驻，重试就能成功。
+     * 桌面退后台时调用：停掉进度条 ticker 并暂停/降频媒体、胎压、导航的后台轮询，
+     * 避免 i.MX6 在后台被周期性 Binder 轮询占用 CPU。
+     */
+    void onPause() {
+        mPaused = true;
+        removeCallbacks(mMediaTicker);
+        if (mMediaSource != null) {
+            mMediaSource.setPaused(true);
+        }
+        if (mTireSource != null) {
+            mTireSource.setPaused(true);
+        }
+        if (mNavSource != null) {
+            mNavSource.setPaused(true);
+        }
+    }
+
+    /**
+     * 桌面回到前台时调用：恢复后台轮询并让导航卡再绑一次高德。部分 ROM（华为 iaware）会拦
+     * 「第三方拉起别人的服务」，被拒后 {@code bindService} 返回 false；等高德自己被打开过一次、
+     * 进程常驻，重试就能成功。
      */
     void onResume() {
+        mPaused = false;
+        if (mMediaSource != null) {
+            mMediaSource.setPaused(false);
+        }
+        if (mTireSource != null) {
+            mTireSource.setPaused(false);
+        }
         if (mNavSource != null) {
-            mNavSource.refresh();
+            mNavSource.setPaused(false);
+            mNavSource.onDesktopResume();
         }
         if (mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
             mNavAppWidgetHost.onResume();
         }
+        tickMedia();
     }
 
     @Override
@@ -740,26 +925,42 @@ public final class WidgetsPage extends ViewGroup {
         removeCallbacks(mStartLocalSources);
         removeCallbacks(mStartWeatherSource);
         removeCallbacks(mStartNavSource);
-        if (mNavSource != null) {
-            mNavSource.stop();
+        if (mNavSource != null && mNavSource.stop()) {
+            mNavTextureSurface = null;
+        } else {
+            releaseNavTextureSurface();
         }
-        releaseNavTextureSurface();
+        mNavSource = null;
         if (mNavAppWidgetHost != null) {
             mNavAppWidgetHost.detach(mNavWidgetContainer);
         }
         if (mTireSource != null) {
             mTireSource.stop();
+            mTireSource = null;
         }
         if (mWeatherSource != null) {
             mWeatherSource.stop();
+            mWeatherSource = null;
         }
         if (mAcSource != null) {
             mAcSource.stop();
+            mAcSource = null;
         }
         if (mMediaSource != null) {
             mMediaSource.stop();
+            mMediaSource = null;
         }
         removeCallbacks(mMediaTicker);
+        if (mNoticeRunnable != null) {
+            com.android.systemui.media.MediaNoticeHub.removeListener(mNoticeRunnable);
+        }
+        if (mMediaAppReceiver != null) {
+            try {
+                getContext().unregisterReceiver(mMediaAppReceiver);
+            } catch (Throwable ignored) {
+            }
+            mMediaAppReceiver = null;
+        }
         super.onDetachedFromWindow();
     }
 
@@ -921,7 +1122,7 @@ public final class WidgetsPage extends ViewGroup {
         boolean known = s.temp != Integer.MIN_VALUE;
         mWeatherTemp.setText(known ? s.temp + "°" : "--°");
         String weather = s.weather.length() > 0 ? s.weather : "天气";
-        String city = s.city.length() > 0 ? s.city : "--";
+        String city = s.city.length() > 0 && !WeatherSource.blankCity(s.city) ? s.city : "定位中";
         mWeatherCity.setText(city);
         mWeatherCondition.setText(weather);
         // 图标分档由 WeatherSource 解析（模拟覆盖 > Open-Meteo 天气码 > 中文关键词）。
@@ -1042,6 +1243,15 @@ public final class WidgetsPage extends ViewGroup {
         mAcModeIcon.setVisibility(View.GONE);
         // 56 px box cropped the 56 px source to 22 px of ink; a 40 px box keeps the glyph legible.
         footer.addView(mAcModeIcon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        // 内/外循环：原厂 AirConditionPanel 的循环位（air_circle_inside / outside）图标，紧跟在
+        // 出风模式右侧，与浮层同一顺序；未知时整格隐藏，不占宽度。
+        mAcCircleIcon = new ImageView(context);
+        mAcCircleIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        mAcCircleIcon.setAdjustViewBounds(false);
+        mAcCircleIcon.setVisibility(View.GONE);
+        LinearLayout.LayoutParams circleParams = new LinearLayout.LayoutParams(dp(40), dp(40));
+        circleParams.leftMargin = dp(4);
+        footer.addView(mAcCircleIcon, circleParams);
 
         mAcMinus.setOnClickListener(new OnClickListener() {
             @Override
@@ -1132,9 +1342,28 @@ public final class WidgetsPage extends ViewGroup {
             mAcModeIcon.setVisibility(View.GONE);
         }
         mAcModeIcon.setContentDescription(mode == null ? "出风模式" : "出风模式：" + mode);
+
+        // 内/外循环：原厂 air_circle_inside / air_circle_outside，无着色（浅色成品图）。
+        String circle = AcSource.circleLabel(s);
+        int circleIcon = on ? AcSource.circleIcon(s) : 0;
+        if (circleIcon != 0) {
+            if (mAcCircleIconRes != circleIcon) {
+                mAcCircleIcon.setImageResource(circleIcon);
+                mAcCircleIconRes = circleIcon;
+            }
+            if (mAcCircleIcon.getVisibility() != View.VISIBLE) {
+                mAcCircleIcon.setVisibility(View.VISIBLE);
+            }
+        } else if (mAcCircleIconRes != 0 || mAcCircleIcon.getVisibility() != View.GONE) {
+            mAcCircleIcon.setImageDrawable(null);
+            mAcCircleIconRes = 0;
+            mAcCircleIcon.setVisibility(View.GONE);
+        }
+        mAcCircleIcon.setContentDescription(circle == null ? "循环模式" : "循环模式：" + circle);
         if (mCards[AC] != null) {
             mCards[AC].setContentDescription("空调 " + mAcTemp.getText() + " " + sub
                     + " 风量 " + level + " " + (mode == null ? "" : mode)
+                    + (circle == null ? "" : " " + circle)
                     + (valid && !s.real ? " 模拟" : ""));
         }
     }
@@ -1226,7 +1455,12 @@ public final class WidgetsPage extends ViewGroup {
         mMediaPrev.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaSource != null) {
+                if (mMediaAppPkg.length() > 0) {
+                    com.android.systemui.media.MediaKeySender.sendTo(getContext(), mMediaAppPkg,
+                            android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                } else if (noticeActive()) {
+                    com.android.systemui.media.MediaKeySender.previous(getContext());
+                } else if (mMediaSource != null) {
                     mMediaSource.skip(false);
                 }
             }
@@ -1234,7 +1468,12 @@ public final class WidgetsPage extends ViewGroup {
         mMediaNext.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaSource != null) {
+                if (mMediaAppPkg.length() > 0) {
+                    com.android.systemui.media.MediaKeySender.sendTo(getContext(), mMediaAppPkg,
+                            android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+                } else if (noticeActive()) {
+                    com.android.systemui.media.MediaKeySender.next(getContext());
+                } else if (mMediaSource != null) {
                     mMediaSource.skip(true);
                 }
             }
@@ -1242,7 +1481,20 @@ public final class WidgetsPage extends ViewGroup {
         mMediaPlay.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaSource != null) {
+                if (mMediaAppPkg.length() > 0) {
+                    sendSelectedMediaPlayPause();
+                    // Optimistic flip: the player reposts its notification within a moment.
+                    boolean wasPlaying = mMediaPlay.getContentDescription() != null
+                            && mMediaPlay.getContentDescription().toString().startsWith("暂停");
+                    mMediaPlay.setKind(wasPlaying ? GlyphView.PLAY : GlyphView.PAUSE);
+                    mMediaPlay.setContentDescription(wasPlaying ? "播放" : "暂停");
+                } else if (noticeActive()) {
+                    com.android.systemui.media.MediaKeySender.playPause(getContext());
+                    boolean wasPlaying = mMediaPlay.getContentDescription() != null
+                            && mMediaPlay.getContentDescription().toString().startsWith("暂停");
+                    mMediaPlay.setKind(wasPlaying ? GlyphView.PLAY : GlyphView.PAUSE);
+                    mMediaPlay.setContentDescription(wasPlaying ? "播放" : "暂停");
+                } else if (mMediaSource != null) {
                     mMediaSource.playPause();
                 }
             }
@@ -1277,10 +1529,15 @@ public final class WidgetsPage extends ViewGroup {
         OnClickListener openMediaApp = new OnClickListener() {
             @Override
             public void onClick(View v) {
+                boolean radio = mMediaSnapshot != null
+                        && mMediaSnapshot.origin == MediaSource.ORIGIN_RADIO;
+                if (mMediaAppPkg.length() > 0 && (noticeActive() || !radio)) {
+                    // The card wears the picked app's identity, so the tap belongs to that app.
+                    launchSelectedMediaApp();
+                    return;
+                }
                 CarAppLauncher.launch(getContext(),
-                        (mMediaSnapshot != null
-                                && mMediaSnapshot.origin == MediaSource.ORIGIN_RADIO)
-                                ? CarApps.TILE_RADIO : CarApps.TILE_MUSIC);
+                        radio ? CarApps.TILE_RADIO : CarApps.TILE_MUSIC);
             }
         };
         cover.setOnClickListener(openMediaApp);
@@ -1294,20 +1551,42 @@ public final class WidgetsPage extends ViewGroup {
 
     private void applyMedia(MediaSource.Snapshot s) {
         mMediaSnapshot = s;
-        boolean track = s != null && s.hasTrack();
-        boolean isRadio = s != null && s.origin == MediaSource.ORIGIN_RADIO;
-        boolean bluetooth = s != null && s.origin == MediaSource.ORIGIN_BT;
-        setTextIfChanged(mMediaAppName, isRadio ? "收音机" : bluetooth ? "蓝牙音乐" : "QQ音乐");
-        mMediaAppIcon.setImageResource(isRadio ? CarApps.TILE_RADIO.icon
-                : bluetooth ? CarApps.TILE_MUSIC.icon : R.drawable.ic_oem_qqmusic);
-        setTextIfChanged(mMediaTitle, track ? s.title : "暂无播放");
-        String artist = track && s.artist.length() > 0 ? s.artist : track ? "未知艺术家" : "未在播放";
+        ensureMediaAppIdentity();
+        com.android.systemui.media.MediaNoticeHub.State notice = mMediaAppPkg.length() > 0
+                ? com.android.systemui.media.MediaNoticeHub.stateFor(mMediaAppPkg) : null;
+        boolean useNotice = notice != null && notice.hasTrack();
+        boolean track = useNotice || (s != null && s.hasTrack());
+        boolean isRadio = !useNotice && s != null && s.origin == MediaSource.ORIGIN_RADIO;
+        boolean bluetooth = !useNotice && s != null && s.origin == MediaSource.ORIGIN_BT;
+        boolean customApp = !isRadio && !bluetooth && mMediaAppPkg.length() > 0;
+        String appLabel = isRadio ? "收音机" : bluetooth ? "蓝牙音乐"
+                : customApp && mMediaAppLabel.length() > 0 ? mMediaAppLabel : "QQ音乐";
+        setTextIfChanged(mMediaAppName, appLabel);
+        if (isRadio) {
+            mMediaAppIcon.setImageResource(CarApps.TILE_RADIO.icon);
+        } else if (bluetooth) {
+            mMediaAppIcon.setImageResource(CarApps.TILE_MUSIC.icon);
+        } else if (customApp && mMediaAppDrawable != null) {
+            mMediaAppIcon.setImageDrawable(mMediaAppDrawable);
+        } else {
+            mMediaAppIcon.setImageResource(R.drawable.ic_oem_qqmusic);
+        }
+        String title = useNotice ? notice.title : track ? s.title : null;
+        String artist;
+        if (useNotice) {
+            artist = notice.artist.length() > 0 ? notice.artist
+                    : (notice.playing ? "正在播放" : "已暂停");
+        } else {
+            artist = track && s.artist.length() > 0 ? s.artist : track ? "未知艺术家" : "未在播放";
+        }
+        setTextIfChanged(mMediaTitle, title != null ? title : "暂无播放");
         setTextIfChanged(mMediaArtist, artist);
-        if (s != null && s.art != null) {
-            if (mShownArt != s.art) {
+        android.graphics.Bitmap art = useNotice ? notice.art : (s != null ? s.art : null);
+        if (art != null) {
+            if (mShownArt != art) {
                 mMediaCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                mMediaCover.setImageBitmap(s.art);
-                mShownArt = s.art;
+                mMediaCover.setImageBitmap(art);
+                mShownArt = art;
                 mShownFallbackIcon = Integer.MIN_VALUE;
             }
         } else {
@@ -1319,20 +1598,22 @@ public final class WidgetsPage extends ViewGroup {
                 mShownFallbackIcon = icon;
             }
         }
-        mMediaBar.setEnabled(track && s.durationMs > 0);
+        boolean hasDuration = !useNotice && s != null && s.durationMs > 0;
+        mMediaBar.setEnabled(track && hasDuration);
         mMediaPrev.setEnabled(track);
         mMediaPrev.setAlpha(track ? 1f : 0.3f);
         mMediaNext.setEnabled(track);
         mMediaNext.setAlpha(track ? 1f : 0.3f);
-        mMediaPlay.setKind(s != null && s.playing ? GlyphView.PAUSE : GlyphView.PLAY);
-        mMediaPlay.setContentDescription(s != null && s.playing ? "暂停" : "播放");
+        boolean playing = useNotice ? notice.playing : s != null && s.playing;
+        mMediaPlay.setKind(playing ? GlyphView.PAUSE : GlyphView.PLAY);
+        mMediaPlay.setContentDescription(playing ? "暂停" : "播放");
         tickMedia();
     }
 
     /** 刷新进度条 + 当前时间；播放中且未在拖动时每 500 ms 重排一次。 */
     private void tickMedia() {
         removeCallbacks(mMediaTicker);
-        MediaSource.Snapshot s = mMediaSnapshot;
+        MediaSource.Snapshot s = noticeActive() ? null : mMediaSnapshot;
         if (!mMediaBar.isDragging()) {
             long now = android.os.SystemClock.elapsedRealtime();
             long pos = s == null ? 0 : s.positionAt(now);
@@ -1341,7 +1622,7 @@ public final class WidgetsPage extends ViewGroup {
             mMediaBar.setContentDescription(MediaSource.formatTime(pos) + "/"
                     + (dur > 0 ? MediaSource.formatTime(dur) : "--:--"));
         }
-        if (s != null && s.playing && getWindowToken() != null) {
+        if (s != null && s.playing && getWindowToken() != null && !mQuietWhileSwiping && !mPaused) {
             postDelayed(mMediaTicker, 500);
         }
         if (mCards[MEDIA] != null) {
@@ -1818,6 +2099,8 @@ public final class WidgetsPage extends ViewGroup {
     private TextView mNavStatus;
     private GradientDrawable mNavStatusDot;
     private NavSource mNavSource;
+    /** 上次给腾讯卡片发重绘广播的时间（uptimeMillis），用于 1.5s 限流。 */
+    private long mLastTencentPokeMs;
     private NavSource.Snapshot mNavSnapshot;
 
     /**
@@ -1869,10 +2152,15 @@ public final class WidgetsPage extends ViewGroup {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
-                if (mNavSource != null) {
-                    mNavSource.surfaceDestroyed();
+                Surface surface = mNavTextureSurface;
+                mNavTextureSurface = null;
+                boolean accepted = mNavSource != null && mNavSource.surfaceDestroyed();
+                if (!accepted && surface != null) {
+                    try {
+                        surface.release();
+                    } catch (Throwable ignored) {
+                    }
                 }
-                releaseNavTextureSurface();
                 return true;
             }
 
@@ -1957,36 +2245,120 @@ public final class WidgetsPage extends ViewGroup {
     private void releaseNavTextureSurface() {
         Surface s = mNavTextureSurface;
         mNavTextureSurface = null;
-        if (s != null) {
-            try {
-                s.release();
-            } catch (Throwable ignored) {
-                // already released
-            }
+        if (s == null) {
+            return;
+        }
+        if (mNavSource != null && mNavSource.retireSurface(s)) {
+            return;
+        }
+        try {
+            s.release();
+        } catch (Throwable ignored) {
+            // already released
         }
     }
 
+    /**
+     * 只有高德接受触控透传（tx5）。腾讯跨屏的 Surface 不接输入，若也返回 true 会把卡上的手势
+     * 全吃掉：既翻不了页，点击也到不了 onClick。所以腾讯后端一律不拦触摸，交给系统按普通卡片处理。
+     */
     private boolean isNavForwarding() {
         NavSource.Snapshot s = mNavSnapshot;
-        return mNavSource != null && s != null && s.online && !s.hostAppWidget
-                && mNavTexture.getVisibility() == VISIBLE;
+        if (mNavSource == null || s == null || !s.online || s.hostAppWidget
+                || mNavTexture.getVisibility() != VISIBLE) {
+            return false;
+        }
+        return !com.android.systemui.ui.CarDeckSettings.NAV_PROVIDER_TENCENT.equals(s.providerPref);
     }
 
+    /**
+     * 导航卡点击：开「导航卡当前选用的那家」。设备上选了腾讯就开腾讯，选高德（默认）开高德；
+     * 选的那家起不来时才退另一家，两家都没有则什么也不做（卡片本来就在占位）。
+     */
     private void launchNaviApp() {
-        int naviApp = -1;
-        try {
-            naviApp = Settings.System.getInt(getContext().getContentResolver(), "navi_app", -1);
-        } catch (Throwable ignored) {
-            naviApp = -1;
+        Context context = getContext();
+        boolean wantTencent = com.android.systemui.ui.CarDeckSettings.NAV_PROVIDER_TENCENT
+                .equals(com.android.systemui.ui.CarDeckSettings.getNavProvider(context));
+        int target = naviTarget(orderAmapFirst(wantTencent),
+                isNaviInstalled(context, CarPackages.NAVI_AMAP),
+                isNaviInstalled(context, CarPackages.NAVI_TENCENT));
+        if (target == NAVI_TARGET_AMAP) {
+            CarAppLauncher.launch(context, CarApps.TILE_AMAP, "launcher_widget");
+        } else if (target == NAVI_TARGET_TENCENT) {
+            CarAppLauncher.launch(context, CarApps.RAIL_NAVI_TENCENT, "launcher_widget");
         }
-        if (naviApp == 1) {
-            CarAppLauncher.launch(getContext(), CarApps.RAIL_NAVI_TENCENT, "launcher_widget");
-        } else {
-            CarAppLauncher.launch(getContext(), CarApps.TILE_AMAP); // CarPackages.NAVI_AMAP
+    }
+
+    /** 选腾讯时把腾讯排在高德前面，其余仍按「高德优先」的老规矩。 */
+    static boolean orderAmapFirst(boolean wantTencent) {
+        return !wantTencent;
+    }
+
+    static final int NAVI_TARGET_AMAP = 0;
+    static final int NAVI_TARGET_TENCENT = 1;
+    static final int NAVI_TARGET_NONE = 2;
+
+    /**
+     * 首选那家优先，另一家兜底。默认 {@code amapFirst}，即老规矩「装了高德就开高德」；
+     * 导航卡设成腾讯时反过来，腾讯优先、高德兜底。纯函数，便于单测。
+     */
+    static int naviTarget(boolean amapFirst, boolean amapInstalled, boolean tencentInstalled) {
+        if (amapFirst) {
+            if (amapInstalled) {
+                return NAVI_TARGET_AMAP;
+            }
+            return tencentInstalled ? NAVI_TARGET_TENCENT : NAVI_TARGET_NONE;
+        }
+        if (tencentInstalled) {
+            return NAVI_TARGET_TENCENT;
+        }
+        return amapInstalled ? NAVI_TARGET_AMAP : NAVI_TARGET_NONE;
+    }
+
+    /** 兼容老调用（默认高德优先）。 */
+    static int naviTarget(boolean amapInstalled, boolean tencentInstalled) {
+        return naviTarget(true, amapInstalled, tencentInstalled);
+    }
+
+    private static boolean isNaviInstalled(Context context, String pkg) {
+        try {
+            return context.getPackageManager().getLaunchIntentForPackage(pkg) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 腾讯车机版的导航卡靠原厂桌面的 {@code WIDGETS_SHOW_STATE} 广播重绘（它自己 updateAppWidget
+     * 周期是 24h）。CSOS 自己就是桌面，所以挂上腾讯卡片后要替原厂发一次，之后限流 1.5s 防刷。
+     */
+    private void pokeTencentNavWidget() {
+        String provider = mNavAppWidgetHost == null
+                ? "" : mNavAppWidgetHost.describeProvider();
+        if (!provider.startsWith(CarPackages.NAVI_TENCENT)) {
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - mLastTencentPokeMs < 1500L) {
+            return;
+        }
+        mLastTencentPokeMs = now;
+        try {
+            android.content.Intent intent =
+                    new android.content.Intent(NavSource.TENCENT_WIDGETS_SHOW_STATE)
+                            .setPackage(CarPackages.NAVI_TENCENT);
+            getContext().sendBroadcast(intent);
+            com.android.systemui.Diag.data(getContext(), "NAV.tencent.showState", "sent=true");
+        } catch (Throwable t) {
+            android.util.Log.w("WidgetsPage", "poke tencent widget failed: " + t);
         }
     }
 
     private void applyNav(NavSource.Snapshot s) {
+        applyNav(s, true);
+    }
+
+    private void applyNav(NavSource.Snapshot s, boolean allowWidgetRetry) {
         mNavSnapshot = s;
         boolean forced = s == null || NavSource.MODE_PLACEHOLDER.equals(s.mode);
         boolean wantWidget = !forced && s.hostAppWidget;
@@ -1997,22 +2369,30 @@ public final class WidgetsPage extends ViewGroup {
             }
             int w = mNavMap.getWidth() > 0 ? mNavMap.getWidth() : dp(mW[NAV] - NAV_INSET * 2);
             int h = mNavMap.getHeight() > 0 ? mNavMap.getHeight() : dp(mH[NAV] - NAV_INSET * 2);
-            widgetAttached = mNavAppWidgetHost.attach(mNavWidgetContainer, w, h);
-            if (!widgetAttached && mNavSource != null) {
+            widgetAttached = mNavAppWidgetHost.attach(mNavWidgetContainer, w, h,
+                    allowWidgetRetry ? () -> applyNav(mNavSnapshot, false) : null,
+                    s.providerPref);
+            if (!widgetAttached && !mNavAppWidgetHost.isRetryPending() && mNavSource != null) {
                 mNavSource.reportAppWidgetUnavailable();
             }
-        } else if (mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
+            if (widgetAttached) {
+                pokeTencentNavWidget();
+            }
+        } else if (mNavAppWidgetHost != null) {
             mNavAppWidgetHost.detach(mNavWidgetContainer);
         }
 
         int widgetVis = widgetAttached ? VISIBLE : GONE;
-        if (mNavWidgetContainer.getVisibility() != widgetVis) {
+        boolean widgetChanged = mNavWidgetContainer.getVisibility() != widgetVis;
+        if (widgetChanged) {
             mNavWidgetContainer.setVisibility(widgetVis);
         }
 
-        boolean hostSurface = !forced && !widgetAttached && s.hostSurface;
+        // 探测跨屏时卡片和 TextureView 同时在线：Surface 必须可见才拿得到帧，AppWidget 在上层盖住它。
+        boolean hostSurface = !forced && s != null && s.hostSurface;
         int surfaceVis = hostSurface ? VISIBLE : GONE;
-        if (mNavTexture.getVisibility() != surfaceVis) {
+        boolean surfaceChanged = mNavTexture.getVisibility() != surfaceVis;
+        if (surfaceChanged) {
             mNavTexture.setVisibility(surfaceVis);
             if (surfaceVis == VISIBLE && mNavTexture.isAvailable() && mNavSource != null) {
                 SurfaceTexture st = mNavTexture.getSurfaceTexture();
@@ -2035,11 +2415,17 @@ public final class WidgetsPage extends ViewGroup {
                         hostSurface && s.online,
                         s != null && s.frameReady,
                         s == null ? null : s.legacy);
+        boolean paintChanged = mNavPlaceholder.getVisibility() != (painted ? GONE : VISIBLE);
         mNavPlaceholder.setVisibility(painted ? GONE : VISIBLE);
         // TextureView 设为 non-opaque，不打黑洞；因此无需把占位图切实心黑底。
         mNavPlaceholder.setOpaqueBackdrop(false);
-        mNavStatus.setText(online ? "在线" : "离线·占位");
-        mNavStatusDot.setColor(online ? NAV_ONLINE : DOT_OFF);
+        // 交了 Surface 但还没首帧：地图引擎正在启动，比“离线·占位”更贴近现场感知（高德冷启动要几十秒）。
+        String navStatus = online ? "在线" : (hostSurface ? "地图启动中" : "离线·占位");
+        boolean statusChanged = !navStatus.contentEquals(mNavStatus.getText());
+        if (statusChanged) {
+            mNavStatus.setText(navStatus);
+            mNavStatusDot.setColor(online ? NAV_ONLINE : DOT_OFF);
+        }
         String detail = widgetAttached
                 ? "appwidget " + mNavAppWidgetHost.describeProvider()
                 : (s == null || s.detail == null ? "" : s.detail);
@@ -2053,12 +2439,17 @@ public final class WidgetsPage extends ViewGroup {
                 + " surface=" + (surfaceVis == VISIBLE ? "VISIBLE" : "GONE")
                 + " placeholder=" + (painted ? "GONE" : "VISIBLE")
                 + " detail=" + detail);
-        mNavMap.requestLayout();
-        mNavMap.invalidate();
+        // 只有挂载/可见性真的变了才重排：AppWidgetHostView 每次 layout 都会重新 apply RemoteViews，
+        // 高频 requestLayout 会把高德的快照管线一直重置成“刚出图”的旧帧。
+        if (widgetChanged || surfaceChanged || paintChanged) {
+            mNavMap.requestLayout();
+        }
+        if (widgetChanged || surfaceChanged || paintChanged || statusChanged) {
+            mNavMap.invalidate();
+        }
     }
 
-    /** 地图区容器：按同心圆角裁切子 view（API18+ 硬件加速支持 clipPath）。 */
-    private static final class NavMapFrame extends FrameLayout {
+    /** 地图区容器：按同心圆角裁切子 view（API18+ 硬件加速支持 clipPath）。 */    private static final class NavMapFrame extends FrameLayout {
         private final float mRadius;
         private final Path mClip = new Path();
         private final RectF mRect = new RectF();
@@ -2066,7 +2457,6 @@ public final class WidgetsPage extends ViewGroup {
         NavMapFrame(Context context, float radius) {
             super(context);
             mRadius = radius;
-            setWillNotDraw(false);
         }
 
         @Override
@@ -2098,6 +2488,9 @@ public final class WidgetsPage extends ViewGroup {
         private final float mDensity;
         private final int[] mHaloColors = new int[3];
         private static final float[] HALO_STOPS = {0f, 0.55f, 1f};
+        private static final float[] ROAD_TOP = {-0.05f, 0.22f, 0.30f, 0.30f, 0.62f, 0.12f, 1.05f, 0.18f};
+        private static final float[] ROAD_CROSS = {0.18f, 1.05f, 0.26f, 0.70f, 0.74f, 0.58f, 0.86f, -0.05f};
+        private static final float[] ROAD_MAIN = {-0.05f, 0.86f, 0.32f, 0.62f, 0.50f, 0.50f, 1.05f, 0.40f};
         private int mAccentColor = 0xFF4C8DFF;
         private int mAccentBright = 0xFF76A4CA;
         private boolean mHaloDirty = true;
@@ -2181,9 +2574,9 @@ public final class WidgetsPage extends ViewGroup {
             }
 
             // 两条次干道 + 一条穿过中心的主路（比例坐标，任意尺寸都铺满）。
-            road(canvas, mRoad, w, h, -0.05f, 0.22f, 0.30f, 0.30f, 0.62f, 0.12f, 1.05f, 0.18f);
-            road(canvas, mRoad, w, h, 0.18f, 1.05f, 0.26f, 0.70f, 0.74f, 0.58f, 0.86f, -0.05f);
-            road(canvas, mRoadMain, w, h, -0.05f, 0.86f, 0.32f, 0.62f, 0.50f, 0.50f, 1.05f, 0.40f);
+            road(canvas, mRoad, w, h, ROAD_TOP);
+            road(canvas, mRoad, w, h, ROAD_CROSS);
+            road(canvas, mRoadMain, w, h, ROAD_MAIN);
 
             float cx = w * 0.5f;
             float cy = h * 0.5f;
@@ -2208,7 +2601,7 @@ public final class WidgetsPage extends ViewGroup {
             }
         }
 
-        private void road(Canvas canvas, Paint paint, float w, float h, float... pts) {
+        private void road(Canvas canvas, Paint paint, float w, float h, float[] pts) {
             mPath.reset();
             mPath.moveTo(pts[0] * w, pts[1] * h);
             for (int i = 2; i + 1 < pts.length; i += 2) {

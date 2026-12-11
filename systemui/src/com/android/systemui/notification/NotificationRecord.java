@@ -35,10 +35,16 @@ public class NotificationRecord {
     }
 
     public CharSequence title() {
+        if (notification == null || notification.extras == null) {
+            return null;
+        }
         return notification.extras.getCharSequence(Notification.EXTRA_TITLE);
     }
 
     public CharSequence text() {
+        if (notification == null || notification.extras == null) {
+            return null;
+        }
         return notification.extras.getCharSequence(Notification.EXTRA_TEXT);
     }
 }

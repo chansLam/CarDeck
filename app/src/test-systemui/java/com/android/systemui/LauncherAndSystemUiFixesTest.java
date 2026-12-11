@@ -270,10 +270,8 @@ public class LauncherAndSystemUiFixesTest {
         service.setWindowManagerForTest(wm);
 
         controller.startCommand(0, 1);
-        GestureNavigation nav = service.getGestureNavigationForTest();
-        assertNotNull("SystemUIService must register GestureNavigation", nav);
-        assertTrue("Left-edge back must be attached even when home_foreground=1",
-                nav.isLeftStripAttached());
+        assertNull("Gesture strips belong to the launcher, not SystemUI",
+                service.getGestureNavigationForTest());
 
         controller.destroy();
     }

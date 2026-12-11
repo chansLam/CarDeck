@@ -1215,6 +1215,7 @@
     <public type="string" name="smart_ventilate_text" id="0x7f0a00e6" />
     <public type="string" name="choose_map" id="0x7f0a00e7" />
     <public type="string" name="toast_rotation_locked" id="0x7f0a00e8" />
+    <public type="string" name="vol_call" id="0x7f0a00e9" />
     <public type="string" name="jelly_bean_dream_name" id="0x7f0a00eb" />
     <public type="string" name="quick_settings_wifi_display_label" id="0x7f0a00ec" />
     <public type="string" name="quick_settings_wifi_display_no_connection_label" id="0x7f0a00ed" />

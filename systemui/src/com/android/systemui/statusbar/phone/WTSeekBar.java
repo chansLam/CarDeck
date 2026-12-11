@@ -46,6 +46,10 @@ public class WTSeekBar extends SeekBar {
     private static final float[] GRADIENT_STOPS = {0f, 0.5f, 1f};
     private int mAccentColor = 0xFF4A86B9;
     private int mAccentBright = 0xFF76A4CA;
+    private int mGlassTint;
+    private int mCardStroke;
+    private int mThemeTextPrimary;
+    private boolean mThemeApplied;
     private boolean mShadersDirty = true;
     private float mLastTrackW = -1f;
     private float mBgWidth = BUBBLE_WIDTH;
@@ -113,8 +117,20 @@ public class WTSeekBar extends SeekBar {
         if (palette == null) {
             return;
         }
+        if (mThemeApplied
+                && mAccentColor == palette.accent
+                && mAccentBright == palette.accentBright
+                && mGlassTint == palette.glassTint
+                && mCardStroke == palette.cardStroke
+                && mThemeTextPrimary == palette.textPrimary) {
+            return;
+        }
+        mThemeApplied = true;
         mAccentColor = palette.accent;
         mAccentBright = palette.accentBright;
+        mGlassTint = palette.glassTint;
+        mCardStroke = palette.cardStroke;
+        mThemeTextPrimary = palette.textPrimary;
         mBubblePaint.setColor(palette.glassTint);
         mBubbleStrokePaint.setColor(palette.cardStroke);
         mPaint.setColor(palette.textPrimary);

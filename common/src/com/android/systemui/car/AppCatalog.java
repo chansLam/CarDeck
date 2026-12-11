@@ -138,6 +138,11 @@ public final class AppCatalog {
      */
     public static LoadResult loadLaunchableAppsWithDiagnostics(
             Context context, IconNormalizer normalizer) {
+        return loadLaunchableAppsWithDiagnostics(context, normalizer, false);
+    }
+
+    static LoadResult loadLaunchableAppsWithDiagnostics(
+            Context context, IconNormalizer normalizer, boolean requireCompleteScan) {
         synchronized (DISK_CACHE_LOCK) {
             LoadResult cached = readDiskCache(context);
             if (cached != null) {
@@ -157,7 +162,8 @@ public final class AppCatalog {
                 Log.w(TAG, "catalog mismatch cleanup failed", t);
             }
         }
-        LoadResult result = loadLaunchableAppsWithDiagnosticsUncached(context, normalizer, true);
+        LoadResult result = loadLaunchableAppsWithDiagnosticsUncached(
+                context, normalizer, true, requireCompleteScan);
         // PNG encoding for every package icon is expensive on the KitKat head unit. Return the
         // usable catalog first; persistence is a warm-cache optimization and can finish later.
         final Context appContext = context.getApplicationContext() != null
@@ -174,6 +180,13 @@ public final class AppCatalog {
 
     private static LoadResult loadLaunchableAppsWithDiagnosticsUncached(
             Context context, IconNormalizer normalizer, boolean scanInstalledPackages) {
+        return loadLaunchableAppsWithDiagnosticsUncached(
+                context, normalizer, scanInstalledPackages, false);
+    }
+
+    private static LoadResult loadLaunchableAppsWithDiagnosticsUncached(
+            Context context, IconNormalizer normalizer, boolean scanInstalledPackages,
+            boolean requireCompleteScan) {
         PackageManager pm = context.getPackageManager();
         String self = context.getPackageName();
         Set<String> imePackages = queryInputMethodPackages(context);
@@ -184,6 +197,7 @@ public final class AppCatalog {
         Map<String, String> launcherClasses = new LinkedHashMap<>();
         Map<String, ResolveInfo> launcherResolves = new HashMap<>();
         Map<String, ApplicationInfo> appInfos = new HashMap<>();
+        Throwable scanFailure = null;
         try {
             Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             List<ResolveInfo> resolved = pm.queryIntentActivities(main, 0);
@@ -206,6 +220,7 @@ public final class AppCatalog {
             }
         } catch (Throwable t) {
             Log.w(TAG, "queryIntentActivities failed: " + t);
+            scanFailure = t;
         }
 
         // 2. Full scans also merge getInstalledApplications() + getInstalledPackages() so a
@@ -226,6 +241,7 @@ public final class AppCatalog {
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "getInstalledApplications failed: " + t);
+                if (scanFailure == null) scanFailure = t;
             }
             try {
                 List<android.content.pm.PackageInfo> pkgs = pm.getInstalledPackages(0);
@@ -240,6 +256,7 @@ public final class AppCatalog {
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "getInstalledPackages fallback failed: " + t);
+                if (scanFailure == null) scanFailure = t;
             }
         }
 
@@ -302,6 +319,9 @@ public final class AppCatalog {
         }
 
         Collections.sort(out, LABEL_ORDER);
+        if (scanFailure != null && requireCompleteScan) {
+            throw new IllegalStateException("desktop enumeration count=" + out.size(), scanFailure);
+        }
         sLastSkipped = new ArrayList<SkippedApp>(skipped);
         Diag.data(context, "APPS", "count=" + out.size() + " skipped=" + skipped.size());
         Log.i(TAG, "loaded launchable apps count=" + out.size() + " skipped=" + skipped.size());
@@ -439,11 +459,19 @@ public final class AppCatalog {
             return null;
         }
         try {
+            Drawable copy = drawable;
+            Drawable.ConstantState cs = drawable.getConstantState();
+            if (cs != null) {
+                Drawable cloned = cs.newDrawable(context != null ? context.getResources() : null);
+                if (cloned != null) {
+                    copy = cloned;
+                }
+            }
             int size = HomeMetrics.ICON_SIZE;
             Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bitmap);
-            int width = drawable.getIntrinsicWidth();
-            int height = drawable.getIntrinsicHeight();
+            int width = copy.getIntrinsicWidth();
+            int height = copy.getIntrinsicHeight();
             if (width <= 0) width = size;
             if (height <= 0) height = size;
             float scale = Math.min((float) size / width, (float) size / height);
@@ -451,8 +479,8 @@ public final class AppCatalog {
             int drawHeight = Math.max(1, Math.round(height * scale));
             int left = (size - drawWidth) / 2;
             int top = (size - drawHeight) / 2;
-            drawable.setBounds(left, top, left + drawWidth, top + drawHeight);
-            drawable.draw(canvas);
+            copy.setBounds(left, top, left + drawWidth, top + drawHeight);
+            copy.draw(canvas);
             return bitmap;
         } catch (Throwable t) {
             return null;

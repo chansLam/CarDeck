@@ -24,8 +24,9 @@ import com.android.systemui.ui.CarDeckTheme;
  * {@code Option_LightHeight}. v2 drops the three per-skin 9-patches: every floating plate is the
  * shared 720 x 128 {@link HudMetrics} glass, and the theme hook only recolours the tick rail.
  *
- * <p>CarDeck has no CAN binder, so the trigger is the {@code Settings.System.light_height} key (0..10),
- * which keeps the same call surface for a future CAN bridge to write into.
+ * <p>The knob arrives as {@code coagent.can} callback tx14 {@code Option_LightHeight}
+ * ({@code One}..{@code Eleven}), handled by {@link CanLightHeightBridge}.
+ * {@code Settings.System.light_height} (0..10) remains the debug trigger.
  */
 public class OptionLightPanel {
     public static final String TAG = "OptionLightPanel";
@@ -64,7 +65,23 @@ public class OptionLightPanel {
 
     private OptionLightPanel(Context context) {
         mContext = context;
-        mRoot = LayoutInflater.from(context).inflate(R.layout.option_light_panel, null);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ensureBuilt();
+        } else {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    ensureBuilt();
+                }
+            });
+        }
+    }
+
+    private void ensureBuilt() {
+        if (mDialog != null) {
+            return;
+        }
+        mRoot = LayoutInflater.from(mContext).inflate(R.layout.option_light_panel, null);
         Frost.bindAll(mRoot);
         mTickBar = (WTTickMarkBar) mRoot.findViewById(R.id.wt_tick_mar_bar);
         mValue = (android.widget.TextView) mRoot.findViewById(R.id.option_light_value);
@@ -124,17 +141,40 @@ public class OptionLightPanel {
 
     /** Records the new beam height and shows the HUD, mirroring {@code setDialogShow()}. */
     public void show(int value) {
+        showInternal(value, false);
+    }
+
+    /** Emulator inspection: show and hold the plate until dismiss() is called. */
+    public void showForDebug() {
+        int val = android.provider.Settings.System.getInt(
+                mContext.getContentResolver(), SETTING_KEY, 5);
+        showInternal(val, true);
+    }
+
+    private void showInternal(final int value, final boolean holdForDebug) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    showInternal(value, holdForDebug);
+                }
+            });
+            return;
+        }
+        ensureBuilt();
+        mHoldForDebug = holdForDebug;
         PlateGate.showOnly(PlateGate.LIGHT);
         mHandler.removeCallbacks(mTimeout);
         CarDeckTheme.Palette palette = CarDeckTheme.current(mContext);
         Frost.applyTheme(mRoot, palette);
+        int clamped = Math.max(0, Math.min(MAX_STEPS, value));
         if (mTickBar != null) {
             mTickBar.applyTheme(palette);
-            mTickBar.setProgress(Math.max(0, Math.min(MAX_STEPS, value)));
+            mTickBar.setProgress(clamped);
         }
         if (mValue != null) {
             mValue.setTextColor(palette.textPrimary);
-            mValue.setText(String.valueOf(Math.max(0, Math.min(MAX_STEPS, value))));
+            mValue.setText(String.valueOf(clamped));
         }
         if (mDialog != null && !mDialog.isShowing()) {
             try {
@@ -155,10 +195,22 @@ public class OptionLightPanel {
     }
 
     public void dismiss() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    dismiss();
+                }
+            });
+            return;
+        }
+        mHoldForDebug = false;
         mHandler.removeCallbacks(mTimeout);
         if (mDialog != null && mDialog.isShowing()) {
             try {
-                HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                if (mDialog.getWindow() != null) {
+                    HudMetrics.animateOut(mDialog.getWindow().getDecorView());
+                }
                 mDialog.dismiss();
             } catch (Throwable t) {
                 Log.w(TAG, "dismiss failed: " + t);
@@ -170,15 +222,16 @@ public class OptionLightPanel {
      * Legacy theme hook kept so the CAN path still compiles. v2 has one glass style, so the
      * background is no longer swapped; only the tick accent follows the requested skin.
      */
-    /** Emulator inspection: show and hold the plate until dismiss() is called. */
-    public void showForDebug() {
-        mHoldForDebug = true;
-        show(android.provider.Settings.System.getInt(
-                mContext.getContentResolver(), SETTING_KEY, 5));
-        mHandler.removeCallbacks(mTimeout);
-    }
-
-    public void setOptionLightTheme(int themeFlag) {
+    public void setOptionLightTheme(final int themeFlag) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    setOptionLightTheme(themeFlag);
+                }
+            });
+            return;
+        }
         if (mRoot == null || mTickBar == null) {
             return;
         }
@@ -190,7 +243,11 @@ public class OptionLightPanel {
 
     public void onDestroy() {
         dismiss();
-        sInstance = null;
+        synchronized (OptionLightPanel.class) {
+            if (sInstance == this) {
+                sInstance = null;
+            }
+        }
     }
 
     /** Dialogs need FLAG_ALT_FOCUSABLE_IM (privateFlags 0x20); the field is hidden since SDK 30. */

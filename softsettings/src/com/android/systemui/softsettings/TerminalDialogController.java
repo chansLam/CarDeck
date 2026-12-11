@@ -30,15 +30,18 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.GlassSurface;
 import com.android.systemui.ui.ImeLayoutPolicy;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 import jackpal.androidterm.ShellTermSession;
 import jackpal.androidterm.emulatorview.ColorScheme;
@@ -66,10 +69,12 @@ final class TerminalDialogController {
     private static final String TAG = "CarDeck.Terminal";
     private static final int MAX_TRANSCRIPT_CHARS = 64 * 1024;
     private static final int MAX_HISTORY = 64;
+    private static final long TRANSCRIPT_FLUSH_DELAY_MS = 60L;
 
     private final Activity mActivity;
     private final SettingsUiKit mUi;
     private final Handler mMain = new Handler(Looper.getMainLooper());
+    private final Executor mCmdExecutor = CarDeckBgPool.newSerialExecutor();
 
     private Dialog mDialog;
     private boolean mPtyMode;
@@ -82,8 +87,30 @@ final class TerminalDialogController {
     private ScrollView mFallbackScroll;
     private TextView mFallbackOutput;
     private final StringBuilder mTranscript = new StringBuilder(4096);
+    private final Object mTranscriptLock = new Object();
+    private final StringBuilder mPendingOutput = new StringBuilder(1024);
+    private boolean mFlushScheduled;
     private File mCwd = new File("/");
+    private final Object mProcLock = new Object();
     private volatile java.lang.Process mRunningProc;
+    private int mTabCompleteSeq;
+
+    private final Runnable mScrollToBottomTask = new Runnable() {
+        @Override
+        public void run() {
+            if (mFallbackScroll != null && mFallbackOutput != null) {
+                int targetY = Math.max(0, mFallbackOutput.getBottom() - mFallbackScroll.getHeight());
+                mFallbackScroll.scrollTo(0, targetY);
+            }
+        }
+    };
+
+    private final Runnable mFlushTranscriptTask = new Runnable() {
+        @Override
+        public void run() {
+            flushPendingTranscript();
+        }
+    };
 
     // Shared controls
     private EditText mCommandInput;
@@ -488,27 +515,47 @@ final class TerminalDialogController {
         applyInputCompletion(current);
     }
 
-    private void applyInputCompletion(String current) {
-        File cwd = mPtyMode ? new File("/") : mCwd;
-        TerminalTabCompleter.CompletionResult res =
-                TerminalTabCompleter.complete(current, cwd, System.getenv("PATH"));
-        if (res.candidates.isEmpty()) {
-            hideSuggestions();
-            return;
-        }
-        if (res.changed && mCommandInput != null) {
-            mCommandInput.setText(res.completedLine);
-            mCommandInput.setSelection(res.completedLine.length());
-        }
-        if (res.candidates.size() == 1) {
-            hideSuggestions();
-        } else {
-            showSuggestions(res.candidates);
-            if (!mPtyMode && !res.changed) {
-                appendFallback(current + "\n" + TerminalTabCompleter.formatCandidates(res.candidates) + "\n");
-                appendPrompt();
+    private void applyInputCompletion(final String current) {
+        final File cwd = mPtyMode ? new File("/") : mCwd;
+        final String pathEnv = System.getenv("PATH");
+        final int reqSeq = ++mTabCompleteSeq;
+        CarDeckBgPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                final TerminalTabCompleter.CompletionResult res =
+                        TerminalTabCompleter.complete(current, cwd, pathEnv);
+                mMain.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (reqSeq != mTabCompleteSeq || mDialog == null || !mDialog.isShowing()
+                                || mCommandInput == null) {
+                            return;
+                        }
+                        if (!current.equals(mCommandInput.getText().toString())) {
+                            return;
+                        }
+                        if (res.candidates.isEmpty()) {
+                            hideSuggestions();
+                            return;
+                        }
+                        if (res.changed) {
+                            mCommandInput.setText(res.completedLine);
+                            mCommandInput.setSelection(res.completedLine.length());
+                        }
+                        if (res.candidates.size() == 1) {
+                            hideSuggestions();
+                        } else {
+                            showSuggestions(res.candidates);
+                            if (!mPtyMode && !res.changed) {
+                                appendFallback(current + "\n"
+                                        + TerminalTabCompleter.formatCandidates(res.candidates) + "\n");
+                                appendPrompt();
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 
     private void showSuggestions(List<String> candidates) {
@@ -592,7 +639,7 @@ final class TerminalDialogController {
             return;
         }
         if ("clear".equals(trimmed)) {
-            mTranscript.setLength(0);
+            clearFallbackBuffer();
             appendPrompt();
             return;
         }
@@ -612,11 +659,15 @@ final class TerminalDialogController {
             return;
         }
 
+        // Cancel any previous running fallback command so commands never overlap or leak.
+        cancelRunningProc();
+
         final File runDir = mCwd;
-        new Thread(new Runnable() {
+        mCmdExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 java.lang.Process proc = null;
+                BufferedReader br = null;
                 try {
                     ProcessBuilder pb = new ProcessBuilder("/system/bin/sh", "-c", rawCmd);
                     if (runDir != null && runDir.isDirectory() && runDir.canExecute()) {
@@ -624,31 +675,33 @@ final class TerminalDialogController {
                     }
                     pb.redirectErrorStream(true);
                     proc = pb.start();
-                    mRunningProc = proc;
-                    BufferedReader br = new BufferedReader(
+                    synchronized (mProcLock) {
+                        mRunningProc = proc;
+                    }
+                    br = new BufferedReader(
                             new InputStreamReader(proc.getInputStream(), "UTF-8"));
                     String line;
                     while ((line = br.readLine()) != null) {
-                        final String outLine = line + "\n";
-                        mMain.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                appendFallback(outLine);
-                            }
-                        });
+                        appendFallback(line + "\n");
                     }
-                    br.close();
                     proc.waitFor();
                 } catch (final Throwable t) {
-                    mMain.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            appendFallback("error: " + t.getMessage() + "\n");
-                        }
-                    });
+                    appendFallback("error: " + t.getMessage() + "\n");
                 } finally {
-                    if (mRunningProc == proc) {
-                        mRunningProc = null;
+                    closeQuietly(br);
+                    if (proc != null) {
+                        closeQuietly(proc.getInputStream());
+                        closeQuietly(proc.getOutputStream());
+                        closeQuietly(proc.getErrorStream());
+                        try {
+                            proc.destroy();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    synchronized (mProcLock) {
+                        if (mRunningProc == proc) {
+                            mRunningProc = null;
+                        }
                     }
                     mMain.post(new Runnable() {
                         @Override
@@ -660,7 +713,21 @@ final class TerminalDialogController {
                     });
                 }
             }
-        }, "cardeck-term-exec").start();
+        });
+    }
+
+    private void cancelRunningProc() {
+        java.lang.Process p;
+        synchronized (mProcLock) {
+            p = mRunningProc;
+            mRunningProc = null;
+        }
+        if (p != null) {
+            try {
+                p.destroy();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void sendCtrlC() {
@@ -669,7 +736,11 @@ final class TerminalDialogController {
             mPtySession.write(3); // ETX / ^C
             return;
         }
-        java.lang.Process p = mRunningProc;
+        java.lang.Process p;
+        synchronized (mProcLock) {
+            p = mRunningProc;
+            mRunningProc = null;
+        }
         if (p != null) {
             try {
                 p.destroy();
@@ -714,8 +785,20 @@ final class TerminalDialogController {
             mPtySession.write(12); // Ctrl+L
             return;
         }
-        mTranscript.setLength(0);
+        clearFallbackBuffer();
         appendPrompt();
+    }
+
+    private void clearFallbackBuffer() {
+        synchronized (mTranscriptLock) {
+            mPendingOutput.setLength(0);
+            mFlushScheduled = false;
+        }
+        mMain.removeCallbacks(mFlushTranscriptTask);
+        mTranscript.setLength(0);
+        if (mFallbackOutput != null) {
+            mFallbackOutput.setText("");
+        }
     }
 
     private File pickInitialCwd() {
@@ -738,26 +821,50 @@ final class TerminalDialogController {
     }
 
     private void appendFallback(String text) {
+        if (text == null || text.isEmpty()) return;
+        boolean schedule = false;
+        synchronized (mTranscriptLock) {
+            mPendingOutput.append(text);
+            if (mPendingOutput.length() > MAX_TRANSCRIPT_CHARS) {
+                mPendingOutput.delete(0, mPendingOutput.length() - MAX_TRANSCRIPT_CHARS);
+            }
+            if (!mFlushScheduled) {
+                mFlushScheduled = true;
+                schedule = true;
+            }
+        }
+        if (schedule) {
+            mMain.postDelayed(mFlushTranscriptTask, TRANSCRIPT_FLUSH_DELAY_MS);
+        }
+    }
+
+    private void flushPendingTranscript() {
+        String chunk;
+        synchronized (mTranscriptLock) {
+            mFlushScheduled = false;
+            if (mPendingOutput.length() == 0) return;
+            chunk = mPendingOutput.toString();
+            mPendingOutput.setLength(0);
+        }
         if (mFallbackOutput == null) return;
-        mTranscript.append(text);
+        mTranscript.append(chunk);
         if (mTranscript.length() > MAX_TRANSCRIPT_CHARS) {
             mTranscript.delete(0, mTranscript.length() - MAX_TRANSCRIPT_CHARS);
         }
         mFallbackOutput.setText(mTranscript.toString());
         if (mFallbackScroll != null) {
-            mFallbackScroll.post(new Runnable() {
-                @Override
-                public void run() {
-                    if (mFallbackScroll != null && mFallbackOutput != null) {
-                        int targetY = Math.max(0, mFallbackOutput.getBottom() - mFallbackScroll.getHeight());
-                        mFallbackScroll.scrollTo(0, targetY);
-                    }
-                }
-            });
+            mFallbackScroll.removeCallbacks(mScrollToBottomTask);
+            mFallbackScroll.post(mScrollToBottomTask);
         }
     }
 
     private void cleanup() {
+        mTabCompleteSeq++;
+        mMain.removeCallbacksAndMessages(null);
+        synchronized (mTranscriptLock) {
+            mPendingOutput.setLength(0);
+            mFlushScheduled = false;
+        }
         if (mEmulatorView != null) {
             try {
                 mEmulatorView.onPause();
@@ -772,14 +879,16 @@ final class TerminalDialogController {
             }
             mPtySession = null;
         }
-        java.lang.Process p = mRunningProc;
-        if (p != null) {
+        cancelRunningProc();
+        mDialog = null;
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c != null) {
             try {
-                p.destroy();
+                c.close();
             } catch (Throwable ignored) {
             }
-            mRunningProc = null;
         }
-        mDialog = null;
     }
 }

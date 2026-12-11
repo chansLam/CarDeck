@@ -350,6 +350,19 @@ public class CarDeckThemeTest {
     }
 
     @Test
+    public void drivingModeWithoutAThemeLandsOnClassicFromEitherSide() {
+        assertEquals(CarDeckTheme.THEME_CLASSIC,
+                CarDeckTheme.followedThemeId(4, 2, 0, CarDeckTheme.THEME_SPORT));
+        assertEquals(CarDeckTheme.THEME_CLASSIC,
+                CarDeckTheme.followedThemeId(2, 4, 0, CarDeckTheme.THEME_CLASSIC));
+        assertEquals(CarDeckTheme.THEME_SPORT,
+                CarDeckTheme.followedThemeId(2, 0, 0, CarDeckTheme.THEME_CLASSIC));
+        assertTrue(CarDeckTheme.isUnmappedDrivingMode(4));
+        assertFalse(CarDeckTheme.isUnmappedDrivingMode(2));
+        assertFalse(CarDeckTheme.isUnmappedDrivingMode(0));
+    }
+
+    @Test
     public void glassSurfaceEnforcesAlphaStrokeNoiseAndLazyInit() {
         GlassSurface.resetNoiseCacheForTest();
 

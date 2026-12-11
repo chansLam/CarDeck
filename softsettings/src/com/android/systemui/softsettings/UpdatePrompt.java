@@ -44,17 +44,17 @@ public final class UpdatePrompt {
 
     private static void showOffer(final Activity activity, final OnlineGallery.UpdateInfo update) {
         String message = "发现新版本 " + update.version
-                + "。下载后请用 ES 文件浏览器安装，不会自动写入 /system/app。";
+                + "，下载校验通过后将自动安装，不会修改 /system/app。";
         new AlertDialog.Builder(activity)
                 .setTitle("CarDeck 更新")
                 .setMessage(message)
                 .setNegativeButton("以后再说", null)
-                .setPositiveButton("下载", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton("下载并安装", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
-                        OnlineGallery.downloadUpdateApk(update, new OnlineGallery.DownloadCallback() {
+                        OnlineGallery.downloadUpdateApk(activity, update, new OnlineGallery.DownloadCallback() {
                             @Override
-                            public void onResult(File file, String statusMessage) {
+                            public void onResult(final File file, String statusMessage) {
                                 if (activity.isFinishing()) return;
                                 if (file == null) {
                                     Toast.makeText(activity,
@@ -62,9 +62,41 @@ public final class UpdatePrompt {
                                             Toast.LENGTH_LONG).show();
                                     return;
                                 }
-                                Toast.makeText(activity,
-                                        "已下载到 " + file.getAbsolutePath(),
-                                        Toast.LENGTH_LONG).show();
+                                final android.content.Context appCtx = activity.getApplicationContext();
+                                com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        boolean verified = UpdateInstaller.verifyApkForInstall(
+                                                appCtx, file, appCtx.getPackageName(), true,
+                                                update.sha256);
+                                        if (!verified) {
+                                            file.delete();
+                                            activity.runOnUiThread(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    if (!activity.isFinishing()) {
+                                                        Toast.makeText(activity,
+                                                                "安装包安全校验失败，已取消安装",
+                                                                Toast.LENGTH_LONG).show();
+                                                    }
+                                                }
+                                            });
+                                            return;
+                                        }
+                                        final boolean ok = UpdateInstaller.install(appCtx, file);
+                                        activity.runOnUiThread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                if (!activity.isFinishing()) {
+                                                    Toast.makeText(activity,
+                                                            ok ? "正在安装更新，完成后桌面将自动重启"
+                                                                    : "自动安装失败",
+                                                            Toast.LENGTH_LONG).show();
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
                             }
                         });
                     }
