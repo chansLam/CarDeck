@@ -4,10 +4,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 
-/**
- * Factory trigger contract: {@code AirConditionPanel} only reacts to a real field delta, and the
- * first sample after start-up is a baseline instead of a popup.
- */
+/** Snapshot fallback when there is no explicit wind callback. */
 public class AcHudTriggerTest {
 
     private static final float NAN = Float.NaN;

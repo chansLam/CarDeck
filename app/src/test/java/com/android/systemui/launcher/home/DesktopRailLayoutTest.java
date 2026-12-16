@@ -10,6 +10,7 @@ import android.provider.Settings;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import com.android.systemui.CarDeckActions;
 import com.android.systemui.R;
@@ -73,6 +74,25 @@ public class DesktopRailLayoutTest {
                 "com.autonavi.amapauto|com.wt.music");
         Settings.System.putString(rawContext.getContentResolver(), "cardeck_rail_active_pkg",
                 "com.autonavi.amapauto");
+    }
+
+    @Test
+    public void acTemperatureCentersDigitsAndFitsCompactCard() {
+        WidgetsPage page = new WidgetsPage(context, true);
+        TextView temp = ReflectionHelpers.getField(page, "mAcTemp");
+        for (int width : new int[]{1920, 1440, 1920}) {
+            for (String value : new String[]{"22.5°", "LOW", "HIGH", "--"}) {
+                temp.setText(value);
+                page.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY));
+                page.layout(0, 0, width, 720);
+                float degree = value.endsWith("°") ? temp.getPaint().measureText("°") : 0f;
+                assertEquals(degree, temp.getPaddingLeft(), 1f);
+                assertTrue(temp.getPaint().measureText(value) + temp.getPaddingLeft()
+                        <= temp.getWidth());
+                assertEquals(((View) temp.getParent()).getWidth(), temp.getLeft() + temp.getRight());
+            }
+        }
     }
 
     @Test
@@ -298,6 +318,105 @@ public class DesktopRailLayoutTest {
         assertEquals(1776, widgets.getWidth());
 
         desktop.onPause();
+    }
+
+    @Test
+    public void progressClockStaysQuietOffscreenAndDuringDrag() {
+        WidgetsPage widgets = new WidgetsPage(context);
+        widgets.setPageActive(false);
+        ReflectionHelpers.setField(widgets, "mDescribedSecond", -1L);
+        widgets.setQuietWhileSwiping(true);
+        widgets.setQuietWhileSwiping(false);
+        assertEquals(-1L, (long) ReflectionHelpers.getField(widgets, "mDescribedSecond"));
+        widgets.setQuietWhileSwiping(true);
+        widgets.setPageActive(true);
+        assertEquals(-1L, (long) ReflectionHelpers.getField(widgets, "mDescribedSecond"));
+        widgets.setQuietWhileSwiping(false);
+        assertEquals(0L, (long) ReflectionHelpers.getField(widgets, "mDescribedSecond"));
+    }
+
+    @Test
+    public void heldDragRemainsActiveUntilFingerUpAndSnap() {
+        org.robolectric.android.controller.ActivityController<android.app.Activity> host =
+                org.robolectric.Robolectric.buildActivity(android.app.Activity.class).setup();
+        PagerView pager = new PagerView(host.get());
+        host.get().setContentView(pager);
+        android.view.MotionEvent touch = android.view.MotionEvent.obtain(
+                0, 0, android.view.MotionEvent.ACTION_DOWN, 400f, 200f, 0);
+        try {
+            pager.onTouchEvent(touch);
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(400, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertTrue(pager.isScrollActive());
+            touch.setAction(android.view.MotionEvent.ACTION_UP);
+            pager.onTouchEvent(touch);
+            assertTrue(pager.isScrollActive());
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    .idleFor(400, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertTrue(!pager.isScrollActive());
+        } finally {
+            touch.recycle();
+            host.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void coldDesktopMountsCardsOnceAndDefersGlassUntilDraw() {
+        List<String> phases = new ArrayList<>();
+        DesktopView desktop = new DesktopView(context, (name, elapsed) -> phases.add(name));
+        try {
+            assertNull(desktop.getRailViewForTest());
+            assertTrue(desktop.mountNextStartupSlice());
+            assertNotNull(desktop.getRailViewForTest());
+            assertNull(desktop.getWidgetsPageForTest());
+            desktop.onFirstFramePainted(); // An early signal must not consume the real callback.
+            assertTrue(!desktop.mountNextStartupSlice());
+            assertTrue(!desktop.mountNextStartupSlice());
+            assertEquals(1, java.util.Collections.frequency(phases, "page_build"));
+            assertEquals(1, desktop.getPagerViewForTest().getPageCount());
+            WidgetsPage widgets = desktop.getWidgetsPageForTest();
+            List<?> pending = ReflectionHelpers.getField(widgets, "mDeferredGlassCards");
+            assertTrue(!pending.isEmpty());
+            measureAndLayout(desktop, 1920, 720);
+            desktop.onFirstFramePainted();
+            desktop.onFirstFramePainted();
+            assertTrue(pending.isEmpty());
+        } finally {
+            desktop.onDestroy();
+        }
+    }
+
+    @Test
+    public void earlyCatalogWaitsForCardsAndRespectsChangesDuringStartup() throws Exception {
+        DesktopView desktop = new DesktopView(context, (name, elapsed) -> {});
+        try {
+            desktop.onResume();
+            awaitCatalog();
+            assertNotNull(ReflectionHelpers.getField(desktop, "mPendingCatalogBind"));
+            assertNull(desktop.getWidgetsPageForTest());
+            desktop.mountNextStartupSlice();
+            desktop.mountNextStartupSlice();
+            Settings.System.putString(rawContext.getContentResolver(),
+                    "cardeck_desktop_hidden", "com.test.hidden");
+            desktop.onFirstFramePainted();
+            IdleFrameQueue queue = ReflectionHelpers.getField(desktop, "mIdleQueue");
+            queue.drainFrameBudget();
+            awaitCatalog();
+            assertTrue((Boolean) ReflectionHelpers.getField(desktop, "mAppsLoaded"));
+            List<?> hidden = ReflectionHelpers.getField(desktop, "mHidden");
+            assertTrue(hidden.contains("com.test.hidden"));
+        } finally {
+            desktop.onDestroy();
+        }
+    }
+
+    private static void awaitCatalog() throws InterruptedException {
+        java.util.concurrent.Executor loader = ReflectionHelpers.getStaticField(
+                DesktopView.class, "APP_LOADER");
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        loader.execute(done::countDown);
+        assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        ShadowLooper.idleMainLooper();
     }
 
     @Test

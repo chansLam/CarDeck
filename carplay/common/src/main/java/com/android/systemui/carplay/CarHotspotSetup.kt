@@ -2,9 +2,8 @@ package com.android.systemui.carplay
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
-import android.provider.Settings
+import android.content.pm.PackageManager
 import com.android.systemui.carplay.adb.AdbKeys
-import com.android.systemui.carplay.compat.realSdkInt
 import com.android.systemui.carplay.adb.LocalAdb
 import com.android.systemui.carplay.network.CarHotspotSettings
 import com.android.systemui.carplay.orchestration.ManualHotspotValidation
@@ -21,8 +20,8 @@ internal object CarHotspotSetup {
         HOTSPOT("WRITE_SETTINGS"), BOOT_LAUNCH("SYSTEM_ALERT_WINDOW");
 
         fun granted(context: Context): Boolean = when (this) {
-            HOTSPOT -> realSdkInt() < 23 || Settings.System.canWrite(context)
-            BOOT_LAUNCH -> realSdkInt() < 23 || Settings.canDrawOverlays(context)
+            HOTSPOT -> context.checkCallingOrSelfPermission(android.Manifest.permission.WRITE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+            BOOT_LAUNCH -> context.checkCallingOrSelfPermission(android.Manifest.permission.SYSTEM_ALERT_WINDOW) == PackageManager.PERMISSION_GRANTED
         }
     }
 

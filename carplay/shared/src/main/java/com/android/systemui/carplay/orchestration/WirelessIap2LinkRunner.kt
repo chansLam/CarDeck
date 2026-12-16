@@ -34,6 +34,8 @@ internal object WirelessIap2LinkRunner {
      *
      * @return true when the caller should return from its wireless run (the original non-local returns).
      */
+    // KitKat uses manifest BLUETOOTH and BLUETOOTH_ADMIN for these adapter calls.
+    @android.annotation.SuppressLint("MissingPermission")
     fun runBluetoothRfcommBootstrap(
         generation: Int,
         device: BluetoothDevice,
@@ -89,7 +91,14 @@ internal object WirelessIap2LinkRunner {
                 break
             }
             try {
-                if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                val bondState = try {
+                    device.bondState
+                } catch (denied: SecurityException) {
+                    lastBootstrapError = denied
+                    debugLog("Bluetooth access denied; falling back to Wi-Fi discovery")
+                    break
+                }
+                if (bondState != BluetoothDevice.BOND_BONDED) {
                     onStatus(CarPlayStatus.Pairing)
                 } else {
                     onStatus(CarPlayStatus.ConnectingBluetooth)

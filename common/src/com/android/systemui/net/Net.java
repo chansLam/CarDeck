@@ -99,7 +99,7 @@ public final class Net {
         @Override
         public String toString() {
             return "Result{status=" + status + ", bytes=" + body.length + ", stack=" + stack
-                    + (error != null ? ", error=" + error : "") + "}";
+                    + (error != null ? ", error=" + error.getClass().getSimpleName() : "") + "}";
         }
     }
 
@@ -131,7 +131,7 @@ public final class Net {
         @Override
         public String toString() {
             return "DownloadResult{status=" + status + ", bytes=" + bytesWritten
-                    + ", stack=" + stack + (error != null ? ", error=" + error : "") + "}";
+                    + ", stack=" + stack + (error != null ? ", error=" + error.getClass().getSimpleName() : "") + "}";
         }
     }
 
@@ -179,7 +179,7 @@ public final class Net {
             return getInternal(url, headers, charset, maxBytes > 0 ? maxBytes : DEFAULT_MAX_BYTES,
                     cto, rto);
         } catch (Throwable t) {
-            Log.w(TAG, "GET " + url + " failed: " + t);
+            Log.w(TAG, "GET failed: " + t.getClass().getSimpleName());
             return new Result(-1, null, null, url, t, null);
         }
     }
@@ -210,7 +210,7 @@ public final class Net {
             long limit = maxBytes > 0L ? maxBytes : DEFAULT_MAX_BYTES;
             return downloadToFileInternal(url, headers, target, limit, cto, rto, requireHttps);
         } catch (Throwable t) {
-            Log.w(TAG, "DOWNLOAD " + url + " failed: " + t);
+            Log.w(TAG, "DOWNLOAD failed: " + t.getClass().getSimpleName());
             return new DownloadResult(-1, 0L, "", url, t, null);
         }
     }

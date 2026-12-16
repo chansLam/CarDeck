@@ -202,6 +202,11 @@ internal class VideoDecodeQueue(
 
     fun discardFrames() = lock.withLock { discardFramesLocked() }
 
+    /** A replacement IDR may already have arrived while the worker was draining the codec. */
+    fun discardUntilKeyframe() = lock.withLock {
+        if (trimBeforeLatestRandomAccess() == ChainAnchor.None) discardFramesLocked()
+    }
+
     private fun discardFramesLocked() {
         val iterator = jobs.iterator()
         while (iterator.hasNext()) {

@@ -20,7 +20,7 @@ public final class CarApps {
     public static final CarApp TILE_RADIO = new CarApp("tile_radio", "腾讯车载电台",
             CarPackages.DESKTOP_RADIO, null, R.drawable.classic_icon_radio);
     public static final CarApp TILE_LINK = new CarApp("tile_link", "智慧互联",
-            CarPackages.ERYANET_LINK, null, R.drawable.classic_icon_eryanet_link);
+            CarPackages.ERYANET_LINK, null, R.drawable.ic_oem_link);
     public static final CarApp TILE_AC = new CarApp("tile_ac", "空调",
             CarPackages.AIR_CONDITIONER, null, R.drawable.classic_icon_airconditioner);
     public static final CarApp TILE_AMAP = new CarApp("tile_amap", "高德地图",
@@ -34,7 +34,7 @@ public final class CarApps {
     public static final CarApp TILE_SETTINGS = new CarApp("tile_settings", "系统设置",
             CarPackages.SYSTEM_SETTING, null, R.drawable.classic_icon_system_settings);
     public static final CarApp TILE_COMFORT = new CarApp("tile_comfort", "舒适氛围",
-            CarPackages.COMFORT_COCKPIT, null, R.drawable.classic_icon_comfort_cockpit);
+            CarPackages.COMFORT_COCKPIT, null, R.drawable.ic_oem_comfort);
     public static final CarApp TILE_UPGRADE = new CarApp("tile_upgrade", "系统升级",
             CarPackages.SOFT_MANAGER, null, R.drawable.classic_icon_soft_manager);
     public static final CarApp TILE_FILES = new CarApp("tile_files", "文件管理",
@@ -42,7 +42,7 @@ public final class CarApps {
     public static final CarApp TILE_CALL = new CarApp("tile_call", "一点通",
             CarPackages.CALL_CENTER, null, R.drawable.ic_apps_icon_call_center);
     public static final CarApp TILE_SPEECH = new CarApp("tile_speech", "语音设置",
-            CarPackages.SPEECH, CarPackages.SPEECH_MORE, R.drawable.classic_icon_speech);
+            CarPackages.SPEECH, CarPackages.SPEECH_MORE, R.drawable.ic_oem_speech);
 
     private static final List<CarApp> CLASSIC = CarApp.list(
             TILE_MAP, TILE_MUSIC, TILE_RADIO, TILE_LINK, TILE_AC,

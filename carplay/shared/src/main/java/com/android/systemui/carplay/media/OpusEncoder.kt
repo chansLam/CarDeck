@@ -19,14 +19,17 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
     private val native: NativeOpusEncoder? = if (codec == null) NativeOpusEncoder.create(bitrate) else null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var presentationTimeUs = 0L
-    private var closed = false
+    @Volatile private var closed = false
     private var outputPackets = 0
 
     val available: Boolean get() = !closed && (codec != null || native?.available == true)
 
     /**
      * Queues one 20 ms PCM frame and returns all Opus access units made available by the codec.
+     * Serialized with [close]: a close from another thread waits for the bounded (10 ms input
+     * timeout, non-blocking drain) encode instead of releasing the codec under it.
      */
+    @Synchronized
     fun encode(pcm: ByteArray): List<ByteArray> {
         if (closed) return emptyList()
         val codec = codec ?: return native?.encode(pcm) ?: emptyList()
@@ -106,14 +109,14 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
         var created: MediaCodec? = null
         return try {
             val format = MediaFormat.createAudioFormat(
-                MediaFormat.MIMETYPE_AUDIO_OPUS,
+                OPUS_MIME,
                 SAMPLE_RATE,
                 CHANNELS,
             ).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_BYTES)
             }
-            created = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            created = MediaCodec.createEncoderByType(OPUS_MIME)
             created.configure(
                 format,
                 null,
@@ -135,6 +138,7 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
         }
     }
 
+    @Synchronized
     override fun close() {
         if (closed) return
         closed = true
@@ -156,6 +160,7 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
     }
 
     private companion object {
+        const val OPUS_MIME = "audio/opus"
         const val TAG = "xcertplay"
         const val SAMPLE_RATE = 48_000
         const val CHANNELS = 1

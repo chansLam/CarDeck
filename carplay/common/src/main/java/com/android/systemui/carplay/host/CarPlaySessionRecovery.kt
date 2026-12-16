@@ -87,9 +87,11 @@ internal class CarPlaySessionRecovery(context: Context) {
             }
         }.also { receiver ->
             runCatching {
-                appContext.registerReceiver(
+                androidx.core.content.ContextCompat.registerReceiver(
+                    appContext,
                     receiver,
                     IntentFilter(ConnectBroadcasts.ACTION_CONNECTED),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
                 )
             }
         }
@@ -215,11 +217,14 @@ internal class CarPlaySessionRecovery(context: Context) {
         val wireless = CarPlayConnectionPolicy.resolveTransport(mode, btConnected) == CarPlayTransport.WIRELESS
         if (mode == CarPlayConnectionMode.AUTO) {
             val prevBt = lastObservedBtConnected
-            lastObservedBtConnected = btConnected
             if (prevBt != null && prevBt != btConnected) {
+                // Leave lastObservedBtConnected at the previous value: evaluateBluetoothAutoSwitch()
+                // compares against it and records the new state itself. Overwriting it first made
+                // that comparison see "no change" and the polled switch never happened.
                 evaluateBluetoothAutoSwitch()
                 return
             }
+            if (prevBt == null) lastObservedBtConnected = btConnected
         }
         val usbPresent = iphoneHost.discover().isNotEmpty()
         if (CarPlayRecoveryGate.isIphoneDetachSuppressed()) {

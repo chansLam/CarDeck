@@ -123,6 +123,8 @@ object CarPlayConnectionPolicy {
      *  3. OEM `coagent.bluetooth` binder (`getConnectedDevice` + `getHfpConnectStatus`), when present.
      */
     @JvmStatic
+    // KitKat uses manifest BLUETOOTH and BLUETOOTH_ADMIN for these adapter calls.
+    @android.annotation.SuppressLint("MissingPermission")
     fun isBluetoothPhoneConnected(context: Context): Boolean {
         val app = context.applicationContext
         // 1. Hybrid adapter (covers HSAE BluetoothService + standard Android bonded connected devices)
@@ -136,8 +138,12 @@ object CarPlayConnectionPolicy {
         val profileConnected = runCatching {
             val adapter = BluetoothCompat.getAdapter(app) ?: return@runCatching false
             if (!adapter.isEnabled) return@runCatching false
-            adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothProfile.STATE_CONNECTED ||
-                adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothProfile.STATE_CONNECTED
+            try {
+                adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothAdapter.STATE_CONNECTED ||
+                    adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothAdapter.STATE_CONNECTED
+            } catch (_: SecurityException) {
+                false // Continue with the independent OEM probe.
+            }
         }.getOrDefault(false)
         if (profileConnected) return true
 

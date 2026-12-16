@@ -5,7 +5,7 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
 import android.os.ResultReceiver
-import android.provider.Settings
+import android.content.pm.PackageManager
 import com.android.systemui.carplay.adb.AdbKeys
 import com.android.systemui.carplay.adb.LocalAdb
 import com.android.systemui.carplay.compat.realSdkInt
@@ -27,7 +27,7 @@ object CarHotspotTethering {
         CANCELLED("Hotspot startup was cancelled"),
     }
 
-    fun permitted(context: Context): Boolean = realSdkInt() < 23 || Settings.System.canWrite(context)
+    fun permitted(context: Context): Boolean = context.checkCallingOrSelfPermission(android.Manifest.permission.WRITE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
     /** Blocking; serialize startup and connection requests, checking cancellation after acquiring the lock. */
     @android.annotation.SuppressLint("SoonBlockedPrivateApi") // API 37+ uses the bounded ADB fallback instead.
@@ -42,6 +42,8 @@ object CarHotspotTethering {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         val observedAdbState = AtomicReference<Boolean?>()
         // KitKat SoftAP (CS75 Plus OS_S311-WT): one enable path, with the saved credentials.
+        if (isCancelled() || Thread.currentThread().isInterrupted) return Result.CANCELLED
+        if (CarHotspotStatus.isEnabled(context) != true && !permitted(context)) return Result.PERMISSION_REQUIRED
         if (realSdkInt() < 26) {
             when (CarHotspotStatus.isEnabled(context)) {
                 true -> {
@@ -74,19 +76,6 @@ object CarHotspotTethering {
                 }
             }
         }
-        val startReflection: (ResultReceiver) -> Unit = { receiver ->
-            if (realSdkInt() >= 37) throw NoSuchMethodException("Hidden tethering service is unavailable on API 37+")
-            @Suppress("DEPRECATION")
-            val conn = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val service = ConnectivityManager::class.java.getDeclaredField("mService")
-                .apply { isAccessible = true }
-                .get(conn)
-                ?: throw NoSuchMethodException("Connectivity service unavailable")
-            service.javaClass.getMethod(
-                "startTethering", Int::class.javaPrimitiveType, ResultReceiver::class.java,
-                Boolean::class.javaPrimitiveType, String::class.java,
-            ).invoke(service, 0, receiver, false, context.packageName)
-        }
         val startAdb: () -> Boolean = {
             val client = AtomicReference<LocalAdb?>()
             CarHotspotAdbFallback.bounded(deadline, isCancelled,
@@ -108,7 +97,7 @@ object CarHotspotTethering {
             { permitted(context) },
             stateWithAdbObservation({ CarHotspotStatus.isEnabled(context) }, observedAdbState),
             startFallback = startAdb,
-            start = startReflection,
+            start = { throw NoSuchMethodException("No secondary tethering API on KitKat") },
         ).also { log("car hotspot auto-enable: ${it.diagnostic}") }
     }
 

@@ -191,12 +191,6 @@ public final class UpdateInstaller {
         if (context == null || apk == null || !apk.isFile()) {
             return false;
         }
-        if (android.os.Build.VERSION.SDK_INT >= 21) {
-            // Session install keeps the APK out of any path system_server has to open itself.
-            if (InstallSession.install(context, apk, allowDowngrade)) {
-                return true;
-            }
-        }
         // Android 4.4 (.2 on the car) has no sessions: the classic hidden installPackage call is
         // the workhorse there and system_server is allowed to read our staged file.
         Boolean pmApiResult = installViaPackageManager(context, apk, allowDowngrade);
@@ -301,8 +295,6 @@ public final class UpdateInstaller {
      *         fall back. A non-zero exit is a failed install, not a reason to try again.
      */
     private static Boolean installViaPm(File apk, boolean downgrade) {
-        Process process = null;
-        InputStream in = null;
         try {
             java.util.List<String> command = new java.util.ArrayList<String>();
             command.add("pm");
@@ -312,29 +304,20 @@ public final class UpdateInstaller {
                 command.add("-d");
             }
             command.add(apk.getAbsolutePath());
-            process = new ProcessBuilder(command)
-                    .redirectErrorStream(true)
-                    .start();
-            in = process.getInputStream();
-            String output = drain(in);
-            int code = process.waitFor();
-            Log.i(TAG, "pm install -r" + (downgrade ? " -d" : "") + " exit=" + code + " "
-                    + apk.getAbsolutePath()
-                    + (output.length() == 0 ? "" : " " + output));
-            return Boolean.valueOf(code == 0);
-        } catch (Throwable t) {
-            Log.w(TAG, "pm install failed: " + t);
+            final Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            return com.android.systemui.perf.ProcessDeadline.run(process,
+                    TimeUnit.SECONDS.toMillis(INSTALL_OBSERVER_TIMEOUT_SEC), () -> {
+                        String output = drain(process.getInputStream());
+                        int code = process.waitFor();
+                        Log.i(TAG, "pm install exit=" + code + " " + output);
+                        return code == 0;
+                    });
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            Log.w(TAG, "pm install timed out");
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "pm install failed: " + e);
             return null;
-        } finally {
-            closeQuietly(in);
-            if (process != null) {
-                closeQuietly(process.getOutputStream());
-                closeQuietly(process.getErrorStream());
-                try {
-                    process.destroy();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 

@@ -27,7 +27,7 @@ import com.android.systemui.ui.GlassSurface;
  * fallback that drives our own drop-down panel.
  */
 public class PhoneStatusBarView extends FrameLayout {
-    private static final String TAG = "CarDeck.PhoneStatusBarView";
+    private static final String TAG = "CarDeck.StatusBarView";
 
     /** Local fallback used when {@code IStatusBarService} refuses the expand call. */
     public interface PanelGestureListener {

@@ -1,8 +1,9 @@
 package com.android.systemui.notification;
 
-import android.app.NotificationManager;
 import android.content.Intent;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -15,7 +16,7 @@ import android.util.Log;
  * manifest with {@code BIND_NOTIFICATION_LISTENER_SERVICE}.
  */
 public class SystemUiNotificationListener extends NotificationListenerService {
-    private static final String TAG = "CarDeck.NotificationListener";
+    private static final String TAG = "CarDeck.NotifListener";
     private static volatile SystemUiNotificationListener sInstance;
 
     /** Last connected instance, used by the drop-down panel to clear all notifications. */
@@ -25,8 +26,8 @@ public class SystemUiNotificationListener extends NotificationListenerService {
 
     public void cancelAll() {
         try {
-            // cancelAllNotifications() is API 21. Reflect so this class still verifies on 4.4.
-            NotificationListenerService.class.getMethod("cancelAllNotifications").invoke(this);
+            // cancelAllNotifications() is public since API 18 (only the key-based overload is 21).
+            cancelAllNotifications();
             Log.i(TAG, "cancelAllNotifications issued");
         } catch (Throwable t) {
             Log.w(TAG, "cancelAllNotifications failed: " + t);
@@ -34,14 +35,15 @@ public class SystemUiNotificationListener extends NotificationListenerService {
     }
 
     /**
-     * Clears one notification through the hidden manager call. This package runs as the platform
-     * uid, so the signature permission is held. The listener's own cancel API is API 21.
+     * Clears one notification through the listener's public API 18 call
+     * {@link NotificationListenerService#cancelNotification(String, String, int)}; only the
+     * key-based overload is API 21. Falls back to the app's deleteIntent.
      */
     public void cancel(NotificationRecord record) {
         if (record == null) {
             return;
         }
-        if (record.sbn != null && cancelViaManager(record.sbn)) {
+        if (record.sbn != null && cancelViaListener(record.sbn)) {
             return;
         }
         if (record.notification != null && record.notification.deleteIntent != null) {
@@ -54,28 +56,17 @@ public class SystemUiNotificationListener extends NotificationListenerService {
         }
     }
 
-    private boolean cancelViaManager(StatusBarNotification sbn) {
+    @SuppressWarnings("deprecation")
+    private boolean cancelViaListener(StatusBarNotification sbn) {
         try {
-            NotificationManager nm =
-                    (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            String[] names = {"cancelNotificationWithTag", "cancelNotification"};
-            for (String name : names) {
-                try {
-                    java.lang.reflect.Method m = NotificationManager.class.getDeclaredMethod(
-                            name, String.class, String.class, int.class, int.class);
-                    m.setAccessible(true);
-                    m.invoke(nm, sbn.getPackageName(), sbn.getTag(), sbn.getId(),
-                            sbn.getUserId());
-                    Log.i(TAG, "manager." + name + " ok for " + sbn.getPackageName());
-                    return true;
-                } catch (NoSuchMethodException ignored) {
-                    // try the next shape
-                }
-            }
+            cancelNotification(sbn.getPackageName(), sbn.getTag(), sbn.getId());
+            Log.i(TAG, "listener cancel ok for " + sbn.getPackageName() + " id=" + sbn.getId());
+            return true;
         } catch (Throwable t) {
-            Log.w(TAG, "manager cancel failed: " + t);
+            // SecurityException until the listener is registered (or access revoked).
+            Log.w(TAG, "listener cancel failed: " + t);
+            return false;
         }
-        return false;
     }
 
     @Override
@@ -87,6 +78,7 @@ public class SystemUiNotificationListener extends NotificationListenerService {
 
     @Override
     public void onDestroy() {
+        mMainHandler.removeCallbacks(mDelayedRefresh);
         if (sInstance == this) {
             sInstance = null;
         }
@@ -106,9 +98,25 @@ public class SystemUiNotificationListener extends NotificationListenerService {
     @Override
     public IBinder onBind(Intent intent) {
         IBinder binder = super.onBind(intent);
+        // On 4.4 the manager registers this listener only after onBind() returns (in its
+        // onServiceConnected), so an immediate getActiveNotifications() throws SecurityException.
+        // Seed again shortly after binding; onPosted() is keyed, so a double seed is harmless.
         refreshActive();
+        mMainHandler.removeCallbacks(mDelayedRefresh);
+        mMainHandler.postDelayed(mDelayedRefresh, ACTIVE_REFRESH_DELAY_MS);
         return binder;
     }
+
+    private static final long ACTIVE_REFRESH_DELAY_MS = 400L;
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mDelayedRefresh = new Runnable() {
+        @Override
+        public void run() {
+            if (sInstance == SystemUiNotificationListener.this) {
+                refreshActive();
+            }
+        }
+    };
 
     /** API 18 has no {@code onListenerConnected}. Re-seed after bind instead. */
     private void refreshActive() {
@@ -122,8 +130,7 @@ public class SystemUiNotificationListener extends NotificationListenerService {
         if (active == null) {
             return;
         }
-        for (int i = 0; i < active.length; i++) {
-            stack.onPosted(active[i]);
-        }
+        // Silent seed: these were posted before we bound, so no heads-up for them.
+        stack.onSeed(active);
     }
 }

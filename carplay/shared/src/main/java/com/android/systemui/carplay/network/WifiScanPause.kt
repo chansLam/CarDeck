@@ -64,21 +64,8 @@ internal class WifiScanPause(
         /** `void` replies carry only a zero exception word. */
         fun accepted(output: String?): Boolean = ServiceCallParcel.words(output).firstOrNull() == 0L
 
-        /**
-         * Android 10 blocks direct reflection on this hidden constant but still allows the lookup when
-         * it goes through Class.getDeclaredField itself; later releases close that path, so only Q is
-         * attempted, which is what DiLink 3 runs.
-         */
-        fun enableConnectivityManagerTransaction(): Int? {
-            if (realSdkInt() != 29) return null
-            return runCatching {
-                val stub = Class.forName("android.net.wifi.IWifiManager\$Stub")
-                val lookup = Class::class.java.getDeclaredMethod("getDeclaredField", String::class.java)
-                val field = lookup.invoke(stub, "TRANSACTION_enableWifiConnectivityManager") as Field
-                field.isAccessible = true
-                field.getInt(null)
-            }.getOrNull()?.takeIf { it > 0 }
-        }
+        /** The KitKat Wi-Fi service does not expose this transaction. */
+        fun enableConnectivityManagerTransaction(): Int? = null
     }
 }
 

@@ -53,7 +53,7 @@ public class DiagnosticReportBuilderTest {
 
         // Seed a cardeck_* setting that contains sensitive patterns to ensure redaction
         Settings.System.putString(context.getContentResolver(),
-                CarDeckSettings.KEY_ONLINE_BASE, "http://192.168.1.99:8080/api");
+                CarDeckSettings.KEY_ONLINE_BASE, "http://192.168.1.99:8080/api?auth=private-feed");
 
         String report = DiagnosticReportBuilder.build(context);
         assertNotNull(report);
@@ -96,7 +96,8 @@ public class DiagnosticReportBuilderTest {
         // Privacy assertions: custom M3U URL & raw IP must never leak into the report
         assertFalse("Raw TV custom URL must never leak", report.contains("secret-host.example"));
         assertFalse("Raw IPv4 in cardeck_online_base must be redacted", report.contains("192.168.1.99"));
-        assertTrue("Redacted IP placeholder should appear", report.contains("cardeck_online_base=http://[ip]:8080/api"));
+        assertFalse("URL credentials must be omitted", report.contains("private-feed"));
+        assertTrue("Redacted URL placeholder should appear", report.contains("cardeck_online_base=[url]"));
     }
 
     @Test

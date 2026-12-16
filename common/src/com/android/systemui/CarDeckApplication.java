@@ -200,22 +200,21 @@ public class CarDeckApplication extends Application
                 + getResources().getDisplayMetrics().density
                 + " dpi=" + getResources().getDisplayMetrics().densityDpi
                 + " modules=" + BuildConfig.CarDeck_MODULES);
-        if (process != null && process.endsWith(":launcher")) {
-            com.android.systemui.launcher.home.DesktopGestures.start(this);
-            // A launcher-only build (com.android.launcherWT) may never run in the default process,
-            // so the OEM snapshot hook lives here too; the store lock keeps both from duplicating.
-            if (com.android.systemui.factory.FactoryBackup.shouldRefreshOnStart(this)) {
-                com.android.systemui.factory.FactoryBackup.refreshAsync(this, true);
-            }
-        }
+        final boolean launcher = process != null && process.endsWith(":launcher");
         final boolean isDefault = CarDeckProcesses.isDefaultProcess(process, getPackageName());
+        if (launcher) {
+            com.android.systemui.launcher.home.DesktopGestures.start(this);
+        }
+        if (launcher || isDefault) {
+            // Even the version check queries PackageManager and may commit a preference.
+            CarDeckBgPool.execute(() -> {
+                if (com.android.systemui.factory.FactoryBackup.shouldRefreshOnStart(this)) {
+                    com.android.systemui.factory.FactoryBackup.refreshAsync(this, true);
+                }
+            });
+        }
         if (isDefault) {
-            com.android.systemui.car.HomeRole.claimIfNeeded(this);
-            // One snapshot scan per installed version: keeps the OEM APKs this build replaced so
-            // "恢复出厂版本" can install them before the current package disappears.
-            if (com.android.systemui.factory.FactoryBackup.shouldRefreshOnStart(this)) {
-                com.android.systemui.factory.FactoryBackup.refreshAsync(this, true);
-            }
+            com.android.systemui.car.HomeRole.ensureClaimed(this);
             if (BuildConfig.HAS_SYSTEMUI) {
                 // Pull SystemUIService up immediately in parallel with :launcher inflation so the
                 // core system UI comes up fast while keeping :carplay/:tv/:softsettings

@@ -536,6 +536,8 @@ final class NavSource {
                     worker.removeCallbacks(mAmapReset);
                     worker.removeCallbacks(mAmapRedeliver);
                     worker.removeCallbacks(mTencentInit);
+                    worker.removeCallbacks(mProbeTimeout);
+                    worker.removeCallbacks(mV9Fallback);
                 }
             });
         }
@@ -866,7 +868,14 @@ final class NavSource {
         // 默认高德；高德既没有跨屏服务、也没有卡片时才切腾讯。设置里选腾讯则反过来。
         boolean amapUsable = amapService || amapWidget != null;
         boolean tencentUsable = tencentService || tencentWidget != null;
-        mBackend = chooseBackend(providerPref, rawMode, amapUsable, tencentUsable);
+        int nextBackend = chooseBackend(providerPref, rawMode, amapUsable, tencentUsable);
+        if (nextBackend != mBackend && mBound) {
+            // Unbind the previous backend BEFORE switching mBackend so removeSurfaceLocked()
+            // and unbindLocked() talk to the old service with its matching AIDL descriptor.
+            removeSurfaceLocked();
+            unbindLocked();
+        }
+        mBackend = nextBackend;
         mInstalled = mBackend == BACKEND_TENCENT ? tencentService : amapService;
         AppWidgetProviderInfo provider = mBackend == BACKEND_TENCENT ? tencentWidget : amapWidget;
         mHasAppWidgetProvider = provider != null;

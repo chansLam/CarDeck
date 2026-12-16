@@ -173,7 +173,8 @@ class LwipNcmBridge(
         }
         registeredTcpPorts += port
         val channel = direct.openDirectChannel(streamId)
-        return DirectStreamBinding(port = port, input = DirectByteChannelInputStream(channel))
+        val input = DirectByteChannelInputStream(channel) { registeredTcpPorts.remove(port) }
+        return DirectStreamBinding(port = port, input = input)
     }
 
     /** Forwards 127.0.0.1 datagrams for [port] to the iPhone. The port is the phone's, not ours. */
@@ -182,13 +183,13 @@ class LwipNcmBridge(
     private fun enqueueTxFrame(frame: ByteArray, tag: String = "lwip"): Boolean {
         if (!running.get()) return false
         val queued = txQueue.offer(frame)
-            if (!queued) {
-                droppedTxFrames.incrementAndGet()
-                if (txDropLogBudget > 0) {
-                    txDropLogBudget--
-                    runCatching { onDebugLog("ncm $tag tx backpressure bytes=${frame.size}") }
-                }
+        if (!queued) {
+            droppedTxFrames.incrementAndGet()
+            if (txDropLogBudget > 0) {
+                txDropLogBudget--
+                runCatching { onDebugLog("ncm $tag tx backpressure bytes=${frame.size}") }
             }
+        }
         return queued
     }
 

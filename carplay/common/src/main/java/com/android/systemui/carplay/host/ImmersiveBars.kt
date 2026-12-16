@@ -6,9 +6,6 @@ import android.os.Build
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import java.util.WeakHashMap
 
 /** Sticky immersive fullscreen: hide status + navigation bars (KitKat-friendly). */
@@ -46,14 +43,9 @@ object ImmersiveBars {
         ) {
             return
         }
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
         window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.hide(WindowInsetsCompat.Type.systemBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = flags
         val lp = window.attributes
@@ -69,15 +61,6 @@ object ImmersiveBars {
     @Suppress("DEPRECATION")
     fun applyPartial(window: Window, hideTop: Boolean, hideBottom: Boolean) {
         val immersive = hideTop || hideBottom
-        WindowCompat.setDecorFitsSystemWindows(window, !immersive)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        if (hideTop) controller.hide(WindowInsetsCompat.Type.statusBars())
-        else controller.show(WindowInsetsCompat.Type.statusBars())
-        if (hideBottom) controller.hide(WindowInsetsCompat.Type.navigationBars())
-        else controller.show(WindowInsetsCompat.Type.navigationBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-
         val attrs = window.attributes
         if (immersive) {
             window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)

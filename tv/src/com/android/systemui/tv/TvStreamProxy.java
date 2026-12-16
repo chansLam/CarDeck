@@ -39,6 +39,7 @@ import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
 import okhttp3.Dns;
 import okhttp3.HttpUrl;
+import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -77,10 +78,15 @@ public final class TvStreamProxy {
     private static final int MAX_HEADER_LINES = 64;
     private static final int MAX_HEADER_LINE_BYTES = 8 * 1024;
     private static final int MAX_ACCEPT_ERRORS = 10;
+    private static final int MAX_WORKERS = 6;
 
     private final Context mContext;
     private final String mToken;
     private volatile boolean mRunning;
+    private volatile boolean mClosed;
+    private final java.util.Set<Socket> mClients = new java.util.HashSet<>();
+    private final java.util.Set<okhttp3.Call> mCalls = new java.util.HashSet<>();
+    private final Object mTlsLock = new Object();
     private ServerSocket mServer;
     private int mPort;
     private ExecutorService mPool;
@@ -126,16 +132,20 @@ public final class TvStreamProxy {
     }
 
     public synchronized void start() throws IOException {
+        if (mClosed) throw new IOException("Proxy closed");
         if (mRunning) return;
         mServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         mPort = mServer.getLocalPort();
         mRunning = true;
         final AtomicInteger seq = new AtomicInteger(1);
-        // corePoolSize must be > 0: with core 0 the executor queues the first tasks and does not
-        // start a worker until the queue (16) is full, so MediaPlayer's single playlist request
-        // would sit idle until the prepare timeout. Keep 2 warm workers.
-        mPool = new ThreadPoolExecutor(
-                2, 6, 30L, TimeUnit.SECONDS,
+        // A ThreadPoolExecutor only grows past corePoolSize once its queue is FULL, so the old
+        // (core 2, max 6, queue 16) pool was effectively capped at 2 concurrent streams: a third
+        // request (playlist refresh + 2 segment fetches + key) waited behind a long-lived segment
+        // download. Use core == max with idle core timeout so all 6 workers are really available
+        // and still drain to zero when TV is idle. Keep core > 0 (see history: core 0 queued the
+        // first playlist request until the prepare timeout).
+        ThreadPoolExecutor workerPool = new ThreadPoolExecutor(
+                MAX_WORKERS, MAX_WORKERS, 30L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(16),
                 new ThreadFactory() {
                     @Override
@@ -146,31 +156,33 @@ public final class TvStreamProxy {
                     }
                 },
                 new ThreadPoolExecutor.AbortPolicy());
+        workerPool.allowCoreThreadTimeOut(true);
+        mPool = workerPool;
+        final ServerSocket listener = mServer;
         Thread acceptThread = new Thread(new Runnable() {
             @Override
             public void run() {
                 int consecutiveErrors = 0;
                 while (mRunning) {
                     try {
-                        ServerSocket server = mServer;
-                        if (server == null || server.isClosed()) {
-                            break;
-                        }
-                        final Socket client = server.accept();
+                        final Socket client = listener.accept();
                         consecutiveErrors = 0;
-                        ExecutorService pool = mPool;
-                        if (pool == null) {
-                            try { client.close(); } catch (Throwable ignored) {}
-                            continue;
+                        synchronized (TvStreamProxy.this) {
+                            if (mClosed || listener != mServer) {
+                                client.close();
+                                break;
+                            }
+                            mClients.add(client);
                         }
                         try {
-                            pool.execute(new Runnable() {
+                            workerPool.execute(new Runnable() {
                                 @Override
                                 public void run() {
                                     handleClient(client);
                                 }
                             });
                         } catch (RejectedExecutionException rej) {
+                            synchronized (TvStreamProxy.this) { mClients.remove(client); }
                             Log.w(TAG, "PERF.tv.proxy.reject queue full, closing client");
                             try { client.close(); } catch (Throwable ignored) {}
                         }
@@ -182,7 +194,9 @@ public final class TvStreamProxy {
                         if (server == null || server.isClosed()
                                 || consecutiveErrors >= MAX_ACCEPT_ERRORS) {
                             Log.e(TAG, "stopping proxy accept loop after repeated errors");
-                            mRunning = false;
+                            synchronized (TvStreamProxy.this) {
+                                if (listener == mServer) stop();
+                            }
                             break;
                         }
                         try {
@@ -197,11 +211,19 @@ public final class TvStreamProxy {
         }, "cardeck-tv-proxy");
         acceptThread.setDaemon(true);
         acceptThread.start();
-        Log.i(TAG, "PERF.tv.proxy.start port=" + mPort + " maxWorkers=6");
+        Log.i(TAG, "PERF.tv.proxy.start port=" + mPort + " maxWorkers=" + MAX_WORKERS);
     }
 
+    /** Terminal for this Activity. Queued URL preparation must never reopen the listener. */
     public synchronized void stop() {
+        mClosed = true;
         mRunning = false;
+        for (Socket socket : mClients) {
+            try { socket.close(); } catch (IOException ignored) {}
+        }
+        mClients.clear();
+        for (okhttp3.Call call : mCalls) call.cancel();
+        mCalls.clear();
         if (mServer != null) {
             try {
                 mServer.close();
@@ -438,16 +460,8 @@ public final class TvStreamProxy {
                                              String token) {
         if (TextUtils.isEmpty(manifest)) return "";
         if (lowestVariantOnly && manifest.contains("#EXT-X-STREAM-INF")) {
-            String variant = pickLowestVariant(manifest, baseUrl);
-            if (!TextUtils.isEmpty(variant)) {
-                // No #EXT-X-STREAM-INF tag in the output: MediaPlayer can no longer pick a
-                // higher rendition even if it wanted to.
-                StringBuilder master = new StringBuilder(128);
-                master.append("#EXTM3U\n");
-                master.append("# generated: lowest variant only\n");
-                master.append(buildProxyUrl(proxyPort, token, variant, ua, ref)).append('\n');
-                return master.toString();
-            }
+            String collapsed = collapseToLowestVariant(manifest, baseUrl, proxyPort, ua, ref, token);
+            if (collapsed != null) return collapsed;
         }
         String[] lines = manifest.split("\\r?\\n");
         StringBuilder out = new StringBuilder(manifest.length() + 512);
@@ -472,11 +486,78 @@ public final class TvStreamProxy {
                 // HTTP->HTTPS redirects, IPv4-first DNS, and custom headers remain intact.
                 String lower = resolved.toLowerCase(Locale.US);
                 if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                    out.append(buildProxyUrl(proxyPort, token, resolved, ua, ref)).append('\n');
+                    out.append(playlistUrl(baseUrl, proxyPort, token, resolved, ua, ref)).append('\n');
                 } else {
                     out.append(resolved).append('\n');
                 }
             }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Collapses a master playlist to its lowest-BANDWIDTH variant while keeping it a valid master
+     * playlist: the chosen {@code #EXT-X-STREAM-INF} stays paired with its (proxied) URI. A bare
+     * URI without that tag is parsed by KitKat's M3UParser as a media playlist item lacking
+     * {@code #EXTINF} and rejected as ERROR_MALFORMED. Other variants (and their URIs) and
+     * I-frame playlists are dropped; session-level tags such as {@code #EXT-X-MEDIA} are kept
+     * (URIs proxied) so the kept variant's AUDIO/SUBTITLES group references stay resolvable.
+     *
+     * @return the collapsed playlist, or null when no STREAM-INF/URI pair was found.
+     */
+    static String collapseToLowestVariant(String manifest, String baseUrl, int proxyPort,
+                                          String ua, String ref, String token) {
+        String[] lines = manifest.split("\\r?\\n");
+        int chosenInf = -1;
+        int chosenUri = -1;
+        int bestBw = Integer.MAX_VALUE;
+        int pendingInf = -1;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingInf = i;
+            } else if (pendingInf >= 0 && !line.isEmpty() && !line.startsWith("#")) {
+                int bw = parseBandwidth(lines[pendingInf].trim());
+                // Same tie-break as pickLowestVariant(): the last of equal bandwidths wins.
+                if (bw <= bestBw) {
+                    bestBw = bw;
+                    chosenInf = pendingInf;
+                    chosenUri = i;
+                }
+                pendingInf = -1;
+            }
+        }
+        if (chosenInf < 0 || chosenUri < 0) return null;
+        StringBuilder out = new StringBuilder(manifest.length() + 256);
+        boolean skipNextUri = false;
+        for (int i = 0; i < lines.length; i++) {
+            String trimmed = lines[i].trim();
+            if (trimmed.isEmpty()) continue;
+            if (i == chosenInf) {
+                out.append(trimmed).append('\n');
+            } else if (i == chosenUri) {
+                String resolved = resolveUri(baseUrl, trimmed);
+                String lower = resolved.toLowerCase(Locale.US);
+                if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                    out.append(playlistUrl(baseUrl, proxyPort, token, resolved, ua, ref)).append('\n');
+                } else {
+                    out.append(resolved).append('\n');
+                }
+            } else if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+                skipNextUri = true; // a heavier variant: drop the tag and its URI
+            } else if (trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF")) {
+                // Trick-play renditions are never used by MediaPlayer; drop them.
+            } else if (trimmed.startsWith("#")) {
+                if (trimmed.contains("URI=\"")) {
+                    out.append(rewriteUriAttribute(trimmed, baseUrl, proxyPort, ua, ref, token))
+                            .append('\n');
+                } else {
+                    out.append(trimmed).append('\n');
+                }
+            } else if (skipNextUri) {
+                skipNextUri = false;
+            }
+            // A stray URI line outside any STREAM-INF pair is not valid in a master playlist; drop it.
         }
         return out.toString();
     }
@@ -502,13 +583,19 @@ public final class TvStreamProxy {
             String resolved = resolveUri(baseUrl, orig);
             String lower = resolved.toLowerCase(Locale.US);
             if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                sb.append(buildProxyUrl(port, token, resolved, ua, ref));
+                sb.append(playlistUrl(baseUrl, port, token, resolved, ua, ref));
             } else {
                 sb.append(orig);
             }
             searchFrom = end;
         }
         return sb.toString();
+    }
+
+    private static String playlistUrl(String base, int port, String token, String target,
+            String ua, String ref) {
+        boolean preserve = sameOrigin(HttpUrl.parse(base), HttpUrl.parse(target));
+        return buildProxyUrl(port, token, target, preserve ? ua : null, preserve ? ref : null);
     }
 
     static String resolveUri(String baseUrl, String relative) {
@@ -525,6 +612,7 @@ public final class TvStreamProxy {
     }
 
     private void handleClient(Socket socket) {
+        okhttp3.Call call = null;
         boolean headersSent = false;
         try {
             socket.setSoTimeout(15_000);
@@ -609,7 +697,12 @@ public final class TvStreamProxy {
                 req.header("Range", rangeHeader);
             }
 
-            Response resp = client.newCall(req.build()).execute();
+            call = client.newCall(req.build());
+            synchronized (this) {
+                if (mClosed) return;
+                mCalls.add(call);
+            }
+            Response resp = call.execute();
             try {
                 ResponseBody body = resp.body();
                 if (!resp.isSuccessful() || (!isHead && body == null)) {
@@ -619,6 +712,9 @@ public final class TvStreamProxy {
                 }
                 String ct = sanitizeHeaderValue(resp.header("Content-Type"), "application/octet-stream");
                 String finalUrl = resp.request().url().toString();
+                // Never put stripped request headers back into nested playlists.
+                ua = resp.request().header("User-Agent");
+                rf = resp.request().header("Referer");
                 if (!isAllowedUpstreamUrl(finalUrl)) {
                     headersSent = true;
                     sendError(out, 403, "Forbidden");
@@ -694,7 +790,7 @@ public final class TvStreamProxy {
             }
         } catch (Throwable t) {
             if (mRunning) {
-                Log.w(TAG, "proxy stream error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                Log.w(TAG, "proxy stream error: " + t.getClass().getSimpleName());
             }
             if (!headersSent) {
                 try {
@@ -703,6 +799,10 @@ public final class TvStreamProxy {
                 }
             }
         } finally {
+            synchronized (this) {
+                mClients.remove(socket);
+                mCalls.remove(call);
+            }
             try {
                 socket.close();
             } catch (Throwable ignored) {
@@ -827,8 +927,54 @@ public final class TvStreamProxy {
         }
     }
 
-    private synchronized OkHttpClient getClient() throws Exception {
-        if (mClient != null) return mClient;
+    private OkHttpClient getClient() throws Exception {
+        // TLS setup can touch disk. Do not hold the lifecycle lock while building the client.
+        synchronized (mTlsLock) {
+            synchronized (this) {
+                if (mClosed) throw new IOException("Proxy closed");
+                if (mClient != null) return mClient;
+            }
+            OkHttpClient built = buildClient();
+            synchronized (this) {
+                if (mClosed) throw new IOException("Proxy closed");
+                mClient = built;
+                return built;
+            }
+        }
+    }
+
+    private static boolean sameOrigin(HttpUrl a, HttpUrl b) {
+        return a != null && b != null && a.scheme().equals(b.scheme())
+                && a.host().equals(b.host()) && a.port() == b.port();
+    }
+
+    /** Application interceptor so each destination is checked before any connection to it. */
+    static final class StreamRedirects implements Interceptor {
+        @Override public Response intercept(Chain chain) throws IOException {
+            Request request = chain.request();
+            for (int hops = 0; ; hops++) {
+                Response response = chain.proceed(request);
+                String location = response.header("Location");
+                if (!response.isRedirect() || location == null) return response;
+                response.close();
+                if (hops >= 20) throw new IOException("Too many stream redirects");
+                HttpUrl previous = request.url();
+                HttpUrl next = previous.resolve(location);
+                if (next == null || !isAllowedUpstreamUrl(next.toString())
+                        || (previous.isHttps() && !next.isHttps())) {
+                    throw new IOException("Blocked stream redirect");
+                }
+                Request.Builder follow = request.newBuilder().url(next);
+                if (!sameOrigin(previous, next)) {
+                    follow.removeHeader("Referer").removeHeader("Authorization")
+                            .removeHeader("Cookie").header("User-Agent", DEFAULT_UA);
+                }
+                request = follow.build();
+            }
+        }
+    }
+
+    private OkHttpClient buildClient() throws Exception {
         System.setProperty("java.net.preferIPv4Stack", "true");
         System.setProperty("java.net.preferIPv6Addresses", "false");
         LegacyTls tls = LegacyTls.get(mContext);
@@ -837,12 +983,13 @@ public final class TvStreamProxy {
         ConnectionSpec modernTls = new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
                 .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
                 .build();
-        mClient = new OkHttpClient.Builder()
+        OkHttpClient built = new OkHttpClient.Builder()
                 .connectionSpecs(Arrays.asList(modernTls, ConnectionSpec.CLEARTEXT))
                 .protocols(Arrays.asList(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .connectionPool(new ConnectionPool(6, 2, TimeUnit.MINUTES))
-                .followRedirects(true)
+                .followRedirects(false)
                 .followSslRedirects(false)
+                .addInterceptor(new StreamRedirects())
                 .retryOnConnectionFailure(true)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
@@ -879,6 +1026,6 @@ public final class TvStreamProxy {
                 .build();
         Log.i(TAG, "TvStreamProxy TLS client ready: provider=" + tls.provider
                 + " bundledRoots=" + tls.bundledRoots);
-        return mClient;
+        return built;
     }
 }

@@ -81,7 +81,11 @@ internal object SwcSourceKeys {
         val filter = IntentFilter(HeadUnitKeyEvents.ACTION_KEY_CHANGED).apply {
             priority = IntentFilter.SYSTEM_HIGH_PRIORITY
         }
-        runCatching { activity.registerReceiver(next, filter) }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                activity, next, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
             .onFailure {
                 AppLog.w(TAG, "register source KEY_CHANGED failed", it)
                 return

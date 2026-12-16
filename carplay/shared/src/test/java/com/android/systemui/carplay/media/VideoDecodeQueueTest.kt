@@ -5,6 +5,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoDecodeQueueTest {
+    @Test fun recoveryKeepsControlJobsAndFreshIdrReceivedAfterLoss() {
+        val queue = VideoDecodeQueue()
+        val config = VideoJob.Config(VideoCodec.H264, byteArrayOf(1))
+        val idr = VideoJob.Frame(byteArrayOf(0, 0, 0, 1, 0x65))
+        val predicted = VideoJob.Frame(byteArrayOf(0, 0, 0, 1, 0x41))
+        queue.offer(config)
+        queue.offer(VideoJob.Frame(predicted.nalus))
+        queue.offer(VideoJob.RefreshPicture)
+        queue.offer(idr)
+        queue.offer(predicted)
+        queue.discardUntilKeyframe()
+        assertEquals(2, queue.pendingFrameCount())
+        assertEquals(listOf(config, VideoJob.RefreshPicture, idr, predicted), queue.drain())
+        queue.offer(predicted)
+        queue.discardUntilKeyframe()
+        assertEquals(0, queue.pendingFrameCount())
+    }
+
     @Test fun lostReferenceChainWaitsForSuccessfullyQueuedKeyframe() {
         val chain = VideoReferenceChain()
         val predicted = byteArrayOf(0, 0, 0, 1, 0x41, 1)

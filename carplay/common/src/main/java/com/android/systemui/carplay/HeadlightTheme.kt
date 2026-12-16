@@ -70,11 +70,13 @@ internal class HeadlightThemeWatch(
             )
         }
         runCatching {
-            context.registerReceiver(
+            androidx.core.content.ContextCompat.registerReceiver(
+                context,
                 receiver,
                 IntentFilter(HeadlightTheme.ACTION_THEME_CHANGE).apply {
                     addAction(HeadlightTheme.ACTION_THEME_CHANGE_SHORT)
                 },
+                androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
             )
         }
     }

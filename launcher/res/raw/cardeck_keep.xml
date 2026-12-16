@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Resource-shrinker hints (isShrinkResources = true in app/build.gradle.kts).
+  Pins resources that are only looked up by name through Resources.getIdentifier():
+    - drawable/desktop_tv          DesktopApps.tvTile()          (tv/res, only with the tv module)
+    - dimen/navigation_bar_size    SystemUIService (systemui/res, only with the systemui module)
+  Missing names (module not packaged) are ignored by the shrinker.
+-->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:shrinkMode="safe"
+    tools:keep="@drawable/desktop_tv,@dimen/navigation_bar_size" />

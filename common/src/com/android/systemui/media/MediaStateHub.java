@@ -16,6 +16,7 @@ public final class MediaStateHub {
         public final long durationMs;
         public final boolean playing;
         public final Bitmap art;
+        private final long sampledAt = android.os.SystemClock.elapsedRealtime();
 
         State(String title, String artist, long positionMs, long durationMs,
                 boolean playing, Bitmap art) {
@@ -30,6 +31,10 @@ public final class MediaStateHub {
         public boolean hasTrack() {
             return title.length() > 0;
         }
+
+        public long positionAt(long now) {
+            return playbackPosition(positionMs, durationMs, playing, sampledAt, now);
+        }
     }
 
     public interface Listener {
@@ -41,6 +46,16 @@ public final class MediaStateHub {
     private static volatile State sState = new State("", "", 0L, 0L, false, null);
 
     private MediaStateHub() {
+    }
+
+    /** Both processes project a sample locally instead of sending periodic progress broadcasts. */
+    public static long playbackPosition(long position, long duration, boolean playing,
+            long sampledAt, long now) {
+        long base = Math.max(0L, position);
+        if (duration <= 0) return base;
+        if (base >= duration) return duration;
+        long elapsed = playing && sampledAt > 0 ? Math.max(0L, now - sampledAt) : 0L;
+        return base + Math.min(duration - base, elapsed);
     }
 
     public static State current() {

@@ -19,7 +19,7 @@ import org.robolectric.shadows.MediaCodecInfoBuilder
 import java.util.concurrent.ExecutorService
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29])
+@Config(shadows = [DecoderListShadow::class], sdk = [29])
 @LooperMode(LooperMode.Mode.PAUSED)
 class CarPlayHostResolutionTest {
     private lateinit var activity: CarPlayHostActivity

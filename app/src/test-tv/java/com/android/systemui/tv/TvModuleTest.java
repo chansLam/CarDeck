@@ -32,6 +32,29 @@ public class TvModuleTest {
     }
 
     @Test
+    public void stoppedProxyCannotBeRevivedByLatePlaybackWork() throws Exception {
+        TvStreamProxy proxy = new TvStreamProxy(context);
+        String url = "https://example.org/a.m3u8";
+        String wrapped = proxy.wrapUrl(url, "", "");
+        assertTrue(wrapped.startsWith("http://127.0.0.1:"));
+        java.net.Socket peer = new java.net.Socket("127.0.0.1", new java.net.URL(wrapped).getPort());
+        try {
+            peer.setSoTimeout(2000);
+            proxy.stop();
+            proxy.stop();
+            assertEquals(url, proxy.wrapUrl(url, "", ""));
+            try {
+                assertEquals(-1, peer.getInputStream().read());
+            } catch (java.net.SocketException reset) {
+                // An unaccepted connection may be reset when the listener closes.
+            }
+        } finally {
+            peer.close();
+            proxy.stop();
+        }
+    }
+
+    @Test
     public void tvM3uParserProxyAndDesktopTileWork() {
         // 1. M3U parsing, deduplication into multi-line failover, IPv6 filtering & HK/MO/TW classification
         String sampleM3u = "#EXTM3U\n"
@@ -113,8 +136,24 @@ public class TvModuleTest {
                 + "#EXT-X-STREAM-INF:BANDWIDTH=300000\nlow.m3u8\n";
         String lowestOnly = TvStreamProxy.rewriteM3u8Manifest(
                 master, "http://h/master.m3u8", 18080, "", "", true);
-        assertFalse(lowestOnly.contains("#EXT-X-STREAM-INF"));
-        assertTrue(lowestOnly.contains("http://127.0.0.1:18080/stream.m3u8?u=http%3A%2F%2Fh%2Flow.m3u8"));
+        // The kept variant must stay paired with its #EXT-X-STREAM-INF: a bare URI is parsed by
+        // KitKat's M3UParser as a media item without #EXTINF (ERROR_MALFORMED).
+        assertEquals(1, lowestOnly.split("#EXT-X-STREAM-INF", -1).length - 1);
+        assertTrue(lowestOnly.contains("#EXT-X-STREAM-INF:BANDWIDTH=300000\nhttp://127.0.0.1:18080/stream.m3u8?u=http%3A%2F%2Fh%2Flow.m3u8\n"));
+        assertFalse(lowestOnly.contains("high.m3u8"));
+        assertTrue(lowestOnly.startsWith("#EXTM3U\n"));
+        // Alternate-rendition groups referenced by the kept variant survive (URIs proxied).
+        String grouped = TvStreamProxy.rewriteM3u8Manifest(
+                "#EXTM3U\n"
+                        + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"a\",URI=\"audio.m3u8\"\n"
+                        + "#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"aud\"\nmid.m3u8\n"
+                        + "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=10000,URI=\"iframe.m3u8\"\n"
+                        + "#EXT-X-STREAM-INF:BANDWIDTH=200000,AUDIO=\"aud\"\nlow.m3u8\n",
+                "http://h/master.m3u8", 18080, "", "", true);
+        assertTrue(grouped.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"a\",URI=\"http://127.0.0.1:18080/stream.m3u8?u=http%3A%2F%2Fh%2Faudio.m3u8\""));
+        assertTrue(grouped.contains("#EXT-X-STREAM-INF:BANDWIDTH=200000,AUDIO=\"aud\"\nhttp://127.0.0.1:18080/stream.m3u8?u=http%3A%2F%2Fh%2Flow.m3u8\n"));
+        assertFalse(grouped.contains("mid.m3u8"));
+        assertFalse(grouped.contains("iframe"));
         assertTrue(TvStreamProxy.rewriteM3u8Manifest(
                 master, "http://h/master.m3u8", 18080, "", "", false).contains("#EXT-X-STREAM-INF"));
 

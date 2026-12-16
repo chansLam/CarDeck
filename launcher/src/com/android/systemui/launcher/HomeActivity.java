@@ -3,7 +3,6 @@ package com.android.systemui.launcher;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -15,6 +14,7 @@ import com.android.systemui.BuildConfig;
 import com.android.systemui.CarDeckActions;
 import com.android.systemui.CarDeckApplication;
 import com.android.systemui.Diag;
+import com.android.systemui.car.CarPackages;
 import com.android.systemui.launcher.home.DesktopView;
 import com.android.systemui.perf.MemoryBudgetMonitor;
 import com.android.systemui.perf.WarmCache;
@@ -27,6 +27,7 @@ import com.android.systemui.ui.WallpaperView;
  */
 public class HomeActivity extends Activity {
     private static final String TAG = CarDeckApplication.TAG;
+    private static boolean speechInitSent;
     /** Written on resume/pause so SystemUI knows when HOME is foreground (shade offset & edge back). */
     private static final String KEY_HOME_FOREGROUND = "cardeck_home_foreground";
     /**
@@ -131,7 +132,8 @@ public class HomeActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                 | WindowManager.LayoutParams.FLAG_FULLSCREEN);
         hidePlatformBars();
-        com.android.systemui.car.HomeRole.claimIfNeeded(this);
+        // onResume schedules the single throttled HOME probe for this launch.
+        WarmCache.start(this);
         com.android.systemui.launcher.home.DesktopGestures.start(this);
         if (!BuildConfig.HAS_SYSTEMUI) {
             com.android.systemui.launcher.home.LauncherOnlyChrome.start(this);
@@ -141,8 +143,8 @@ public class HomeActivity extends Activity {
             mDiagHandler.postDelayed(mSettleRail, 900L);
         }
         try {
-            registerReceiver(mSystemUiReadyReceiver,
-                    new IntentFilter(CarDeckActions.ACTION_SYSTEMUI_READY));
+            CarDeckActions.registerInternalReceiver(this, mSystemUiReadyReceiver,
+                    CarDeckActions.ACTION_SYSTEMUI_READY);
         } catch (Throwable t) {
             Log.w(TAG, "register SystemUI ready receiver failed: " + t);
         }
@@ -162,7 +164,6 @@ public class HomeActivity extends Activity {
                 }
             });
         }
-        WarmCache.start(this);
         preloadDesktopClasses();
         // Submit the real wallpaper before verifying and constructing the card hierarchy on
         // Dalvik. Keep that same bitmap/view for the desktop to avoid a second decode/upload.
@@ -209,38 +210,41 @@ public class HomeActivity extends Activity {
             if (mResumed) {
                 resumeDesktop();
             }
-            scheduleAfterDesktopFrame(mMountChrome);
+            // Draw useful controls on the shell's first traversal instead of drawing only
+            // the wallpaper a second time.
+            mountChromeUntil(inflateStartMs + STARTUP_SLICE_BUDGET_MS);
         } catch (Throwable t) {
             CarDeckApplication.note(this, "HomeActivity desktop FAILED " + t);
             throw t instanceof RuntimeException ? (RuntimeException) t : new RuntimeException(t);
         }
     }
 
+    private static final long STARTUP_SLICE_BUDGET_MS = 6L;
     private long mChromeStartedMs;
-    private final Runnable mMountChrome = new Runnable() {
-        @Override
-        public void run() {
-            if (mDestroyed || isFinishing() || mDesktop == null) {
-                return;
+    private final Runnable mMountChrome = () ->
+            mountChromeUntil(SystemClock.uptimeMillis() + STARTUP_SLICE_BUDGET_MS);
+
+    private void mountChromeUntil(long deadline) {
+        if (mDestroyed || isFinishing() || mDesktop == null) return;
+        // Each piece is indivisible. Only start another one while we have frame time left.
+        try {
+            while (mDesktop.mountNextStartupSlice()) {
+                if (SystemClock.uptimeMillis() >= deadline) {
+                    scheduleAfterDesktopFrame(mMountChrome);
+                    return;
+                }
             }
-            final boolean more;
-            try {
-                more = mDesktop.mountNextStartupSlice();
-            } catch (Throwable t) {
-                CarDeckApplication.note(HomeActivity.this, "HomeActivity desktop slice FAILED " + t);
-                throw t instanceof RuntimeException ? (RuntimeException) t : new RuntimeException(t);
-            }
-            if (more) {
-                scheduleAfterDesktopFrame(this);
-                return;
-            }
-            long inflateMs = SystemClock.uptimeMillis() - mChromeStartedMs;
-            Log.i(TAG, "PERF.desktop.inflate=" + inflateMs);
-            Diag.data(HomeActivity.this, "PERF.desktop.inflate", String.valueOf(inflateMs));
-            CarDeckApplication.note(HomeActivity.this, "HomeActivity desktop inflated (" + inflateMs + "ms)");
-            watchDesktopFirstFrame();
+        } catch (Throwable t) {
+            CarDeckApplication.note(this, "HomeActivity desktop slice FAILED " + t);
+            throw t instanceof RuntimeException ? (RuntimeException) t : new RuntimeException(t);
         }
-    };
+        long inflateMs = SystemClock.uptimeMillis() - mChromeStartedMs;
+        Log.i(TAG, "PERF.desktop.inflate=" + inflateMs);
+        Diag.data(this, "PERF.desktop.inflate", String.valueOf(inflateMs));
+        CarDeckApplication.note(this, "HomeActivity desktop inflated (" + inflateMs + "ms)");
+        watchDesktopFirstFrame();
+        mDesktop.invalidate();
+    }
 
     /** Runs {@code next} after the desktop's current frame has been submitted. */
     private void scheduleAfterDesktopFrame(final Runnable next) {
@@ -303,6 +307,7 @@ public class HomeActivity extends Activity {
 
     /** Verify the desktop classes on a background thread before the main thread has to build them. */
     private void preloadDesktopClasses() {
+        final ClassLoader loader = getClassLoader();
         com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
             @Override
             public void run() {
@@ -316,7 +321,7 @@ public class HomeActivity extends Activity {
                 };
                 for (int i = 0; i < names.length; i++) {
                     try {
-                        Class.forName(names[i], true, HomeActivity.this.getClassLoader());
+                        Class.forName(names[i], true, loader);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -451,6 +456,15 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!speechInitSent && SystemClock.elapsedRealtime() < 40_000L) {
+            try {
+                sendBroadcast(new Intent(CarPackages.SPEECH + ".engine_init_broadcast")
+                        .setPackage(CarPackages.SPEECH));
+                speechInitSent = true;
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "Speech engine init unavailable", unavailable);
+            }
+        }
         mResumed = true;
         hidePlatformBars();
         CarDeckApplication.note(this, "HomeActivity onResume");

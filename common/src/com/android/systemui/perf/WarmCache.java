@@ -13,8 +13,8 @@ import com.android.systemui.ui.CarDeckSettings;
 import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.HomeMetrics;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
+import java.io.FileInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -29,7 +29,6 @@ public final class WarmCache {
 
     private static final String TAG = "CarDeck.WarmCache";
     private static final int IMAGE_MAGIC = 0x43574C31;
-    private static final int IMAGE_HEADER_BYTES = 28;
 
     private static final Object WALLPAPER_LOCK = new Object();
     private static Bitmap sWallpaper;
@@ -56,12 +55,6 @@ public final class WarmCache {
         } catch (Throwable t) {
             Log.w(TAG, "wallpaper preload failed", t);
         }
-        CarDeckBgPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                Log.i(TAG, "fast_path=" + isWarmDone(app));
-            }
-        });
     }
 
     /** Returns whether the current APK build has completed the first-frame warm pass. */
@@ -81,7 +74,7 @@ public final class WarmCache {
 
     /** Marks the first complete launcher warm pass after classes and the catalog are ready. */
     public static void completeAfterCatalog(final Context context) {
-        if (context == null || isWarmDone(context)) {
+        if (context == null) {
             return;
         }
         final Context app = context.getApplicationContext() != null
@@ -90,6 +83,7 @@ public final class WarmCache {
             @Override
             public void run() {
                 try {
+                    if (isWarmDone(app)) return;
                     prewarmClasses(app);
                     byte[] marker = Build.FINGERPRINT.getBytes("UTF-8");
                     new DiskCacheStore(app, "warmcache/marker").put(markerKey(), marker);
@@ -149,6 +143,10 @@ public final class WarmCache {
     /** Reads a pre-scaled wallpaper that was loaded by the background preloader. */
     public static Bitmap takePreloadedWallpaper(CarDeckTheme.Palette palette, int width, int height,
                                                 String source, String path) {
+        // Called from onDraw. A miss must not stat a custom wallpaper on external storage.
+        synchronized (WALLPAPER_LOCK) {
+            if (sWallpaper == null) return null;
+        }
         String key = wallpaperKey(palette, width, height, source, path);
         synchronized (WALLPAPER_LOCK) {
             if (!key.equals(sWallpaperKey) || sWallpaper == null || sWallpaper.isRecycled()) {
@@ -205,51 +203,45 @@ public final class WarmCache {
         }
         final Context app = context.getApplicationContext() != null
                 ? context.getApplicationContext() : context;
-        final Bitmap sourceBitmap = bitmap;
-        CarDeckBgPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                Bitmap copy = null;
-                try {
-                    if (sourceBitmap.isRecycled()) {
-                        return;
-                    }
-                    copy = sourceBitmap.copy(Bitmap.Config.RGB_565, false);
-                    if (copy == null || copy.isRecycled()) {
-                        return;
-                    }
-                    ByteArrayOutputStream bytes = new ByteArrayOutputStream(256 * 1024);
-                    DataOutputStream out = new DataOutputStream(bytes);
-                    out.writeInt(IMAGE_MAGIC);
-                    out.writeInt(width);
-                    out.writeInt(height);
-                    out.writeLong(sourceFileLength(source, path));
-                    out.writeInt(palette.themeId);
-                    out.writeInt(palette.night ? 1 : 0);
-                    copy.compress(Bitmap.CompressFormat.PNG, 100, out);
-                    out.close();
-                    new DiskCacheStore(app, "warmcache/wallpaper", 8L * 1024L * 1024L,
-                            16L * 1024L * 1024L).put(
-                            wallpaperKey(palette, width, height, source, path), bytes.toByteArray());
-                    String paletteText = paletteText(palette, width, height);
-                    new DiskCacheStore(app, "warmcache/wallpaper").put(
-                            "palette|" + palette.themeId + "|" + (palette.night ? 1 : 0),
-                            paletteText.getBytes("UTF-8"));
-                } catch (Throwable t) {
-                    Log.w(TAG, "wallpaper disk write failed", t);
-                } finally {
-                    try {
-                        if (copy != null) {
-                            copy.recycle();
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
+        CarDeckBgPool.execute(() -> {
+            try {
+                persistWallpaper(app, bitmap, palette, width, height, source, path);
+            } catch (Throwable t) {
+                Log.w(TAG, "wallpaper disk write failed", t);
             }
         });
     }
 
-    private static void loadWallpaperIntoMemory(Context context, CarDeckTheme.Palette palette,
+    static void persistWallpaper(Context app, Bitmap bitmap, CarDeckTheme.Palette palette,
+                                 int width, int height, String source, String path)
+            throws java.io.IOException {
+        if (bitmap.isRecycled() || bitmap.getWidth() != width
+                || bitmap.getHeight() != height) return;
+        // Published RGB_565 composites are read-only and held strongly by this job.
+        DiskCacheStore store = wallpaperStore(app);
+        String key = wallpaperKey(palette, width, height, source, path);
+        if (!store.putStream(key, stream -> {
+            DataOutputStream out = new DataOutputStream(stream);
+            out.writeInt(IMAGE_MAGIC);
+            out.writeInt(width);
+            out.writeInt(height);
+            out.writeLong(sourceFileLength(source, path));
+            out.writeInt(palette.themeId);
+            out.writeInt(palette.night ? 1 : 0);
+            return bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+        })) return;
+        String paletteText = paletteText(palette, width, height);
+        new DiskCacheStore(app, "warmcache/wallpaper").put(
+                "palette|" + palette.themeId + "|" + (palette.night ? 1 : 0),
+                paletteText.getBytes("UTF-8"));
+    }
+
+    private static DiskCacheStore wallpaperStore(Context context) {
+        return new DiskCacheStore(context, "warmcache/wallpaper",
+                8L * 1024L * 1024L, 16L * 1024L * 1024L);
+    }
+
+    static void loadWallpaperIntoMemory(Context context, CarDeckTheme.Palette palette,
                                                 int width, int height, String source, String path) {
         String key = wallpaperKey(palette, width, height, source, path);
         synchronized (WALLPAPER_LOCK) {
@@ -259,36 +251,30 @@ public final class WarmCache {
             sWallpaperLoadKey = key;
         }
         Bitmap decoded = null;
-        try {
-            byte[] bytes = new DiskCacheStore(context, "warmcache/wallpaper",
-                    8L * 1024L * 1024L, 16L * 1024L * 1024L).get(key);
-            if (bytes != null && bytes.length > IMAGE_HEADER_BYTES) {
-                DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
-                int magic = in.readInt();
-                int storedWidth = in.readInt();
-                int storedHeight = in.readInt();
-                long storedLength = in.readLong();
-                int storedTheme = in.readInt();
-                int storedNight = in.readInt();
-                if (magic == IMAGE_MAGIC && storedWidth == width && storedHeight == height
-                        && storedLength == sourceFileLength(source, path)
-                        && storedTheme == palette.themeId
-                        && storedNight == (palette.night ? 1 : 0)) {
-                    ByteArrayInputStream image = new ByteArrayInputStream(
-                            bytes, IMAGE_HEADER_BYTES, bytes.length - IMAGE_HEADER_BYTES);
-                    // persistWallpaperAsync stores an opaque RGB_565 composite. Restore that
-                    // format instead of expanding it to ARGB_8888 during cold-start preload.
+        try (FileInputStream file = wallpaperStore(context).openEntry(key)) {
+            if (file != null) {
+                DataInputStream in = new DataInputStream(new BufferedInputStream(file, 32768));
+                if (in.readInt() == IMAGE_MAGIC && in.readInt() == width && in.readInt() == height
+                        && in.readLong() == sourceFileLength(source, path)
+                        && in.readInt() == palette.themeId && in.readInt() == (palette.night ? 1 : 0)) {
                     BitmapFactory.Options options = new BitmapFactory.Options();
                     options.inPreferredConfig = Bitmap.Config.RGB_565;
-                    decoded = BitmapFactory.decodeStream(image, null, options);
-                    image.close();
+                    decoded = BitmapFactory.decodeStream(in, null, options);
+                    if (decoded != null && (decoded.getWidth() != width || decoded.getHeight() != height)) {
+                        decoded.recycle();
+                        decoded = null;
+                    }
                 }
-                in.close();
             }
         } catch (Throwable t) {
             Log.w(TAG, "wallpaper cache decode failed", t);
         }
         synchronized (WALLPAPER_LOCK) {
+            // Each request creates its own key object. Invalidation or a newer request wins.
+            if (sWallpaperLoadKey != key) {
+                if (decoded != null) decoded.recycle();
+                return;
+            }
             sWallpaperLoadKey = null;
             if (decoded != null && !decoded.isRecycled()) {
                 recycleWallpaperLocked();

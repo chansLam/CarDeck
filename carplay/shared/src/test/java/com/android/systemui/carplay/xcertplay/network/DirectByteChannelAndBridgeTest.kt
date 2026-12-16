@@ -38,6 +38,19 @@ class DirectByteChannelAndBridgeTest {
     }
 
     @Test
+    fun repeatedCloseDoesNotReleaseAReusedPort() {
+        val occupied = mutableSetOf(49152)
+        val ring = DirectByteRingBuffer(capacity = 64)
+        val stream = DirectByteChannelInputStream(ring) { occupied.remove(49152) }
+        stream.close()
+        assertTrue(ring.isClosed)
+        assertTrue(occupied.isEmpty())
+        occupied.add(49152)
+        stream.close()
+        assertTrue(49152 in occupied)
+    }
+
+    @Test
     fun ringBufferPreservesOrderAcrossWrapAroundAndPartialReads() {
         val ring = DirectByteRingBuffer(capacity = 64)
         val stream = DirectByteChannelInputStream(ring)

@@ -95,6 +95,8 @@ public final class LauncherOnlyChrome {
         }
     }
 
+    // KitKat OEM service name is absent from the public SDK constants.
+    @android.annotation.SuppressLint("WrongConstant")
     private static boolean hideOemNavigation(Context context) {
         try {
             Object statusBar = context.getSystemService("statusbar");

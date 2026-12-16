@@ -34,7 +34,7 @@ class ScreenStream(
          * arriving ([arrivalNanos], System.nanoTime). Listeners that do not pace frames ignore both.
          */
         fun onFrame(naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long, byteCount: Int = naluBytes.size) =
-            onFrame(naluBytes)
+            onFrame(VideoFrameBuffers.forLegacyCallback(naluBytes, byteCount))
         /** Called when a frame is dropped (e.g. decrypt auth failure) so the decoder can drop trailing P-frames and request an IDR. */
         fun onFrameDropped() {}
         fun onClosed(cause: Throwable?) {}
@@ -45,12 +45,13 @@ class ScreenStream(
     private val decryptFailures = AtomicInteger(0)
     private val firstFrameLogged = AtomicBoolean(false)
     private var server: ServerSocket? = null
-    private var socket: Socket? = null
+    @Volatile private var socket: Socket? = null
     private var directInput: InputStream? = null
     private var thread: Thread? = null
     @Volatile private var listener: Listener = object : Listener {}
 
-    fun listen(listener: Listener): Int {
+    @Synchronized fun listen(listener: Listener): Int {
+        check(!closed.get() && thread == null) { "Screen stream already started or closed" }
         this.listener = listener
         val bound = AirPlaySocketBinder.server(bindReference, "AirPlay screen")
         server = bound
@@ -63,13 +64,14 @@ class ScreenStream(
      * [input] without binding a loopback `ServerSocket`, while preserving the exact framing,
      * decryption, nonce, and error-handling loop used by [listen]. Wireless callers never call this.
      */
-    fun listenDirect(input: InputStream, listener: Listener) {
+    @Synchronized fun listenDirect(input: InputStream, listener: Listener) {
+        check(!closed.get() && thread == null) { "Screen stream already started or closed" }
         this.listener = listener
         this.directInput = input
         thread = Thread({ runDirect(input) }, "airplay-screen-direct").apply { isDaemon = true; start() }
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
         if (!closed.compareAndSet(false, true)) return
         safeClose(directInput)
         safeClose(socket)
@@ -81,6 +83,11 @@ class ScreenStream(
         try {
             val accepted = bound.acceptFrom(expectedPeer) {
                 onDiagnostic("Video: rejected sender outside the control session")
+            }
+            socket = accepted
+            if (closed.get()) {
+                safeClose(accepted)
+                return
             }
             // Match audio/event sockets: disable Nagle and enlarge the kernel RX buffer so short
             // Wi-Fi bursts do not drop while the decrypt/decode path catches up (KitKat SoftAP).
@@ -100,10 +107,12 @@ class ScreenStream(
                     "actualTx=${runCatching { accepted.sendBufferSize }.getOrDefault(0)} " +
                     "tcpNoDelay=${runCatching { accepted.tcpNoDelay }.getOrDefault(false)}",
             )
-            socket = accepted
             run(accepted)
         } catch (error: Exception) {
+            safeClose(socket)
             if (!closed.get()) listener.onClosed(error)
+        } finally {
+            safeClose(bound)
         }
     }
 
@@ -144,11 +153,11 @@ class ScreenStream(
     private fun readLoop(input: InputStream, stats: StreamReceiveStats) {
         while (!closed.get()) {
             stats.reading()
-            if (!readInto(input, header, HEADER_LEN)) break
+            if (!readInto(input, header, HEADER_LEN, allowEof = true)) break
             val bodySize = readU32Le(header, 0)
-            if (bodySize < 0 || bodySize > MAX_BODY) break
-            body = ensure(body, bodySize)
-            if (!readInto(input, body, bodySize)) break
+            require(bodySize in 0..MAX_BODY) { "Invalid screen body size: $bodySize" }
+            if (bodySize > body.size) body = ByteArray(maxOf(bodySize, body.size * 2).coerceAtMost(MAX_BODY))
+            readInto(input, body, bodySize)
             val arrivalNanos = System.nanoTime()
             stats.received(HEADER_LEN + bodySize)
             onMessage(header, body, bodySize, stats, arrivalNanos)
@@ -225,15 +234,13 @@ class ScreenStream(
     private val header = ByteArray(HEADER_LEN)
     private var body = ByteArray(64 * 1024)
 
-    private fun ensure(buffer: ByteArray, length: Int): ByteArray =
-        if (buffer.size >= length) buffer else ByteArray(length).also { body = it }
-
-    private fun readInto(input: InputStream, dest: ByteArray, length: Int): Boolean {
-        if (length < 0 || length > dest.size) return false
+    private fun readInto(input: InputStream, dest: ByteArray, length: Int, allowEof: Boolean = false): Boolean {
         var offset = 0
         while (offset < length) {
             val read = input.read(dest, offset, length - offset)
-            if (read < 0) return false
+            if (read < 0 && allowEof && offset == 0) return false
+            if (read < 0) throw java.io.EOFException("Truncated screen message: $offset of $length bytes")
+            if (read == 0) throw java.io.IOException("Screen input made no progress")
             offset += read
         }
         return true
@@ -316,7 +323,7 @@ object ScreenCodec {
         while (offset + 4 <= limit) {
             val nalu = readU32Be(payload, offset)
             offset += 4
-            if (nalu <= 0 || offset + nalu > limit) return payload
+            if (nalu <= 0 || nalu > limit - offset) return payload
             offset += nalu
         }
         if (offset != limit) return payload
@@ -335,10 +342,10 @@ object ScreenCodec {
 
     fun detectConfig(payload: ByteArray): Pair<VideoCodec, ByteArray> {
         for (index in 4..payload.size - 4) {
-            val fourcc = String(payload, index, 4, Charsets.US_ASCII)
-            when (fourcc) {
-                "hvcC" -> return VideoCodec.H265 to payload.copyOfRange(index + 4, payload.size)
-                "avcC" -> return VideoCodec.H264 to payload.copyOfRange(index + 4, payload.size)
+            // Compare the fourCC in place instead of creating a String at every byte.
+            when (readU32Be(payload, index)) {
+                0x68766343 -> return VideoCodec.H265 to payload.copyOfRange(index + 4, payload.size) // hvcC
+                0x61766343 -> return VideoCodec.H264 to payload.copyOfRange(index + 4, payload.size) // avcC
             }
         }
         return if (looksLikeAvcC(payload)) VideoCodec.H264 to payload else VideoCodec.H265 to payload

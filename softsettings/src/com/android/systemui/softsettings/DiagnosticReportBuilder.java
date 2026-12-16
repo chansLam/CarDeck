@@ -581,6 +581,7 @@ final class DiagnosticReportBuilder {
                     .append(" lowMemory=").append(amMem.lowMemory).append('\n');
         }
         Runtime rt = Runtime.getRuntime();
+        sb.append("BackgroundPool: ").append(com.android.systemui.perf.CarDeckBgPool.diagnostics()).append('\n');
         long heapUsed = rt.totalMemory() - rt.freeMemory();
         sb.append("JvmHeap: used=").append(formatBytes(heapUsed))
                 .append(" total=").append(formatBytes(rt.totalMemory()))
@@ -1348,87 +1349,33 @@ final class DiagnosticReportBuilder {
     }
 
     static String readLogcatCrashBuffer() {
-        if (Build.VERSION.SDK_INT < 21) {
+        if (com.android.systemui.PlatformSdk.get() < 21) {
             return "(crash buffer unsupported on API " + Build.VERSION.SDK_INT + ")\n";
         }
-        java.lang.Process proc = null;
-        BufferedReader br = null;
         try {
-            proc = new ProcessBuilder("logcat", "-b", "crash", "-d")
-                    .redirectErrorStream(true)
-                    .start();
-            br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
-            StringBuilder raw = new StringBuilder();
-            long deadline = SystemClock.elapsedRealtime() + LOGCAT_CRASH_TIMEOUT_MS;
-            String line;
-            int lineCount = 0;
-            boolean truncated = false;
-            while ((line = br.readLine()) != null) {
-                lineCount++;
-                String safe = CarPlayDiagnostics.redactLine(line);
-                if (safe != null) {
+            final java.lang.Process proc = new ProcessBuilder("logcat", "-b", "crash", "-d")
+                    .redirectErrorStream(true).start();
+            return com.android.systemui.perf.ProcessDeadline.run(proc, LOGCAT_CRASH_TIMEOUT_MS, () -> {
+                BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
+                StringBuilder raw = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String safe = CarPlayDiagnostics.redactLine(line);
+                    if (safe == null) continue;
                     if (raw.length() + safe.length() + 1 > LOGCAT_CRASH_MAX_BYTES) {
-                        int remaining = LOGCAT_CRASH_MAX_BYTES - raw.length();
-                        if (remaining > 0) {
-                            raw.append(safe, 0, Math.min(remaining, safe.length()));
-                        }
-                        raw.append("\n(logcat crash buffer truncated at 60KB)\n");
-                        truncated = true;
-                        break;
+                        raw.append(safe, 0, Math.min(LOGCAT_CRASH_MAX_BYTES - raw.length(), safe.length()));
+                        return raw.append("\n(logcat crash buffer truncated at 60KB)\n").toString();
                     }
                     raw.append(safe).append('\n');
                 }
-                if ((lineCount & 31) == 0 && SystemClock.elapsedRealtime() > deadline) {
-                    raw.append("(logcat crash buffer timed out at 5s)\n");
-                    truncated = true;
-                    break;
-                }
-            }
-            if (!truncated) {
-                try {
-                    int exit = waitForExitBounded(proc, Math.max(50L, deadline - SystemClock.elapsedRealtime()));
-                    if (exit != 0 && raw.length() == 0) {
-                        return "unavailable\n";
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            if (raw.length() == 0) {
-                return "(empty)\n";
-            }
-            return raw.toString();
-        } catch (Throwable ignored) {
+                int exit = proc.waitFor();
+                if (raw.length() == 0) return exit == 0 ? "(empty)\n" : "unavailable\n";
+                return raw.toString();
+            });
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            return "(logcat crash buffer timed out)\n";
+        } catch (Exception ignored) {
             return "unavailable\n";
-        } finally {
-            closeQuietly(br);
-            if (proc != null) {
-                closeQuietly(proc.getInputStream());
-                closeQuietly(proc.getOutputStream());
-                closeQuietly(proc.getErrorStream());
-                try {
-                    proc.destroy();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
-
-    private static int waitForExitBounded(java.lang.Process proc, long timeoutMs) {
-        long end = SystemClock.elapsedRealtime() + Math.max(0L, timeoutMs);
-        while (true) {
-            try {
-                return proc.exitValue();
-            } catch (IllegalThreadStateException stillRunning) {
-                if (SystemClock.elapsedRealtime() >= end) {
-                    return -1;
-                }
-                try {
-                    Thread.sleep(25L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return -1;
-                }
-            }
         }
     }
 
@@ -1492,49 +1439,26 @@ final class DiagnosticReportBuilder {
     }
 
     private static String execRedactedTail(String[] cmd, int maxLines) {
-        java.lang.Process proc = null;
-        BufferedReader br = null;
         try {
-            proc = new ProcessBuilder(cmd)
-                    .redirectErrorStream(true)
-                    .start();
-            br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
-            ArrayDeque<String> tail = new ArrayDeque<String>(maxLines + 1);
-            String line;
-            long deadline = SystemClock.elapsedRealtime() + EXEC_READ_BUDGET_MS;
-            int totalRead = 0;
-            while ((line = br.readLine()) != null) {
-                totalRead++;
-                String safe = CarPlayDiagnostics.redactLine(line);
-                if (safe != null) {
-                    if (tail.size() >= maxLines) {
-                        tail.removeFirst();
-                    }
+            final java.lang.Process proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            return com.android.systemui.perf.ProcessDeadline.run(proc, EXEC_READ_BUDGET_MS, () -> {
+                BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
+                ArrayDeque<String> tail = new ArrayDeque<>(maxLines + 1);
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String safe = CarPlayDiagnostics.redactLine(line);
+                    if (safe == null) continue;
+                    if (tail.size() >= maxLines) tail.removeFirst();
                     tail.addLast(safe);
                 }
-                if ((totalRead & 63) == 0 && SystemClock.elapsedRealtime() > deadline) {
-                    tail.addLast("(logcat read truncated at time budget)");
-                    break;
-                }
-            }
-            StringBuilder sb = new StringBuilder();
-            for (String l : tail) {
-                sb.append(l).append('\n');
-            }
-            return sb.toString();
-        } catch (Throwable ignored) {
+                StringBuilder sb = new StringBuilder();
+                for (String l : tail) sb.append(l).append('\n');
+                return sb.toString();
+            });
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            return "(logcat read timed out)\n";
+        } catch (Exception ignored) {
             return null;
-        } finally {
-            closeQuietly(br);
-            if (proc != null) {
-                closeQuietly(proc.getInputStream());
-                closeQuietly(proc.getOutputStream());
-                closeQuietly(proc.getErrorStream());
-                try {
-                    proc.destroy();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 

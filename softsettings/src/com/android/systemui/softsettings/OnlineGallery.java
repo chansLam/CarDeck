@@ -181,7 +181,9 @@ public final class OnlineGallery {
     }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final Executor EXEC = CarDeckBgPool.newLimitedExecutor(MAX_CONCURRENCY);
+    // A long thumbnail backlog must not delay a selected wallpaper or app update.
+    private static final Executor THUMBS = CarDeckBgPool.newLimitedExecutor(MAX_CONCURRENCY);
+    private static final Executor EXEC = CarDeckBgPool.newSerialExecutor();
     private static final LruCache<String, Bitmap> THUMB_MEM_LRU =
             new LruCache<String, Bitmap>(MEM_LRU_BYTES) {
                 @Override
@@ -785,143 +787,150 @@ public final class OnlineGallery {
             public void run() {
                 // 2) Instant disk-cached list on open, followed by silent background refresh
                 boolean deliveredDiskCache = false;
-                DiskCacheStore disk = sDiskCache;
-                if (disk != null) {
-                    byte[] raw = disk.get(cacheKey);
-                    if (raw != null && raw.length > 0) {
-                        List<GalleryItem> cachedItems = parseItemsJson(decodeUtf8(raw));
-                        if (!cachedItems.isEmpty()) {
-                            deliveredDiskCache = true;
-                            postList(cb, cachedItems, null);
-                        }
-                    }
-                }
-
-                List<GalleryItem> items;
-                String lastError = null;
-                if (!norm.isEmpty()) {
-                    String customUrl = buildGalleryUrl(norm, mode, query);
-                    HttpResult r = httpGetBytes(customUrl, MAX_JSON_BYTES);
-                    if (!r.ok) {
-                        if (!deliveredDiskCache) {
-                            postList(cb, new ArrayList<GalleryItem>(), r.errorMessage);
-                        }
-                        return;
-                    }
-                    items = parseItemsJson(decodeUtf8(r.bytes));
-                    if (items.isEmpty() && !deliveredDiskCache) {
-                        postList(cb, items, "暂无图片");
-                        return;
-                    }
-                } else {
-                    // Built-in free keyless APIs: Bing CN + Wallhaven (S311) + 360 China CDN fallback
-                    items = new ArrayList<GalleryItem>();
-                    String q = query == null ? "" : query.trim();
-                    if ("daily".equals(mode)) {
-                        HttpResult r = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
-                        if (r.ok) {
-                            items = parseBingJson(decodeUtf8(r.bytes));
-                        } else {
-                            lastError = r.errorMessage;
-                        }
-                        if (items.isEmpty()) {
-                            HttpResult fb = httpGetBytes(WALLPAPER_360_RECOMMEND_URL, MAX_JSON_BYTES);
-                            if (fb.ok) {
-                                items = parse360WallpaperJson(decodeUtf8(fb.bytes));
+                try {
+                    DiskCacheStore disk = sDiskCache;
+                    if (disk != null) {
+                        byte[] raw = disk.get(cacheKey);
+                        if (raw != null && raw.length > 0) {
+                            List<GalleryItem> cachedItems = parseItemsJson(decodeUtf8(raw));
+                            if (!cachedItems.isEmpty()) {
+                                deliveredDiskCache = true;
+                                postList(cb, cachedItems, null);
                             }
                         }
-                    } else if ("search".equals(mode)) {
-                        String whQuery = mapCategoryToWallhavenQuery(q);
-                        boolean tryWallhavenFirst = isMostlyAscii(whQuery);
-                        if (tryWallhavenFirst) {
-                            HttpResult wh = httpGetBytes(
-                                    buildWallhavenSearchUrl(whQuery, "relevance"), MAX_JSON_BYTES);
+                    }
+
+                    List<GalleryItem> items;
+                    String lastError = null;
+                    if (!norm.isEmpty()) {
+                        String customUrl = buildGalleryUrl(norm, mode, query);
+                        HttpResult r = httpGetBytes(customUrl, MAX_JSON_BYTES);
+                        if (!r.ok) {
+                            if (!deliveredDiskCache) {
+                                postList(cb, new ArrayList<GalleryItem>(), r.errorMessage);
+                            }
+                            return;
+                        }
+                        items = parseItemsJson(decodeUtf8(r.bytes));
+                        if (items.isEmpty() && !deliveredDiskCache) {
+                            postList(cb, items, "暂无图片");
+                            return;
+                        }
+                    } else {
+                        // Built-in free keyless APIs: Bing CN + Wallhaven (S311) + 360 China CDN fallback
+                        items = new ArrayList<GalleryItem>();
+                        String q = query == null ? "" : query.trim();
+                        if ("daily".equals(mode)) {
+                            HttpResult r = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
+                            if (r.ok) {
+                                items = parseBingJson(decodeUtf8(r.bytes));
+                            } else {
+                                lastError = r.errorMessage;
+                            }
+                            if (items.isEmpty()) {
+                                HttpResult fb = httpGetBytes(WALLPAPER_360_RECOMMEND_URL, MAX_JSON_BYTES);
+                                if (fb.ok) {
+                                    items = parse360WallpaperJson(decodeUtf8(fb.bytes));
+                                }
+                            }
+                        } else if ("search".equals(mode)) {
+                            String whQuery = mapCategoryToWallhavenQuery(q);
+                            boolean tryWallhavenFirst = isMostlyAscii(whQuery);
+                            if (tryWallhavenFirst) {
+                                HttpResult wh = httpGetBytes(
+                                        buildWallhavenSearchUrl(whQuery, "relevance"), MAX_JSON_BYTES);
+                                if (wh.ok) {
+                                    items = parseWallhavenJson(decodeUtf8(wh.bytes));
+                                } else {
+                                    lastError = wh.errorMessage;
+                                }
+                            }
+                            if (items.isEmpty()) {
+                                String searchUrl = buildBuiltInSearchUrl(q);
+                                HttpResult r = httpGetBytes(searchUrl, MAX_JSON_BYTES);
+                                if (r.ok) {
+                                    items = parseSoSearchJson(decodeUtf8(r.bytes));
+                                } else if (lastError == null) {
+                                    lastError = r.errorMessage;
+                                }
+                            }
+                            if (items.isEmpty() && !tryWallhavenFirst && !whQuery.isEmpty()) {
+                                HttpResult wh = httpGetBytes(
+                                        buildWallhavenSearchUrl(whQuery, "relevance"), MAX_JSON_BYTES);
+                                if (wh.ok) {
+                                    items = parseWallhavenJson(decodeUtf8(wh.bytes));
+                                }
+                            }
+                            if (items.isEmpty()) {
+                                HttpResult fb = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
+                                if (fb.ok) {
+                                    items = parseBingJson(decodeUtf8(fb.bytes));
+                                }
+                            }
+                        } else {
+                            // Recommend: S311 Wallhaven toplist/category -> 360 China CDN -> Bing CN
+                            String whQuery = mapCategoryToWallhavenQuery(q);
+                            String whUrl = buildWallhavenSearchUrl(
+                                    whQuery.isEmpty() ? "wallpaper" : whQuery,
+                                    whQuery.isEmpty() ? "toplist" : "relevance");
+                            HttpResult wh = httpGetBytes(whUrl, MAX_JSON_BYTES);
                             if (wh.ok) {
                                 items = parseWallhavenJson(decodeUtf8(wh.bytes));
                             } else {
                                 lastError = wh.errorMessage;
                             }
-                        }
-                        if (items.isEmpty()) {
-                            String searchUrl = buildBuiltInSearchUrl(q);
-                            HttpResult r = httpGetBytes(searchUrl, MAX_JSON_BYTES);
-                            if (r.ok) {
-                                items = parseSoSearchJson(decodeUtf8(r.bytes));
-                            } else if (lastError == null) {
-                                lastError = r.errorMessage;
+                            if (items.isEmpty() && !q.isEmpty()
+                                    && !"热门".equals(q) && !"wallpaper".equalsIgnoreCase(q)) {
+                                HttpResult so = httpGetBytes(buildBuiltInSearchUrl(q), MAX_JSON_BYTES);
+                                if (so.ok) {
+                                    items = parseSoSearchJson(decodeUtf8(so.bytes));
+                                }
                             }
-                        }
-                        if (items.isEmpty() && !tryWallhavenFirst && !whQuery.isEmpty()) {
-                            HttpResult wh = httpGetBytes(
-                                    buildWallhavenSearchUrl(whQuery, "relevance"), MAX_JSON_BYTES);
-                            if (wh.ok) {
-                                items = parseWallhavenJson(decodeUtf8(wh.bytes));
+                            if (items.isEmpty()) {
+                                HttpResult r = httpGetBytes(WALLPAPER_360_RECOMMEND_URL, MAX_JSON_BYTES);
+                                if (r.ok) {
+                                    items = parse360WallpaperJson(decodeUtf8(r.bytes));
+                                } else if (lastError == null) {
+                                    lastError = r.errorMessage;
+                                }
                             }
-                        }
-                        if (items.isEmpty()) {
-                            HttpResult fb = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
-                            if (fb.ok) {
-                                items = parseBingJson(decodeUtf8(fb.bytes));
-                            }
-                        }
-                    } else {
-                        // Recommend: S311 Wallhaven toplist/category -> 360 China CDN -> Bing CN
-                        String whQuery = mapCategoryToWallhavenQuery(q);
-                        String whUrl = buildWallhavenSearchUrl(
-                                whQuery.isEmpty() ? "wallpaper" : whQuery,
-                                whQuery.isEmpty() ? "toplist" : "relevance");
-                        HttpResult wh = httpGetBytes(whUrl, MAX_JSON_BYTES);
-                        if (wh.ok) {
-                            items = parseWallhavenJson(decodeUtf8(wh.bytes));
-                        } else {
-                            lastError = wh.errorMessage;
-                        }
-                        if (items.isEmpty() && !q.isEmpty()
-                                && !"热门".equals(q) && !"wallpaper".equalsIgnoreCase(q)) {
-                            HttpResult so = httpGetBytes(buildBuiltInSearchUrl(q), MAX_JSON_BYTES);
-                            if (so.ok) {
-                                items = parseSoSearchJson(decodeUtf8(so.bytes));
-                            }
-                        }
-                        if (items.isEmpty()) {
-                            HttpResult r = httpGetBytes(WALLPAPER_360_RECOMMEND_URL, MAX_JSON_BYTES);
-                            if (r.ok) {
-                                items = parse360WallpaperJson(decodeUtf8(r.bytes));
-                            } else if (lastError == null) {
-                                lastError = r.errorMessage;
-                            }
-                        }
-                        if (items.isEmpty()) {
-                            HttpResult fb = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
-                            if (fb.ok) {
-                                items = parseBingJson(decodeUtf8(fb.bytes));
-                            } else if (lastError == null) {
-                                lastError = fb.errorMessage;
+                            if (items.isEmpty()) {
+                                HttpResult fb = httpGetBytes(BING_CN_DAILY_URL, MAX_JSON_BYTES);
+                                if (fb.ok) {
+                                    items = parseBingJson(decodeUtf8(fb.bytes));
+                                } else if (lastError == null) {
+                                    lastError = fb.errorMessage;
+                                }
                             }
                         }
                     }
-                }
 
-                if (items.isEmpty()) {
+                    if (items.isEmpty()) {
+                        if (!deliveredDiskCache) {
+                            postList(cb, items, lastError != null ? lastError : "暂无图片，点击重试");
+                        }
+                        return;
+                    }
+
+                    synchronized (LIST_MEM_CACHE) {
+                        LIST_MEM_CACHE.put(cacheKey, new ListCacheEntry(
+                                new ArrayList<GalleryItem>(items), SystemClock.uptimeMillis()));
+                        pruneListCache(SystemClock.uptimeMillis());
+                    }
+                    if (disk != null) {
+                        try {
+                            disk.putAsync(cacheKey, serializeItemsJson(items).getBytes("UTF-8"));
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     if (!deliveredDiskCache) {
-                        postList(cb, items, lastError != null ? lastError : "暂无图片，点击重试");
+                        postList(cb, items, null);
                     }
-                    return;
-                }
-
-                synchronized (LIST_MEM_CACHE) {
-                    LIST_MEM_CACHE.put(cacheKey, new ListCacheEntry(
-                            new ArrayList<GalleryItem>(items), SystemClock.uptimeMillis()));
-                    pruneListCache(SystemClock.uptimeMillis());
-                }
-                if (disk != null) {
-                    try {
-                        disk.putAsync(cacheKey, serializeItemsJson(items).getBytes("UTF-8"));
-                    } catch (Throwable ignored) {
+                } catch (RuntimeException failure) {
+                    Log.w(TAG, "Gallery list failed: " + failure.getClass().getSimpleName());
+                    if (!deliveredDiskCache) {
+                        postList(cb, new ArrayList<GalleryItem>(), null);
                     }
-                }
-                if (!deliveredDiskCache) {
-                    postList(cb, items, null);
                 }
             }
         });
@@ -957,37 +966,15 @@ public final class OnlineGallery {
             IN_FLIGHT_THUMBS.put(key, waiters);
         }
 
-        EXEC.execute(new Runnable() {
+        THUMBS.execute(new Runnable() {
             @Override
             public void run() {
                 Bitmap bmp = null;
-                boolean fromCache = false;
-                DiskCacheStore disk = sDiskCache;
-                if (disk != null) {
-                    byte[] cachedBytes = disk.get("thumb|" + key);
-                    if (cachedBytes != null && cachedBytes.length > 0) {
-                        bmp = decodeThumbBitmap(cachedBytes);
-                        if (bmp != null) {
-                            fromCache = true;
-                        }
-                    }
-                }
-                if (bmp == null) {
-                    HttpResult r = httpGetBytes(key, MAX_THUMB_BYTES);
-                    if (r.ok && r.bytes != null && r.bytes.length > 0) {
-                        bmp = decodeThumbBitmap(r.bytes);
-                        if (bmp != null && disk != null) {
-                            byte[] toCache = r.bytes.length <= DiskCacheStore.MAX_FILE_BYTES
-                                    ? r.bytes : compressJpeg(bmp, 82);
-                            if (toCache != null) {
-                                disk.putAsync("thumb|" + key, toCache);
-                            }
-                        }
-                    }
-                }
-                if (bmp != null) {
-                    THUMB_MEM_LRU.put(key, bmp);
-                    logFirstThumbIfNeeded(fromCache);
+                try {
+                    bmp = readThumb(key);
+                } catch (RuntimeException | OutOfMemoryError failure) {
+                    // A failed request must release the URL so future scrolls can retry it.
+                    Log.w(TAG, "Thumbnail failed: " + failure.getClass().getSimpleName());
                 }
                 final Bitmap result = bmp;
                 final List<ThumbCallback> callbacks;
@@ -1008,6 +995,39 @@ public final class OnlineGallery {
                 });
             }
         });
+    }
+
+    private static Bitmap readThumb(String key) {
+        Bitmap bmp = null;
+        boolean fromCache = false;
+        DiskCacheStore disk = sDiskCache;
+        if (disk != null) {
+            byte[] cachedBytes = disk.get("thumb|" + key);
+            if (cachedBytes != null && cachedBytes.length > 0) {
+                bmp = decodeThumbBitmap(cachedBytes);
+                if (bmp != null) {
+                    fromCache = true;
+                }
+            }
+        }
+        if (bmp == null) {
+            HttpResult r = httpGetBytes(key, MAX_THUMB_BYTES);
+            if (r.ok && r.bytes != null && r.bytes.length > 0) {
+                bmp = decodeThumbBitmap(r.bytes);
+                if (bmp != null && disk != null) {
+                    byte[] toCache = r.bytes.length <= DiskCacheStore.MAX_FILE_BYTES
+                            ? r.bytes : compressJpeg(bmp, 82);
+                    if (toCache != null) {
+                        disk.putAsync("thumb|" + key, toCache);
+                    }
+                }
+            }
+        }
+        if (bmp != null) {
+            THUMB_MEM_LRU.put(key, bmp);
+            logFirstThumbIfNeeded(fromCache);
+        }
+        return bmp;
     }
 
     static Bitmap decodeThumbBitmap(byte[] bytes) {

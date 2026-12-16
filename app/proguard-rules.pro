@@ -6,8 +6,11 @@
 # Keep D8/R8 lambda synthetics too: Dalvik reports NoClassDefFoundError for
 # AirPlayCrypto$$ExternalSyntheticLambda* when the class initializer still references one
 # that shrinking dropped.
--keep class com.android.systemui.** { *; }
--keep class com.android.systemui.**$* { *; }
+# The generated R classes are excluded: nothing reads them reflectively (dynamic lookups go
+# through Resources.getIdentifier against the resource table), and keeping every R field would
+# both waste DEX field ids and make the resource shrinker treat every resource as referenced.
+-keep class !com.android.systemui.R,!com.android.systemui.R$*,!com.android.systemui.**.R,!com.android.systemui.**.R$*,com.android.systemui.** { *; }
+-keep class !com.android.systemui.R,!com.android.systemui.R$*,!com.android.systemui.**.R,!com.android.systemui.**.R$*,com.android.systemui.**$* { *; }
 
 # Vendor / OEM AIDL, Parcelable, CAN, Bluetooth, and statistics classes
 -keep class com.anwsdk.** { *; }

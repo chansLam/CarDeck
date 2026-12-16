@@ -27,8 +27,8 @@ public final class WindowTypes {
     public static final int TYPE_PRIORITY_PHONE = 2007;
     public static final int TYPE_SYSTEM_DIALOG = 2008;
     public static final int TYPE_STATUS_BAR_PANEL = 2009;
-    public static final int TYPE_KEYGUARD_DIALOG = 2010;
-    public static final int TYPE_SYSTEM_ERROR = 2010;
+    public static final int TYPE_KEYGUARD_DIALOG = WindowManager.LayoutParams.TYPE_KEYGUARD_DIALOG;
+    public static final int TYPE_SYSTEM_ERROR = WindowManager.LayoutParams.TYPE_SYSTEM_ERROR;
     /** Public overlay a non-system process (the AVD build) is allowed to add. */
     public static final int TYPE_APPLICATION_OVERLAY = 2038;
 

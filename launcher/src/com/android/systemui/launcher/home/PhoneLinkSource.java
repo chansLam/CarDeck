@@ -20,6 +20,7 @@ import android.util.Log;
 
 import com.android.systemui.carplay.CarPlayCore;
 import com.android.systemui.carplay.CarPlayTransport;
+import com.android.systemui.carplay.compat.BluetoothCompat;
 import com.android.systemui.Diag;
 import com.android.systemui.ui.CarDeckSettings;
 
@@ -287,6 +288,8 @@ public final class PhoneLinkSource {
      * 蓝牙被关时自动打开（对应 CarDeck 的 {@code ensureEnabledAsync()}）。{@code enable()} 本身是
      * 异步 API，这里直接调用并吞掉异常；开关结果由 {@code ACTION_STATE_CHANGED} 回到 refresh。
      */
+    // KitKat uses manifest BLUETOOTH and BLUETOOTH_ADMIN for these adapter calls.
+    @android.annotation.SuppressLint("MissingPermission")
     public void ensureBluetoothEnabled() {
         BluetoothAdapter adapter = adapter();
         if (adapter == null) {
@@ -306,6 +309,7 @@ public final class PhoneLinkSource {
     }
 
     /** 停扫描；最后一个使用方 stop 时注销接收器。 */
+    @android.annotation.SuppressLint("MissingPermission")
     public void stop() {
         if (mStartCount > 0) {
             mStartCount--;
@@ -315,6 +319,7 @@ public final class PhoneLinkSource {
         if (mStartCount == 0) {
             mMain.removeCallbacks(mDeferredCarPlayQuery);
             mMain.removeCallbacks(mBondTimeout);
+            mMain.removeCallbacks(mFoundRefreshDebounce);
             unregisterBondReceiver();
             mPending = null;
             mPendingAutoCarPlay = true;
@@ -323,7 +328,7 @@ public final class PhoneLinkSource {
         mSimScanUntil = 0;
         mScanning = false;
         BluetoothAdapter adapter = adapter();
-        if (adapter != null) {
+        if (adapter != null && BluetoothCompat.canScan(mContext)) {
             try {
                 adapter.cancelDiscovery();
             } catch (Throwable t) {
@@ -346,6 +351,7 @@ public final class PhoneLinkSource {
             mWorkerThread.quit();
             mWorkerThread = null;
             mWorker = null;
+            mBtQueryRunning = false;
         }
     }
 
@@ -358,6 +364,12 @@ public final class PhoneLinkSource {
             mMain.removeCallbacks(mSimScanEnd);
             mMain.postDelayed(mSimScanEnd, SIM_SCAN_MS + 20);
             refresh();
+            return;
+        }
+        if (!BluetoothCompat.canConnect(mContext) || !BluetoothCompat.canScan(mContext)) {
+            mScanning = false;
+            refresh();
+            notifyResult(false, "请在系统设置中允许访问附近设备");
             return;
         }
         BluetoothAdapter adapter = adapter();
@@ -723,6 +735,7 @@ public final class PhoneLinkSource {
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private String[] readBtPhoneFromAdapter() {
         BluetoothAdapter adapter = adapter();
         if (adapter != null) {
@@ -848,6 +861,7 @@ public final class PhoneLinkSource {
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private List<Device> collect(BluetoothAdapter adapter) {
         Map<String, Device> merged = new LinkedHashMap<String, Device>();
         try {
@@ -1017,6 +1031,7 @@ public final class PhoneLinkSource {
         connectByMac(mac, false);
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void connectByMac(String mac, boolean autoCarPlay) {
         String addr = upper(mac == null ? null : mac.trim());
         if (addr == null || !BluetoothAdapter.checkBluetoothAddress(addr)) {
@@ -1035,13 +1050,14 @@ public final class PhoneLinkSource {
         connect(new Device(addr, addr, bonded, false), autoCarPlay);
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void connectOnWorker(BluetoothAdapter adapter, final Device device) {
         if (!ensureEnabled(adapter)) {
             postFinish(false, "请先打开蓝牙");
             return;
         }
         try {
-            adapter.cancelDiscovery();
+            if (BluetoothCompat.canScan(mContext)) adapter.cancelDiscovery();
         } catch (Throwable ignored) {
             // discovery may not be running
         }
@@ -1095,6 +1111,7 @@ public final class PhoneLinkSource {
         });
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void startBondOnWorker(BluetoothDevice remote, final Device device) {
         boolean started;
         try {
@@ -1202,8 +1219,9 @@ public final class PhoneLinkSource {
         String addr = upper(device.address);
         String name = device.name == null || device.name.length() == 0 ? addr : device.name;
         applyBtName(name, addr, true);
-        // 上车自动连接上次设备判断点：cardeck_carplay_autoconnect == 0 时不自动发起无线 CarPlay。
-        if (autoCarPlay && isAutoConnectEnabled(mContext)) {
+        // connect() / connectByMac() are explicit user-initiated taps from BtPickerDialog:
+        // always honour user intent even when boot/on-entry auto-connect is disabled.
+        if (autoCarPlay) {
             try {
                 CarPlayCore.connect(mContext, CarPlayTransport.Mode.DIRECT, addr, name);
             } catch (Throwable t) {
@@ -1211,21 +1229,31 @@ public final class PhoneLinkSource {
                 notifyResult(false, "CarPlay 启动失败");
                 return;
             }
-        } else if (autoCarPlay) {
-            Log.i(TAG, "cardeck_carplay_autoconnect=0 -> skip auto CarPlay connect for " + addr);
         }
         notifyResult(true, null);
         refresh();
     }
 
+    private static final long ACTION_FOUND_DEBOUNCE_MS = 250L;
+    private final Runnable mFoundRefreshDebounce = new Runnable() {
+        @Override
+        public void run() {
+            if (mStartCount > 0) {
+                refresh();
+            }
+        }
+    };
+
     // ------------------------------------------------------------------ broadcasts
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void handleBroadcast(Intent intent) {
         String action = intent == null ? null : intent.getAction();
         if (action == null) {
             return;
         }
         if (BluetoothDevice.ACTION_FOUND.equals(action)) {
+            if (!BluetoothCompat.canScan(mContext) || !BluetoothCompat.canConnect(mContext)) return;
             BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             String addr = d == null ? null : upper(d.getAddress());
             if (addr != null) {
@@ -1243,7 +1271,8 @@ public final class PhoneLinkSource {
                     name = old;
                 }
                 mFound.put(addr, name);
-                refresh();
+                mMain.removeCallbacks(mFoundRefreshDebounce);
+                mMain.postDelayed(mFoundRefreshDebounce, ACTION_FOUND_DEBOUNCE_MS);
             }
         } else if (BluetoothAdapter.ACTION_DISCOVERY_STARTED.equals(action)) {
             mScanning = true;
@@ -1307,7 +1336,9 @@ public final class PhoneLinkSource {
 
     // ------------------------------------------------------------------ helpers
 
+    @android.annotation.SuppressLint("MissingPermission")
     private void startDiscoveryInternal() {
+        if (!BluetoothCompat.canScan(mContext)) return;
         BluetoothAdapter adapter = adapter();
         if (adapter == null || mStartCount <= 0 || mScanRounds >= MAX_SCAN_ROUNDS) {
             return;
@@ -1331,6 +1362,7 @@ public final class PhoneLinkSource {
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     private boolean ensureEnabled(BluetoothAdapter adapter) {
         try {
             if (adapter.isEnabled()) {
@@ -1357,6 +1389,7 @@ public final class PhoneLinkSource {
     }
 
     private BluetoothAdapter adapter() {
+        if (!BluetoothCompat.canConnect(mContext)) return null;
         if (mAdapter == null) {
             try {
                 mAdapter = BluetoothAdapter.getDefaultAdapter();

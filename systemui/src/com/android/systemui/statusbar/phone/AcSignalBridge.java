@@ -49,6 +49,10 @@ public final class AcSignalBridge {
 
     public interface Listener {
         void onAcSignalsChanged();
+
+        default void onAcSignalsChanged(boolean fanEvent, boolean modeEvent) {
+            onAcSignalsChanged();
+        }
     }
 
     private static AcSignalBridge sInstance;
@@ -81,18 +85,23 @@ public final class AcSignalBridge {
     private final Handler mWorker;
     private final Handler mMain = com.android.systemui.core.perf.MainThreadAndObservers.mainHandler();
     private final AtomicBoolean mNotifyPending = new AtomicBoolean(false);
+    // Keep the reason for a coalesced update even when another status arrives before main runs.
+    private final AtomicBoolean mFanPending = new AtomicBoolean();
+    private final AtomicBoolean mModePending = new AtomicBoolean();
     private final Runnable mNotifyRunnable = new Runnable() {
         @Override
         public void run() {
             mNotifyPending.set(false);
+            boolean fan = mFanPending.getAndSet(false);
+            boolean mode = mModePending.getAndSet(false);
             if (!mListeners.isEmpty()) {
                 for (Listener l : mListeners) {
-                    l.onAcSignalsChanged();
+                    l.onAcSignalsChanged(fan, mode);
                 }
             } else {
                 Listener l = mListener;
                 if (l != null) {
-                    l.onAcSignalsChanged();
+                    l.onAcSignalsChanged(fan, mode);
                 }
             }
         }
@@ -440,6 +449,8 @@ public final class AcSignalBridge {
         mWorker.removeCallbacksAndMessages(null);
         mMain.removeCallbacks(mNotifyRunnable);
         mNotifyPending.set(false);
+        mFanPending.set(false);
+        mModePending.set(false);
         mListener = null;
         mListeners.clear();
         final IBinder svc = mServiceBinder;
@@ -810,6 +821,7 @@ public final class AcSignalBridge {
                             int level = data.readInt();
                             data.readInt();      // display
                             mWindLevel = level < 0 || level > 8 ? 0 : level;
+                            mFanPending.set(true);
                             diag("AC.cb", "windLevel=" + mWindLevel);
                             break;
                         }
@@ -820,6 +832,7 @@ public final class AcSignalBridge {
                             if (mode >= 0 && mode <= WIND_MODE_DEFROSTER) {
                                 mWindMode = mode;
                             }
+                            mModePending.set(true);
                             diag("AC.cb", "windMode=" + mWindMode);
                             break;
                         }

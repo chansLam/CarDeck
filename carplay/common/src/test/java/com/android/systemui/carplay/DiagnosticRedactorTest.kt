@@ -5,6 +5,19 @@ import org.junit.Test
 import java.nio.file.Files
 
 class DiagnosticRedactorTest {
+    @Test fun removesSubscriptionAndProxyUrls() {
+        for (value in listOf("https://tv.invalid/list?auth=private", "http://127.0.0.1:123/stream?u=https%3A%2F%2Ftv.invalid%2Flist&rf=private", "https%3A%2F%2Ftv.invalid%2Fprivate")) {
+            assertEquals("failed [url] status=403", DiagnosticRedactor.redact("failed $value status=403"))
+        }
+    }
+
+    @Test fun legacyMediaDetailsAreExcludedFromReports() {
+        assertNull(DiagnosticRedactor.redact("12:00 p1 DATA MEDIA.rc meta pkg=player title=song artist=singer"))
+        assertNull(DiagnosticRedactor.redact("DATA MEDIA.rc state=3 playing=true pkg=player"))
+        val safe = "DATA MEDIA.rc metadata received, artwork=true"
+        assertEquals(safe, DiagnosticRedactor.redact(safe))
+    }
+
     @Test fun additionalTroubleshootingMetadataSurvivesSavedReportWithoutPayloads() {
         val lines = listOf(
             "wireless startup elapsedMs=10000 authenticated=true wifiConfigs=2 startRequests=1 tcpAccepted=0 sessionActive=false waitingFor=WiFi_discovery_or_AirPlay_TCP startRequestAgeMs=9000 firstTcpAfterStartMs=none",

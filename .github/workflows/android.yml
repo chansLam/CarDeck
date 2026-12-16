@@ -30,16 +30,7 @@ jobs:
           packages: platform-tools
 
       - name: Install Android SDK packages
-        run: |
-          set -euo pipefail
-          : "${ANDROID_HOME:?ANDROID_HOME is not set on the runner}"
-          yes | sdkmanager --licenses >/dev/null || true
-          # API 37 is published as platforms;android-37.0 (directory android-37.0).
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;25.2.9519653"
-          if [[ -d "$ANDROID_HOME/platforms/android-37.0" && ! -e "$ANDROID_HOME/platforms/android-37" ]]; then
-            ln -sfn android-37.0 "$ANDROID_HOME/platforms/android-37"
-          fi
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_ENV"
+        run: bash scripts/setup_android_ci.sh
 
       # Robolectric resolves its android-all runtime jars from Maven Central while the tests run,
       # so one dropped connection (IOException in MavenArtifactFetcher) fails the entire graph.
@@ -50,7 +41,7 @@ jobs:
           chmod +x ./gradlew
           attempts=3
           for attempt in $(seq 1 "$attempts"); do
-            if ./gradlew --no-daemon \
+            if ./gradlew --no-daemon --max-workers=2 \
                 :carplay-shared:test \
                 :carplay-common:testDebugUnitTest \
                 :app:testDebugUnitTest \
@@ -64,3 +55,16 @@ jobs:
           done
           echo "::error::Gradle failed after ${attempts} attempts"
           exit 1
+
+      - name: Check full APK against Android 4.4
+        run: |
+          python -m pip install androguard==4.1.4
+          python tools/check_api19.py
+
+      - name: Test, assemble and check optional module combinations
+        run: |
+          set -euo pipefail
+          for modules in desktop desktop,tv desktop,systemui; do
+            ./gradlew --max-workers=2 :app:testDebugUnitTest :app:assembleDebug "-Pmodules=$modules"
+            python tools/check_api19.py
+          done

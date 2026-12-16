@@ -2,7 +2,6 @@ package com.android.systemui.statusbar.phone;
 
 import android.content.Context;
 import android.os.IBinder;
-import android.os.Binder;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcel;
@@ -93,8 +92,19 @@ public final class HeadUnitBrightnessBridge {
     private final CopyOnWriteArrayList<Listener> mListeners =
             new CopyOnWriteArrayList<Listener>();
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private Binder mCallback;
-    private IBinder mCallbackService;
+    /**
+     * Brightness notifications arrive through the process-wide {@link CoagentSettingsCallbackHub}
+     * so this path and the volume HUD share one {@code coagent.settings} callback slot.
+     */
+    private final CoagentSettingsCallbackHub.BrightnessListener mHubListener =
+            new CoagentSettingsCallbackHub.BrightnessListener() {
+                @Override
+                public void onBrightnessNotify(int hwValue) {
+                    for (Listener listener : mListeners) {
+                        listener.onBrightnessChanged(hwValue);
+                    }
+                }
+            };
 
     public static synchronized HeadUnitBrightnessBridge get(Context context) {
         if (sInstance == null) {
@@ -158,105 +168,17 @@ public final class HeadUnitBrightnessBridge {
         if (listener == null || !mListeners.addIfAbsent(listener)) {
             return;
         }
-        mAsyncExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                registerCallbackIfNeeded();
-            }
-        });
+        if (!mBinderInjected) {
+            CoagentSettingsCallbackHub.get().addBrightnessListener(mHubListener);
+        }
     }
 
     public void removeListener(Listener listener) {
         if (listener == null) {
             return;
         }
-        mListeners.remove(listener);
-        if (mListeners.isEmpty()) {
-            mAsyncExecutor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    unregisterCallback();
-                }
-            });
-        }
-    }
-
-    private void registerCallbackIfNeeded() {
-        IBinder service = binder();
-        if (service == null || mListeners.isEmpty() || mCallbackService == service) {
-            return;
-        }
-        if (mCallback == null) {
-            mCallback = new Binder() {
-                @Override
-                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                        throws android.os.RemoteException {
-                    if (code == INTERFACE_TRANSACTION) {
-                        if (reply != null) {
-                            reply.writeString(CALLBACK_DESCRIPTOR);
-                        }
-                        return true;
-                    }
-                    if (code == 1) {
-                        data.enforceInterface(CALLBACK_DESCRIPTOR);
-                        final int value = data.readInt();
-                        if (reply != null) {
-                            reply.writeNoException();
-                        }
-                        mMain.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                for (Listener listener : mListeners) {
-                                    listener.onBrightnessChanged(value);
-                                }
-                            }
-                        });
-                        return true;
-                    }
-                    return super.onTransact(code, data, reply, flags);
-                }
-            };
-            mCallback.attachInterface(null, CALLBACK_DESCRIPTOR);
-        }
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(IFACE_DESCRIPTOR);
-            data.writeStrongBinder(mCallback);
-            if (service.transact(TX_REGISTER_CALLBACK, data, reply, 0)) {
-                reply.readException();
-                mCallbackService = service;
-                Diag.data(mContext, "BRIGHT.cb", "registered tx25");
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "register brightness callback failed", t);
-        } finally {
-            reply.recycle();
-            data.recycle();
-        }
-    }
-
-    private void unregisterCallback() {
-        if (!mListeners.isEmpty()) {
-            return;
-        }
-        IBinder service = mCallbackService;
-        if (service == null || mCallback == null) {
-            return;
-        }
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(IFACE_DESCRIPTOR);
-            data.writeStrongBinder(mCallback);
-            service.transact(TX_UNREGISTER_CALLBACK, data, reply, 0);
-            mCallbackService = null;
-            Diag.data(mContext, "BRIGHT.cb", "unregistered tx26");
-        } catch (Throwable t) {
-            Log.w(TAG, "unregister brightness callback failed", t);
-        } finally {
-            reply.recycle();
-            data.recycle();
+        if (mListeners.remove(listener) && mListeners.isEmpty()) {
+            CoagentSettingsCallbackHub.get().removeBrightnessListener(mHubListener);
         }
     }
 

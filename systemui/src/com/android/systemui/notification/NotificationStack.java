@@ -18,7 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * status bar / heads-up controllers observe.
  */
 public final class NotificationStack {
-    private static final String TAG = "CarDeck.NotificationStack";
+    private static final String TAG = "CarDeck.NotifStack";
 
     public interface Listener {
         /** @param added {@code null} when the change was a removal. */
@@ -98,6 +98,51 @@ public final class NotificationStack {
         }
         Log.i(TAG, "demo posted " + record.key + " total=" + total);
         dispatch(record, null);
+    }
+
+    /**
+     * Bulk-seeds already-active notifications (listener (re)bind). Records replace existing ones
+     * by key and a single {@code (null, null)} change is dispatched, so observers refresh their
+     * lists but no heads-up banner fires for notifications the user has already seen.
+     */
+    public void onSeed(StatusBarNotification[] active) {
+        if (active == null || active.length == 0) {
+            return;
+        }
+        int seeded = 0;
+        int total;
+        synchronized (this) {
+            for (int a = 0; a < active.length; a++) {
+                StatusBarNotification sbn = active[a];
+                if (sbn == null || sbn.getNotification() == null) {
+                    continue;
+                }
+                NotificationRecord record = new NotificationRecord(sbn);
+                for (int i = 0; i < mRecords.size(); i++) {
+                    if (mRecords.get(i).key.equals(record.key)) {
+                        mRecords.remove(i);
+                        break;
+                    }
+                }
+                mRecords.add(record);
+                seeded++;
+            }
+            Collections.sort(mRecords, BY_POST_TIME_DESC);
+            total = mRecords.size();
+        }
+        if (seeded > 0) {
+            Log.i(TAG, "seeded " + seeded + " total=" + total);
+            dispatch(null, null);
+        }
+    }
+
+    /**
+     * True when a change is an in-place update of an already-listed notification (same key):
+     * the row is refreshed but no new heads-up banner should pop.
+     */
+    public static boolean isInPlaceUpdate(NotificationRecord added, NotificationRecord removed) {
+        return added != null && removed != null && added.key != null
+                && added.key.equals(removed.key);
     }
 
     public void onRemoved(StatusBarNotification sbn) {

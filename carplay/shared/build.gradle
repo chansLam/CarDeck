@@ -18,13 +18,19 @@ android {
 
     defaultConfig {
         minSdk = 19
-        targetSdk = 19
+        // The consuming application owns targetSdk, including its KitKat/AVD overrides.
 
         // Compile-time feature flags for wired USB NCM -> lwIP -> AirPlay direct path.
         // The direct ring path is the wired CarPlay default; CarDeck_WIRED_NCM_DIRECT_USB
         // (native usbfs RX, Stage 3) stays OFF until it is ready.
-        def wiredNcmDirect = (findProperty('cardeckWiredNcmDirect')?.toString()?.toBoolean()) ?: true
-        def wiredNcmDirectUsb = (findProperty('cardeckWiredNcmDirectUsb')?.toString()?.toBoolean()) ?: false
+        // Groovy's Elvis treats Boolean.FALSE as falsy, so `toBoolean() ?: true` would ignore
+        // -PcardeckWiredNcmDirect=false. Fall back to the default only when the property is absent.
+        def booleanProperty = { String name, boolean defaultValue ->
+            def raw = findProperty(name)?.toString()?.trim()
+            raw ? raw.toBoolean() : defaultValue
+        }
+        def wiredNcmDirect = booleanProperty('cardeckWiredNcmDirect', true)
+        def wiredNcmDirectUsb = booleanProperty('cardeckWiredNcmDirectUsb', false)
         buildConfigField 'boolean', 'CarDeck_WIRED_NCM_DIRECT', wiredNcmDirect.toString()
         buildConfigField 'boolean', 'CarDeck_WIRED_NCM_DIRECT_USB', wiredNcmDirectUsb.toString()
 

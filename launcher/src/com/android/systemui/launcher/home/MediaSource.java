@@ -6,7 +6,6 @@ import com.android.systemui.net.Net;
 import com.incall.proxy.constant.RadioConstantsDef;
 import com.incall.proxy.radio.RadioInfo;
 
-import android.annotation.TargetApi;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.ContentResolver;
@@ -186,6 +185,7 @@ final class MediaSource {
     private static final int TX_ID3_ARTWORK = 35;
 
     private static final long POLL_MS = 1000L;
+    private static final long IDLE_POLL_MS = 3000L;
     private static final long RETRY_MS = 10000L;
     private static final int ART_PX = 196;
     private static final int COVER_MAX_BYTES = 256 * 1024;
@@ -320,6 +320,7 @@ final class MediaSource {
     private String mLastIncallDiag = "";
     private String mLastFactoryDiag = "";
     private String mLastMediaDiagKey = "";
+    private String mLastPublishedIdleKey = "";
     private String mLastPath;
     private String mPathTitle = "";
     private String mPathArtist = "";
@@ -500,6 +501,32 @@ final class MediaSource {
 
     // ------------------------------------------------------------------ actions
 
+    /** Pauses the currently active OEM media channel if it is playing (before starting a third-party app). */
+    void pauseIfPlaying() {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                Snapshot s = mLast;
+                if (s == null || !s.playing) {
+                    return;
+                }
+                int origin = s.origin;
+                if (origin == ORIGIN_WT_MUSIC && mWtExpansion != null) {
+                    callWtBool(TX_WT_PAUSE);
+                } else if (origin == ORIGIN_BT && mBtBinder != null) {
+                    callBtBool(TX_BT_PAUSE);
+                } else if (origin == ORIGIN_RADIO && mRadioBinder != null) {
+                    callRadioPause(true);
+                } else if (origin == ORIGIN_INCALL && mIncall != null) {
+                    callIncallVoid(TX_INCALL_PLAY_OR_PAUSE);
+                } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
+                    callVoid(TX_PAUSE);
+                }
+                repollSoon();
+            }
+        });
+    }
+
     void playPause() {
         post(new Runnable() {
             @Override
@@ -517,8 +544,6 @@ final class MediaSource {
                     callIncallVoid(TX_INCALL_PLAY_OR_PAUSE);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callVoid(playing ? TX_PAUSE : TX_PLAY);
-                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
-                    SessionApi.playPause(mContext, playing);
                 } else if (origin == ORIGIN_BROADCAST) {
                     // Never hijack real playback into Settings.System demo playlist.
                     dispatchFallbackPlayPause(playing);
@@ -555,8 +580,6 @@ final class MediaSource {
                     callIncallVoid(forward ? TX_INCALL_NEXT : TX_INCALL_PREV);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callVoid(forward ? TX_NEXT : TX_PREV);
-                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
-                    SessionApi.skip(mContext, forward);
                 } else if (origin == ORIGIN_BROADCAST || hasAnyRealChannel()) {
                     dispatchFallbackSkip(forward);
                 } else {
@@ -594,8 +617,6 @@ final class MediaSource {
                     Diag.data(mContext, "MEDIA.incall", "seek ignored ms=" + ms);
                 } else if (origin == ORIGIN_FACTORY && mPlayback != null) {
                     callSeek(ms);
-                } else if (origin == ORIGIN_SESSION && com.android.systemui.PlatformSdk.get() >= 21) {
-                    SessionApi.seek(mContext, ms);
                 } else if (origin == ORIGIN_SIM && !hasAnyRealChannel()) {
                     Settings.System.putString(mContext.getContentResolver(), KEY_SIM_POS,
                             String.valueOf(Math.max(0, ms)));
@@ -696,7 +717,7 @@ final class MediaSource {
         Snapshot incall = readIncall();
         Snapshot factory = mPlayback != null && mPlayback.isBinderAlive() ? readFactory() : null;
         Snapshot bcast = readBroadcast();
-        Snapshot session = com.android.systemui.PlatformSdk.get() >= 21 ? SessionApi.read(mContext) : null;
+        Snapshot session = null;
 
         // 3. Arbitrate using coagent.source first, then playing state, then track availability.
         Snapshot chosen = selectSnapshot(mCurrentSource, wt, bt, radio, incall, factory, bcast, session);
@@ -720,9 +741,10 @@ final class MediaSource {
 
         mLast = chosen;
         publish(chosen);
-        boolean polled = hasAnyRealChannel() || com.android.systemui.PlatformSdk.get() >= 21;
+        boolean polled = hasAnyRealChannel();
         if (mRunning && !mPaused) {
-            worker.postDelayed(mTick, polled ? POLL_MS : RETRY_MS);
+            long delay = !polled ? RETRY_MS : (chosen.playing ? POLL_MS : IDLE_POLL_MS);
+            worker.postDelayed(mTick, delay);
         }
     }
 
@@ -890,10 +912,17 @@ final class MediaSource {
                     post(new Runnable() {
                         @Override
                         public void run() {
+                            if (mWtExpansion != null && mWtDeath != null) {
+                                try {
+                                    mWtExpansion.unlinkToDeath(mWtDeath, 0);
+                                } catch (Throwable ignored) {
+                                }
+                            }
                             mWtExpansion = null;
+                            mWtDeath = null;
                             mWtCallbacksRegistered = false;
-                            mWtBound = false;
-                            mNextWtBindAt = SystemClock.elapsedRealtime() + 3000L;
+                            // Keep mWtBound=true so Android's BIND_AUTO_CREATE reconnects cleanly
+                            // without double-binding a second ServiceConnection.
                             diagWt("disconnected");
                             refreshLocked();
                         }
@@ -932,6 +961,13 @@ final class MediaSource {
         if (expansion == null || !expansion.isBinderAlive()) {
             diagWt("play_expansion null");
             return;
+        }
+        if (mWtExpansion != null && mWtDeath != null) {
+            try {
+                mWtExpansion.unlinkToDeath(mWtDeath, 0);
+            } catch (Throwable ignored) {
+            }
+            mWtDeath = null;
         }
         mWtExpansion = expansion;
         try {
@@ -2527,6 +2563,12 @@ final class MediaSource {
                     + " pos=" + snapshot.positionMs + "/" + snapshot.durationMs
                     + " art=" + (snapshot.art != null));
         }
+        // When idle/paused and nothing semantically changed, skip redundant main-thread UI posts.
+        String idleKey = diagKey + "|" + snapshot.positionMs;
+        if (!snapshot.playing && idleKey.equals(mLastPublishedIdleKey)) {
+            return;
+        }
+        mLastPublishedIdleKey = snapshot.playing ? "" : idleKey;
         mMain.post(new Runnable() {
             @Override
             public void run() {
@@ -2560,108 +2602,4 @@ final class MediaSource {
     }
 
     // ------------------------------------------------------------------ API 21+ fallback
-
-    /** Loaded only when {@link com.android.systemui.PlatformSdk} is at least 21. */
-    @TargetApi(21)
-    private static final class SessionApi {
-
-        private static android.media.session.MediaController active(Context context) {
-            try {
-                android.media.session.MediaSessionManager msm =
-                        (android.media.session.MediaSessionManager) context.getSystemService(
-                                Context.MEDIA_SESSION_SERVICE);
-                if (msm == null) {
-                    return null;
-                }
-                List<android.media.session.MediaController> list = msm.getActiveSessions(null);
-                if (list == null || list.isEmpty()) {
-                    return null;
-                }
-                for (android.media.session.MediaController c : list) {
-                    android.media.session.PlaybackState st = c.getPlaybackState();
-                    if (st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING) {
-                        return c;
-                    }
-                }
-                return list.get(0);
-            } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        static Snapshot read(Context context) {
-            try {
-                android.media.session.MediaController c = active(context);
-                if (c == null) {
-                    return null;
-                }
-                Snapshot s = new Snapshot();
-                s.origin = ORIGIN_SESSION;
-                android.media.MediaMetadata md = c.getMetadata();
-                if (md != null) {
-                    s.title = nonNull(md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE));
-                    s.artist = nonNull(md.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST));
-                    s.durationMs = Math.max(0,
-                            md.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
-                    s.art = md.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
-                }
-                android.media.session.PlaybackState st = c.getPlaybackState();
-                long now = SystemClock.elapsedRealtime();
-                if (st != null) {
-                    s.playing = st.getState() == android.media.session.PlaybackState.STATE_PLAYING;
-                    long pos = st.getPosition();
-                    long updated = st.getLastPositionUpdateTime();
-                    if (s.playing && updated > 0) {
-                        pos += (long) ((now - updated) * st.getPlaybackSpeed());
-                    }
-                    s.positionMs = Math.max(0, pos);
-                }
-                s.sampledAt = now;
-                return s;
-            } catch (Throwable t) {
-                return null;
-            }
-        }
-
-        static void playPause(Context context, boolean playing) {
-            try {
-                android.media.session.MediaController c = active(context);
-                if (c != null) {
-                    if (playing) {
-                        c.getTransportControls().pause();
-                    } else {
-                        c.getTransportControls().play();
-                    }
-                }
-            } catch (Throwable ignored) {
-                // no-op
-            }
-        }
-
-        static void skip(Context context, boolean forward) {
-            try {
-                android.media.session.MediaController c = active(context);
-                if (c != null) {
-                    if (forward) {
-                        c.getTransportControls().skipToNext();
-                    } else {
-                        c.getTransportControls().skipToPrevious();
-                    }
-                }
-            } catch (Throwable ignored) {
-                // no-op
-            }
-        }
-
-        static void seek(Context context, long ms) {
-            try {
-                android.media.session.MediaController c = active(context);
-                if (c != null) {
-                    c.getTransportControls().seekTo(ms);
-                }
-            } catch (Throwable ignored) {
-                // no-op
-            }
-        }
-    }
 }

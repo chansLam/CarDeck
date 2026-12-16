@@ -85,20 +85,18 @@ class SmoothVideoHostLifecycleTest {
         controllerConstruction.close()
     }
 
-    // (1) The maintainer's sequence: Smooth video turned on, the reconnect stopped at a prerequisite, so
-    // the old host still runs a session whose sink does not pace. A new host built with smooth video must
-    // stop that session, not adopt it, and then start its own.
-    @Test fun aNewSmoothHostStopsANonPacingBackgroundSessionOnceAndThenStartsItsOwn() {
+    // A KitKat host must replace a pacing session restored from an older configuration.
+    @Test fun kitkatHostStopsAPacingBackgroundSessionOnceAndThenStartsItsOwn() {
         AirPlayPersistence.saveSmoothVideo(activity, true)
-        setField("smoothVideo", true)
+        setField("smoothVideo", false)
         allowStartup()
         val oldController = mock(CarPlayController::class.java)
-        val oldSink = sink(pacingDelayMillis = 0)
+        val oldSink = sink(pacingDelayMillis = 90)
         val stop = DeferredStop()
         CarPlayBackgroundSession.store(oldController, oldSink, 1920, 990, Any(), display, stop::invoke)
 
         assertEquals(false, invoke("adoptBackgroundSession"))
-        assertNull("A non-pacing sink must not be adopted by a smooth video view", getField("sink"))
+        assertNull("A KitKat view must not adopt a pacing sink", getField("sink"))
         assertNull(getField("controller"))
         assertEquals(1, stop.calls)
 
@@ -117,7 +115,7 @@ class SmoothVideoHostLifecycleTest {
         val started = getField("sink") as? AndroidMediaSink
         assertNotNull("Once the old session stops, this host starts its own", started)
         assertNotSame(oldSink, started)
-        assertTrue("The new session paces, matching this host's view", started!!.videoPacingEnabled)
+        assertFalse("KitKat keeps direct output", started!!.videoPacingEnabled)
         assertNotNull(getField("controller"))
         assertNotSame(oldController, getField("controller"))
         assertEquals(1, stop.calls)
@@ -143,10 +141,7 @@ class SmoothVideoHostLifecycleTest {
         }
     }
 
-    // (2) The recreate branch: the host that owns the session reconnects for a changed Smooth video
-    // setting. Its restart keeps it as owner; before it recreates itself it must free the slot, or the new
-    // instance (another object) would only poll a session that no longer exists.
-    @Test fun aHostRebuildingItsVideoViewReleasesTheSessionSlotFirst() {
+    @Test fun storedSmoothVideoDoesNotLoopActivityRecreationOnKitKat() {
         setField("smoothVideo", false)
         allowStartup()
         val controller = mock(CarPlayController::class.java)
@@ -163,34 +158,14 @@ class SmoothVideoHostLifecycleTest {
 
         finishTeardown()
 
-        assertNull(getField("controller"))
-        assertFalse("The rebuilding host must not keep the session slot", CarPlayBackgroundSession.isOwner(activity))
-        // recreate() clears the slot first. No session remains for the old host to poll; the new
-        // Activity starts its own once its prerequisites are resolved.
-        assertFalse(CarPlayBackgroundSession.hasSession())
+        val restarted = getField("sink") as AndroidMediaSink
+        assertNotSame(sink, restarted)
+        assertNotSame(controller, getField("controller"))
+        assertNotNull(getField("controller"))
+        assertFalse(restarted.videoPacingEnabled)
+        assertTrue(CarPlayBackgroundSession.isOwner(activity))
         assertEquals(0, stop.calls)
-
-        // So the rebuilt host starts its own session instead of waiting for one.
-        val rebuilt = Robolectric.buildActivity(CarPlayHostActivity::class.java).get()
-        try {
-            (getField(rebuilt, "teardownExecutor") as ExecutorService).shutdownNow()
-            setField(rebuilt, "teardownExecutor", PausedExecutorService())
-            setField(rebuilt, "activeDisplaySize", size(1920, 990))
-            setField(rebuilt, "smoothVideo", true)
-            allowStartup(rebuilt)
-            invoke(rebuilt, "maybeStartCarPlay")
-            val started = getField(rebuilt, "sink") as? AndroidMediaSink
-            assertNotNull(started)
-            assertTrue(started!!.videoPacingEnabled)
-            assertTrue(CarPlayBackgroundSession.isOwner(rebuilt))
-        } finally {
-            (getField(rebuilt, "shuttingDown") as AtomicBoolean).set(true)
-            (getField(rebuilt, "mainHandler") as Handler).removeCallbacksAndMessages(null)
-            (getField(rebuilt, "controller") as? CarPlayController)?.let { CarPlayMediaKeys.detach(it) }
-            (getField(rebuilt, "sink") as? AndroidMediaSink)?.close()
-            (getField(rebuilt, "teardownExecutor") as ExecutorService).shutdownNow()
-            (getField(rebuilt, "airPlayCommandExecutor") as ExecutorService).shutdownNow()
-        }
+        assertEquals(1, controllerConstruction.constructed().size)
     }
 
     // (3) A shutdown while a restart's teardown is still closing must not drop the restart's sink: until

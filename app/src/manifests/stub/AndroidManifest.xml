@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Placeholder main manifest. The real application manifest is assembled at execution time by the
+  per-variant generate<Variant>CardeckManifest task (base + oemhome/systemui/tv fragments) and
+  added through variant.sources.manifests.addGeneratedManifestFile, so nothing is written during
+  Gradle configuration (keeps the configuration cache valid after `clean`).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

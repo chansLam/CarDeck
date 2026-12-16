@@ -760,6 +760,9 @@ public final class WallpaperView extends View {
                                 } catch (Throwable ignored) {
                                 }
                             }
+                            if (getWidth() > 0 && getHeight() > 0 && mPalette != null) {
+                                invalidate();
+                            }
                             return;
                         }
                         if (result == null || result.isRecycled()) {
@@ -1207,7 +1210,7 @@ public final class WallpaperView extends View {
                 } catch (Throwable ignored) {
                 }
             }
-            // In async production mode, WarmCache.persistWallpaperAsync() may still be copying
+            // In async production mode, WarmCache.persistWallpaperAsync() may still be encoding
             // this bitmap on a background thread. Clear the reference so GC reclaims safely once
             // any in-flight worker finishes instead of racing native Skia pixels with recycle().
             mCompositeBitmap = null;

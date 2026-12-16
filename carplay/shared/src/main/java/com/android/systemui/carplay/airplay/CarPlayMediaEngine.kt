@@ -26,7 +26,7 @@ interface MediaSink {
     fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
     /** A frame with the iPhone's frame time and its arrival time (System.nanoTime); see [ScreenStream.Listener]. */
     fun onVideoFrame(type: Int, naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long, byteCount: Int = naluBytes.size) =
-        onVideoFrame(type, naluBytes)
+        onVideoFrame(type, VideoFrameBuffers.forLegacyCallback(naluBytes, byteCount))
     /** A frame could not be delivered (e.g. decrypt failure); break reference chain and request a keyframe. */
     fun onVideoFrameDropped(type: Int) {}
     fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) {}

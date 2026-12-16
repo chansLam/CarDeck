@@ -36,7 +36,7 @@ public final class HomeRole {
 
     /** Keeps resume-time re-claims from writing to PackageManager on every single resume. */
     private static final long RECLAIM_INTERVAL_MS = 5000L;
-    private static long sLastReclaimMs;
+    private static long sLastReclaimMs = -RECLAIM_INTERVAL_MS;
 
     private static final String PREFS = "home_role";
     private static final String KEY_DISABLED = "disabled_components";
@@ -174,29 +174,16 @@ public final class HomeRole {
         }
     }
 
-    /**
-     * Cheap resume-time guard: only touches PackageManager when the HOME probe no longer resolves
-     * here (for example after the factory launcher rewrote the preference) and at most once every
-     * few seconds.
-     */
+    /** Coalesce HOME probes before dispatch. PackageManager may still be busy during boot. */
     public static void ensureClaimed(Context context) {
-        if (context == null) {
-            return;
+        if (context == null) return;
+        synchronized (HomeRole.class) {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - sLastReclaimMs < RECLAIM_INTERVAL_MS) return;
+            sLastReclaimMs = now;
         }
-        long now = android.os.SystemClock.uptimeMillis();
-        if (now - sLastReclaimMs < RECLAIM_INTERVAL_MS) {
-            return;
-        }
-        sLastReclaimMs = now;
-        try {
-            ComponentName current = resolveHome(context.getPackageManager());
-            if (current != null && context.getPackageName().equals(current.getPackageName())) {
-                return;
-            }
-        } catch (Throwable ignored) {
-            // fall through to the full claim
-        }
-        claim(context);
+        final Context app = context.getApplicationContext();
+        com.android.systemui.perf.CarDeckBgPool.execute(() -> claim(app));
     }
 
     /** No-op when this package is already the resolved HOME. */

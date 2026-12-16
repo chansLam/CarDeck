@@ -152,7 +152,7 @@ class CarPlayController(
     private val appContext = context.applicationContext
     private val diagnosticAttempt = diagnosticAttempts.incrementAndGet()
     private val diagnosticRun = AtomicInteger()
-    private val bluetoothAdapter = BluetoothCompat.getAdapter(appContext)
+    private val bluetoothAdapter get() = BluetoothCompat.getAdapter(appContext)
     private val executor: ExecutorService = Executors.newSingleThreadExecutor(
         ThreadFactory { Thread(it, "diplay-carplay-main").apply { isDaemon = true } },
     )
@@ -2036,7 +2036,7 @@ class CarPlayController(
         bootstrapIdentification: Iap2IdentificationConfig,
         watchdog: FirstTcpWatchdog,
     ) {
-        if (device != null) {
+        if (device != null && BluetoothCompat.canConnect(appContext)) {
             if (
                 WirelessIap2LinkRunner.runBluetoothRfcommBootstrap(
                     generation = generation,

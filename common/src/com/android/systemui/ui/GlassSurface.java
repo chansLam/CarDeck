@@ -163,19 +163,11 @@ public class GlassSurface extends Drawable {
     private int mDrawableAlpha = 255;
 
     private final Paint mBackdropPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint mFrostVeilPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mBasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mOuterShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mSheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mDomePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mBouncePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mNoisePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mInnerRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mSpecularRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mBottomEdgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /** Pre-allocated paints for > 6 cards GPU degradation mode (zero per-frame allocations). */
     private final Paint mDegradedFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mDegradedBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -247,12 +239,7 @@ public class GlassSurface extends Drawable {
     private int mChipFillColor = 0x24FFFFFF;
     private int mSheenTopColor = 0x59FFFFFF;
     private int mRefractAccent = 0xFF60A5FA;
-    private final Paint mInnerGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    /** Accent halo hugging the inner edge of lit elements (3 nested strokes, no blur). */
-    private final Paint mInnerHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF mInnerHaloRect = new RectF();
     private final Paint mInnerHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint mTopHairlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /** Specular rim sweep: horizontal gradient along the top edge, peaks at 45%-70%, dies at corners. */
     private final Paint mRimSweepPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] mRimSweepColorsBuf = new int[7];
@@ -264,7 +251,7 @@ public class GlassSurface extends Drawable {
     private final int[] mBottomRimSweepColorsBuf = new int[5];
     private final RectF mRimClipRect = new RectF();
     private final RectF mInnerHighlightRect = new RectF();
-    private final RectF mGlowRect = new RectF();
+    private float mGlowClipTop;
     private final int[] mFillColorsBuf = new int[3];
     private final int[] mStrokeColorsBuf = new int[3];
     private final int[] mGlowColorsBuf = new int[3];
@@ -304,35 +291,18 @@ public class GlassSurface extends Drawable {
         }
 
         mBackdropPaint.setStyle(Paint.Style.FILL);
-        mFrostVeilPaint.setStyle(Paint.Style.FILL);
         mBasePaint.setStyle(Paint.Style.FILL);
-        mOuterShadowPaint.setStyle(Paint.Style.STROKE);
-        mOuterShadowPaint.setStrokeWidth(0.6f);
         mFillPaint.setStyle(Paint.Style.FILL);
         mSheenPaint.setStyle(Paint.Style.FILL);
-        mDomePaint.setStyle(Paint.Style.FILL);
-        mBouncePaint.setStyle(Paint.Style.FILL);
         mNoisePaint.setStyle(Paint.Style.FILL);
-        mInnerRimPaint.setStyle(Paint.Style.STROKE);
-        mInnerRimPaint.setStrokeWidth(1.0f);
-        mSpecularRimPaint.setStyle(Paint.Style.STROKE);
-        mSpecularRimPaint.setStrokeWidth(0.7f);
         mStrokePaint.setStyle(Paint.Style.STROKE);
         mStrokePaint.setStrokeWidth(VISUAL_STROKE_WIDTH_PX);
-        mHighlightPaint.setStyle(Paint.Style.STROKE);
-        mHighlightPaint.setStrokeWidth(1.0f);
-        mBottomEdgePaint.setStyle(Paint.Style.STROKE);
-        mBottomEdgePaint.setStrokeWidth(STROKE_WIDTH_PX);
         mDegradedFillPaint.setStyle(Paint.Style.FILL);
         mDegradedBorderPaint.setStyle(Paint.Style.STROKE);
         mDegradedBorderPaint.setStrokeWidth(VISUAL_STROKE_WIDTH_PX);
-        mInnerGlowPaint.setStyle(Paint.Style.FILL);
-        mInnerHaloPaint.setStyle(Paint.Style.STROKE);
         mSemiGlowPaint.setStyle(Paint.Style.FILL);
         mInnerHighlightPaint.setStyle(Paint.Style.STROKE);
         mInnerHighlightPaint.setStrokeWidth(1.0f);
-        mTopHairlinePaint.setStyle(Paint.Style.STROKE);
-        mTopHairlinePaint.setStrokeWidth(1.0f);
         mRimSweepPaint.setStyle(Paint.Style.STROKE);
         mRimSweepPaint.setStrokeWidth(VISUAL_STROKE_WIDTH_PX);
         mBottomRimSweepPaint.setStyle(Paint.Style.STROKE);
@@ -818,7 +788,7 @@ public class GlassSurface extends Drawable {
 
     /** Exposed for unit tests to inspect the internal active radial glow shader. */
     public Shader getInnerGlowShaderForTest() {
-        return mInnerGlowPaint.getShader();
+        return null;
     }
 
     /** Exposed for unit tests to inspect the bottom half-disc glow shader. */
@@ -880,12 +850,12 @@ public class GlassSurface extends Drawable {
 
     /** Exposed for unit tests to inspect the convex dome shader (null for horizontally-uniform inset pills). */
     public Shader getDomeShaderForTest() {
-        return mDomePaint.getShader();
+        return null;
     }
 
     /** Exposed for unit tests to inspect the counter-refraction bounce shader. */
     public Shader getBounceShaderForTest() {
-        return mBouncePaint.getShader();
+        return null;
     }
 
     /** Exposed for unit tests to verify lazy noise bitmap allocation. */
@@ -901,27 +871,10 @@ public class GlassSurface extends Drawable {
 
     private void syncPaintColors() {
         mBackdropPaint.setAlpha(mDrawableAlpha);
-        int frostAlpha;
-        if (mBaseKind == BASE_KIND_CARD) {
-            frostAlpha = mNight ? 0x16 : 0x1E;
-        } else if (mBaseKind == BASE_KIND_STATUS_PILL || mBaseKind == BASE_KIND_BUTTON) {
-            frostAlpha = mNight ? 0x10 : 0x26;
-        } else if (mBaseKind == BASE_KIND_OVERLAY || mBaseKind == BASE_KIND_SHADE) {
-            frostAlpha = mNight ? 0x12 : 0x28;
-        } else {
-            frostAlpha = mNight ? 0x0C : 0x1C;
-        }
-        mFrostVeilPaint.setColor(Color.argb(scaleByte(frostAlpha, mDrawableAlpha), 255, 255, 255));
 
         int baseAlpha = scaleByte(Math.round(mBaseAlpha * 255f), mDrawableAlpha);
         mBasePaint.setColor(Color.argb(baseAlpha,
                 Color.red(mBaseColor), Color.green(mBaseColor), Color.blue(mBaseColor)));
-
-        int outerShadowAlpha = scaleByte(mNight ? 0x38 : 0x1A, mDrawableAlpha);
-        if (mBaseKind == BASE_KIND_INSET) {
-            outerShadowAlpha = Math.round(outerShadowAlpha * 0.45f);
-        }
-        mOuterShadowPaint.setColor(Color.argb(outerShadowAlpha, 0, 0, 0));
 
         int fillAlpha = scaleByte(Math.round(mAlphaScale * 255f), mDrawableAlpha);
         mFillPaint.setColor(Color.argb(fillAlpha,
@@ -930,22 +883,6 @@ public class GlassSurface extends Drawable {
         int strokeAlpha = scaleByte(Color.alpha(mStrokeColor), mDrawableAlpha);
         mStrokePaint.setColor(Color.argb(strokeAlpha,
                 Color.red(mStrokeColor), Color.green(mStrokeColor), Color.blue(mStrokeColor)));
-
-        int highlightAlpha = scaleByte(
-                Math.round((mNight ? HIGHLIGHT_TOP_ALPHA_NIGHT : HIGHLIGHT_TOP_ALPHA_DAY) * 255f),
-                mDrawableAlpha);
-        if (mBaseKind == BASE_KIND_INSET) {
-            highlightAlpha = Math.round(highlightAlpha * 0.65f);
-        }
-        mHighlightPaint.setColor(Color.argb(highlightAlpha, 255, 255, 255));
-
-        int bottomEdgeAlpha = scaleByte(
-                Math.round((mNight ? EDGE_BOTTOM_ALPHA_NIGHT : EDGE_BOTTOM_ALPHA_DAY) * 255f),
-                mDrawableAlpha);
-        if (mBaseKind == BASE_KIND_INSET) {
-            bottomEdgeAlpha = Math.round(bottomEdgeAlpha * 0.70f);
-        }
-        mBottomEdgePaint.setColor(Color.argb(bottomEdgeAlpha, 0, 0, 0));
 
         mNoisePaint.setAlpha(scaleByte(Math.round(mNoiseAlpha * 255f), mDrawableAlpha));
 
@@ -959,10 +896,6 @@ public class GlassSurface extends Drawable {
                 (mBaseKind == BASE_KIND_BUTTON && mButtonAccentTinted && !mActiveTile) ? 0x8C : 0x59,
                 mDrawableAlpha);
         mInnerHighlightPaint.setColor(Color.argb(innerHighlightAlpha, 255, 255, 255));
-        int topHairlineRgb = rimLightRgb();
-        int topHairlineAlpha = scaleByte(mNight ? 0x1E : 0x2A, mDrawableAlpha);
-        mTopHairlinePaint.setColor(Color.argb(topHairlineAlpha,
-                Color.red(topHairlineRgb), Color.green(topHairlineRgb), Color.blue(topHairlineRgb)));
     }
 
     @Override
@@ -1062,17 +995,7 @@ public class GlassSurface extends Drawable {
                 mFillDirty = false;
             }
             drawRounded(canvas, mBoundsRect, radius, mFillPaint);
-
-            // Clear unused optical shaders for test/state cleanliness (zero shadows, zero white wash).
-            if (mOpticsDirty) {
-                mDomePaint.setShader(null);
-                mBouncePaint.setShader(null);
-                mInnerRimPaint.setShader(null);
-                mSpecularRimPaint.setShader(null);
-                mLastOpticsW = w;
-                mLastOpticsH = h;
-                mOpticsDirty = false;
-            }
+            mOpticsDirty = false;
         }
 
         // 1b. Semicircular glow sunk into the bottom edge centre — the light source behind the
@@ -1086,12 +1009,25 @@ public class GlassSurface extends Drawable {
                 mLastSemiH = h;
                 mSemiDirty = false;
             }
-            drawRounded(canvas, mBoundsRect, radius, mSemiGlowPaint);
+            // Limit fill on large panels. A color filter can make transparent pixels visible.
+            if (mGlowClipTop - bounds.top >= 32f && w >= 128f
+                    && mSemiGlowPaint.getColorFilter() == null) {
+                int save = canvas.save();
+                try {
+                    if (canvas.clipRect(bounds.left, mGlowClipTop, bounds.right, bounds.bottom)) {
+                        drawRounded(canvas, mBoundsRect, radius, mSemiGlowPaint);
+                    }
+                } finally {
+                    canvas.restoreToCount(save);
+                }
+            } else {
+                drawRounded(canvas, mBoundsRect, radius, mSemiGlowPaint);
+            }
         }
 
         // 2. Silky micro-frost grain overlay (shared 64x64 procedural BitmapShader, lazy init)
-        BitmapShader noiseShader = ensureNoiseShader();
-        if (noiseShader != null && mBaseKind != BASE_KIND_SCRIM) {
+        BitmapShader noiseShader = mBaseKind == BASE_KIND_SCRIM ? null : ensureNoiseShader();
+        if (noiseShader != null) {
             if (!mNoiseBound || mNoisePaint.getShader() != noiseShader) {
                 mNoisePaint.setShader(noiseShader);
                 mNoiseBound = true;
@@ -1410,67 +1346,6 @@ public class GlassSurface extends Drawable {
     }
 
     /**
-     * Accent halo inside the rim: three edge-flush round-rect strokes of decreasing width and
-     * increasing alpha, so the light bleeds a few pixels inward from the border. All strokes live
-     * inside the bounds, no blur filter, no allocation.
-     */
-    private void drawInnerHalo(Canvas canvas, float radius, float w, float h) {
-        int acc = (mButtonAccentTinted && mButtonBrightColor != 0) ? mButtonBrightColor
-                : (mAccentBrightColor != 0 ? mAccentBrightColor : mAccentColor);
-        if (acc == 0) return;
-        float band = Math.min(20f, Math.min(w, h) * 0.13f);
-        if (band < 2f) return;
-        // Stacked edge-flush rings: accent light bleeds ~20 px inward from the border, strongest
-        // right behind the rim (active tiles / primary buttons read as lit, not flat).
-        final int[] alphas = {0x2C, 0x26, 0x20, 0x1A, 0x15, 0x10, 0x0C, 0x08};
-        float step = band / alphas.length;
-        for (int i = 0; i < alphas.length; i++) {
-            drawHaloRing(canvas, radius, step + 1.2f, alphas[i], acc, i * step);
-        }
-    }
-
-    /**
-     * Neutral rim bloom for every glass surface: the rim light bleeds a few pixels inward so the
-     * card reads as lit glass instead of a flat rectangle with a hairline. Tinted by the theme rim
-     * colour, strictly inside bounds, no blur.
-     */
-    private void drawInnerRimBloom(Canvas canvas, float radius, float w, float h) {
-        int rgb = rimLightRgb();
-        float band = Math.min(18f, Math.min(w, h) * 0.10f);
-        if (band < 3f) return;
-        float k = mNight ? 1.0f : 0.92f;
-        // Eight edge-flush rings of ~2 px each approximating a linear falloff from the rim inward,
-        // so the border bleeds ~18 px of light, brightest right behind the 2 px stroke.
-        final int[] alphas = {0x1E, 0x1A, 0x16, 0x12, 0x0F, 0x0C, 0x09, 0x06};
-        float step = band / alphas.length;
-        for (int i = 0; i < alphas.length; i++) {
-            int a = (int) (alphas[i] * k);
-            float inset = i * step;
-            drawHaloRing(canvas, radius, step + 1.2f, a, rgb, inset);
-        }
-    }
-
-    private void drawHaloRing(Canvas canvas, float radius, float strokeW, int alpha, int rgb) {
-        drawHaloRing(canvas, radius, strokeW, alpha, rgb, 0f);
-    }
-
-    private void drawHaloRing(Canvas canvas, float radius, float strokeW, int alpha, int rgb,
-                              float extraInset) {
-        float inset = strokeW * 0.5f + 1.0f + extraInset;
-        mInnerHaloRect.set(mBoundsRect.left + inset, mBoundsRect.top + inset,
-                mBoundsRect.right - inset, mBoundsRect.bottom - inset);
-        mInnerHaloPaint.setStrokeWidth(strokeW);
-        mInnerHaloPaint.setColor(Color.argb(scaleByte(alpha, mDrawableAlpha),
-                Color.red(rgb), Color.green(rgb), Color.blue(rgb)));
-        float rr = Math.max(0f, radius - inset);
-        if (rr > 0f) {
-            canvas.drawRoundRect(mInnerHaloRect, rr, rr, mInnerHaloPaint);
-        } else {
-            canvas.drawRect(mInnerHaloRect, mInnerHaloPaint);
-        }
-    }
-
-    /**
      * Half-disc glow anchored on the middle of the bottom edge. Lit elements get an accent half
      * disc (31% at the border, gone by two thirds height); plain glass gets a weak rim-coloured one
      * (8%) so every card reads as a sheet of glass lit from below, matching the component library.
@@ -1503,40 +1378,12 @@ public class GlassSurface extends Drawable {
         RadialGradient grad = new RadialGradient(cx, cy, rx, mSemiGlowColorsBuf,
                 SEMI_GLOW_STOPS, Shader.TileMode.CLAMP);
         mSemiGlowMatrix.reset();
-        mSemiGlowMatrix.setScale(1f, Math.max(0.3f, Math.min(1f, ry / rx)), cx, cy);
+        float scaleY = Math.max(0.3f, Math.min(1f, ry / rx));
+        mSemiGlowMatrix.setScale(1f, scaleY, cx, cy);
+        // CLAMP repeats the transparent final stop above the ellipse. Keep a rounding guard.
+        mGlowClipTop = (float) Math.floor(cy - rx * scaleY) - 2f;
         grad.setLocalMatrix(mSemiGlowMatrix);
         mSemiGlowPaint.setShader(grad);
-    }
-
-    private void buildGlowShader(float w, float h) {
-        int acc = mButtonAccentTinted && mButtonBrightColor != 0 ? mButtonBrightColor
-                : (mAccentBrightColor != 0 ? mAccentBrightColor : mAccentColor);
-        if (acc == 0) acc = 0xFF76A4CA;
-        int r = Color.red(acc);
-        int g = Color.green(acc);
-        int b = Color.blue(acc);
-        float cx = mBoundsRect.centerX();
-        float cy = mBoundsRect.centerY();
-        float radius = Math.max(8f, Math.max(w, h) * 0.52f);
-        // Active internal radial glow, strictly clipped inside bounds, zero setShadowLayer.
-        // 25%-30% at the edge decaying to a trace in the middle: visible bloom, not a flat wash.
-        int edgeA = scaleByte(mActiveTile ? 0x3C : 0x32, mDrawableAlpha);
-        int midA = scaleByte(mActiveTile ? 0x1B : 0x16, mDrawableAlpha);
-        mGlowColorsBuf[0] = Color.argb(0, r, g, b);
-        mGlowColorsBuf[1] = Color.argb(midA, r, g, b);
-        mGlowColorsBuf[2] = Color.argb(edgeA, r, g, b);
-        RadialGradient grad = new RadialGradient(
-                cx, cy, radius, mGlowColorsBuf, GLOW_RADIAL_STOPS, Shader.TileMode.CLAMP);
-        if (w > 1f && h > 1f && Math.abs(w - h) > 2f) {
-            mGlowMatrix.reset();
-            if (w > h) {
-                mGlowMatrix.setScale(1f, Math.max(0.25f, h / w), cx, cy);
-            } else {
-                mGlowMatrix.setScale(Math.max(0.25f, w / h), 1f, cx, cy);
-            }
-            grad.setLocalMatrix(mGlowMatrix);
-        }
-        mInnerGlowPaint.setShader(grad);
     }
 
     private void buildSheenShader() {
@@ -1556,107 +1403,6 @@ public class GlassSurface extends Drawable {
         mSheenPaint.setShader(new LinearGradient(
                 0f, startY, 0f, endY,
                 topColor, 0x00FFFFFF, Shader.TileMode.CLAMP));
-    }
-
-    private void buildOpticalShaders(float w, float h) {
-        if (w <= 1f || h <= 1f) {
-            mDomePaint.setShader(null);
-            mBouncePaint.setShader(null);
-            mInnerRimPaint.setShader(null);
-            mSpecularRimPaint.setShader(null);
-            return;
-        }
-
-        // A. Convex Liquid Dome specular highlight pool (top-left glass curvature).
-        // Skip asymmetric horizontal dome/bounce on inset pills so wide strips keep uniform color.
-        if (mBaseKind == BASE_KIND_INSET) {
-            mDomePaint.setShader(null);
-            mBouncePaint.setShader(null);
-        } else {
-            float domeCx = mBoundsRect.left + w * 0.22f;
-            float domeCy = mBoundsRect.top + h * 0.10f;
-            float domeR = Math.max(16f, Math.max(w * 0.62f, h * 0.65f));
-            float domePeak;
-            if (mBaseKind == BASE_KIND_BUTTON) {
-                domePeak = mButtonAccentTinted ? 0.26f : (mNight ? 0.18f : 0.32f);
-            } else {
-                domePeak = mNight ? 0.13f : 0.26f;
-            }
-            int d0 = Color.argb(scaleByte(Math.round(domePeak * 255f), mDrawableAlpha), 255, 255, 255);
-            int d1 = Color.argb(scaleByte(Math.round(domePeak * 0.32f * 255f), mDrawableAlpha), 255, 255, 255);
-            RadialGradient dome = new RadialGradient(
-                    domeCx, domeCy, domeR,
-                    new int[]{d0, d1, 0x00FFFFFF}, DOME_STOPS, Shader.TileMode.CLAMP);
-            if (h < w * 0.85f) {
-                mDomeMatrix.reset();
-                mDomeMatrix.setScale(1f, Math.max(0.45f, h / w), domeCx, domeCy);
-                dome.setLocalMatrix(mDomeMatrix);
-            }
-            mDomePaint.setShader(dome);
-
-            // B. Opposite bottom-right subtle chromatic bounce (refracted edge glow)
-            float bounceCx = mBoundsRect.left + w * 0.86f;
-            float bounceCy = mBoundsRect.top + h * 0.90f;
-            float bounceR = Math.max(12f, Math.min(w, h) * 0.72f);
-            float bouncePeak = mNight ? 0.10f : 0.11f;
-            int acc = mRefractAccent != 0 ? mRefractAccent : 0xFF60A5FA;
-            int b0 = Color.argb(scaleByte(Math.round(bouncePeak * 255f), mDrawableAlpha),
-                    Color.red(acc), Color.green(acc), Color.blue(acc));
-            int b1 = Color.argb(scaleByte(Math.round(bouncePeak * 0.30f * 255f), mDrawableAlpha),
-                    Color.red(acc), Color.green(acc), Color.blue(acc));
-            mBouncePaint.setShader(new RadialGradient(
-                    bounceCx, bounceCy, bounceR,
-                    new int[]{b0, b1, Color.argb(0, Color.red(acc), Color.green(acc), Color.blue(acc))},
-                    BOUNCE_STOPS, Shader.TileMode.CLAMP));
-        }
-
-        // C. Inner refractive glass thickness band (delicate inner hairline)
-        float innerTopA;
-        float innerBotA;
-        if (mBaseKind == BASE_KIND_BUTTON) {
-            innerTopA = mNight ? 0.20f : 0.34f;
-            innerBotA = mNight ? 0.08f : 0.14f;
-        } else if (mBaseKind == BASE_KIND_INSET) {
-            innerTopA = mNight ? 0.10f : 0.20f;
-            innerBotA = mNight ? 0.04f : 0.08f;
-        } else {
-            innerTopA = mNight ? 0.14f : 0.28f;
-            innerBotA = mNight ? 0.06f : 0.11f;
-        }
-        int ir0 = Color.argb(scaleByte(Math.round(innerTopA * 255f), mDrawableAlpha), 255, 255, 255);
-        int ir2 = Color.argb(scaleByte(Math.round(innerBotA * 255f), mDrawableAlpha), 255, 255, 255);
-        mInnerRimPaint.setShader(new LinearGradient(
-                mInnerRimRect.left, mInnerRimRect.top, mInnerRimRect.right, mInnerRimRect.bottom,
-                new int[]{ir0, 0x00FFFFFF, ir2}, INNER_RIM_STOPS, Shader.TileMode.CLAMP));
-
-        // D. Outer crisp Liquid Glass Specular Meniscus Rim (wraps full rounded perimeter)
-        float rimTL;
-        float rimMid1;
-        float rimMid2;
-        float rimBR;
-        if (mBaseKind == BASE_KIND_BUTTON || mBaseKind == BASE_KIND_STATUS_PILL) {
-            rimTL = mNight ? 0.56f : 0.72f;
-            rimMid1 = mNight ? 0.12f : 0.24f;
-            rimMid2 = mNight ? 0.06f : 0.14f;
-            rimBR = mNight ? 0.30f : 0.46f;
-        } else if (mBaseKind == BASE_KIND_INSET) {
-            rimTL = mNight ? 0.28f : 0.46f;
-            rimMid1 = mNight ? 0.07f : 0.15f;
-            rimMid2 = mNight ? 0.04f : 0.08f;
-            rimBR = mNight ? 0.15f : 0.26f;
-        } else {
-            rimTL = mNight ? 0.48f : 0.68f;
-            rimMid1 = mNight ? 0.10f : 0.22f;
-            rimMid2 = mNight ? 0.05f : 0.12f;
-            rimBR = mNight ? 0.24f : 0.40f;
-        }
-        int s0 = Color.argb(scaleByte(Math.round(rimTL * 255f), mDrawableAlpha), 255, 255, 255);
-        int s1 = Color.argb(scaleByte(Math.round(rimMid1 * 255f), mDrawableAlpha), 255, 255, 255);
-        int s2 = Color.argb(scaleByte(Math.round(rimMid2 * 255f), mDrawableAlpha), 255, 255, 255);
-        int s3 = Color.argb(scaleByte(Math.round(rimBR * 255f), mDrawableAlpha), 255, 255, 255);
-        mSpecularRimPaint.setShader(new LinearGradient(
-                mStrokeRect.left, mStrokeRect.top, mStrokeRect.right, mStrokeRect.bottom,
-                new int[]{s0, s1, s2, s3}, SPECULAR_RIM_STOPS, Shader.TileMode.CLAMP));
     }
 
     /** True for nested inner tiles/insets that carry the light dual-layer border grammar (#6). */
@@ -1926,24 +1672,13 @@ public class GlassSurface extends Drawable {
     @Override
     public void setColorFilter(ColorFilter colorFilter) {
         mBackdropPaint.setColorFilter(colorFilter);
-        mFrostVeilPaint.setColorFilter(colorFilter);
         mBasePaint.setColorFilter(colorFilter);
-        mOuterShadowPaint.setColorFilter(colorFilter);
         mFillPaint.setColorFilter(colorFilter);
         mSheenPaint.setColorFilter(colorFilter);
-        mDomePaint.setColorFilter(colorFilter);
-        mBouncePaint.setColorFilter(colorFilter);
         mNoisePaint.setColorFilter(colorFilter);
-        mInnerRimPaint.setColorFilter(colorFilter);
-        mSpecularRimPaint.setColorFilter(colorFilter);
         mStrokePaint.setColorFilter(colorFilter);
-        mHighlightPaint.setColorFilter(colorFilter);
-        mBottomEdgePaint.setColorFilter(colorFilter);
-        mInnerGlowPaint.setColorFilter(colorFilter);
-        mInnerHaloPaint.setColorFilter(colorFilter);
         mSemiGlowPaint.setColorFilter(colorFilter);
         mInnerHighlightPaint.setColorFilter(colorFilter);
-        mTopHairlinePaint.setColorFilter(colorFilter);
         mRimSweepPaint.setColorFilter(colorFilter);
         mBottomRimSweepPaint.setColorFilter(colorFilter);
         invalidateSelf();

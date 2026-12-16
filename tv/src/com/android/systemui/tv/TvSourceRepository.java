@@ -11,10 +11,7 @@ import com.android.systemui.perf.CarDeckBgPool;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -221,12 +218,15 @@ public final class TvSourceRepository {
     public static final class LoadResult {
         public final List<TvM3uParser.Channel> channels;
         public final boolean fromCache;
+        // Only a cache hit before any network attempt needs a background refresh.
+        final boolean refreshNeeded;
         public final int feedsOk;
         public final int feedsTotal;
         public final String message;
 
         LoadResult(List<TvM3uParser.Channel> channels, boolean fromCache,
-                   int feedsOk, int feedsTotal, String message) {
+                   int feedsOk, int feedsTotal, String message, boolean refreshNeeded) {
+            this.refreshNeeded = refreshNeeded;
             this.channels = channels;
             this.fromCache = fromCache;
             this.feedsOk = feedsOk;
@@ -244,8 +244,9 @@ public final class TvSourceRepository {
         Net.init(mContext);
         SourcePreset preset = findPreset(sourceId);
         List<String[]> feeds = new ArrayList<String[]>();
-        if (SOURCE_CUSTOM.equals(preset.id)) {
-            String custom = getCustomUrl();
+        // Capture the address once: it can change while a feed is being fetched.
+        String custom = SOURCE_CUSTOM.equals(preset.id) ? getCustomUrl() : null;
+        if (custom != null) {
             if (!TextUtils.isEmpty(custom)) {
                 feeds.add(new String[]{custom, ""});
             }
@@ -254,9 +255,9 @@ public final class TvSourceRepository {
         }
 
         if (!forceNetwork) {
-            List<TvM3uParser.Channel> cached = loadCached(preset.id);
+            List<TvM3uParser.Channel> cached = loadCached(preset.id, custom);
             if (!cached.isEmpty()) {
-                return new LoadResult(cached, true, 0, feeds.size(), "已从本地缓存加载");
+                return new LoadResult(cached, true, 0, feeds.size(), "已从本地缓存加载", true);
             }
         }
 
@@ -280,24 +281,24 @@ public final class TvSourceRepository {
                     }
                 }
             } else {
-                Log.w(TAG, "M3U feed failed: " + url + " -> " + r);
+                Log.w(TAG, "M3U feed failed source=" + preset.id + " status=" + r.status);
             }
         }
 
         List<TvM3uParser.Channel> result = new ArrayList<TvM3uParser.Channel>(merged.values());
         if (!result.isEmpty()) {
-            saveCache(preset.id, result);
+            saveCache(preset.id, custom, result);
             return new LoadResult(result, false, ok, feeds.size(),
-                    "已更新 " + result.size() + " 个频道");
+                    "已更新 " + result.size() + " 个频道", false);
         }
 
         // Fallback to cache, then built-in verified starter list
-        List<TvM3uParser.Channel> cached = loadCached(preset.id);
+        List<TvM3uParser.Channel> cached = loadCached(preset.id, custom);
         if (!cached.isEmpty()) {
-            return new LoadResult(cached, true, 0, feeds.size(), "网络加载失败，已使用上次缓存");
+            return new LoadResult(cached, true, 0, feeds.size(), "网络加载失败，已使用上次缓存", false);
         }
         List<TvM3uParser.Channel> fallback = builtInFallbackChannels();
-        return new LoadResult(fallback, true, 0, feeds.size(), "网络不可用，已加载内置备用频道");
+        return new LoadResult(fallback, true, 0, feeds.size(), "网络不可用，已加载内置备用频道", false);
     }
 
     /** Small verified starter list so the player is usable even on a cold offline launch. */
@@ -336,25 +337,25 @@ public final class TvSourceRepository {
 
     /** Public helper for unit tests and diagnostics to inspect cached channels immediately. */
     public List<TvM3uParser.Channel> loadCachedChannels(String sourceId) {
-        return loadCached(sourceId);
+        return loadCached(sourceId, SOURCE_CUSTOM.equals(sourceId) ? getCustomUrl() : null);
     }
 
     /** Persists a channel list into {@code <cacheDir>/tv_channels.json} synchronously (for tests/CLI). */
     public void saveCacheSync(String sourceId, List<TvM3uParser.Channel> channels) {
-        writeCacheToDisk(sourceId, channels);
+        writeCacheToDisk(sourceId, SOURCE_CUSTOM.equals(sourceId) ? getCustomUrl() : null, channels);
     }
 
-    private void saveCache(final String sourceId, final List<TvM3uParser.Channel> channels) {
+    private void saveCache(final String sourceId, final String custom, final List<TvM3uParser.Channel> channels) {
         final List<TvM3uParser.Channel> snapshot = new ArrayList<TvM3uParser.Channel>(channels);
         CACHE_WRITER.execute(new Runnable() {
             @Override
             public void run() {
-                writeCacheToDisk(sourceId, snapshot);
+                writeCacheToDisk(sourceId, custom, snapshot);
             }
         });
     }
 
-    private synchronized void writeCacheToDisk(String sourceId, List<TvM3uParser.Channel> channels) {
+    private synchronized void writeCacheToDisk(String sourceId, String custom, List<TvM3uParser.Channel> channels) {
         try {
             File file = getCacheFile();
             JSONObject root = readRootJson(file);
@@ -388,6 +389,10 @@ public final class TvSourceRepository {
             }
             JSONObject entry = new JSONObject();
             entry.put("mtime", System.currentTimeMillis());
+            if (custom != null) {
+                if (custom.isEmpty() || !custom.equals(getCustomUrl())) return;
+                entry.put("addressDigest", addressDigest(custom));
+            }
             entry.put("channels", arr);
             sourcesObj.put(sourceId, entry);
 
@@ -412,9 +417,15 @@ public final class TvSourceRepository {
         }
     }
 
-    private List<TvM3uParser.Channel> loadCached(String sourceId) {
-        List<TvM3uParser.Channel> out = loadCachedFromDisk(sourceId);
-        if (!out.isEmpty()) {
+    private static String addressDigest(String address) throws java.security.NoSuchAlgorithmException {
+        return com.android.systemui.core.util.CarDeckUtils.toHexLower(
+                java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(address.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    private List<TvM3uParser.Channel> loadCached(String sourceId, String custom) {
+        List<TvM3uParser.Channel> out = loadCachedFromDisk(sourceId, custom);
+        if (custom != null || !out.isEmpty()) {
             return out;
         }
         // Fallback migration read from legacy SharedPreferences if disk JSON not written yet
@@ -427,21 +438,17 @@ public final class TvSourceRepository {
         return out;
     }
 
-    private synchronized List<TvM3uParser.Channel> loadCachedFromDisk(String sourceId) {
+    private synchronized List<TvM3uParser.Channel> loadCachedFromDisk(String sourceId, String custom) {
         List<TvM3uParser.Channel> out = new ArrayList<TvM3uParser.Channel>();
         File file = getCacheFile();
-        if (!file.isFile() || file.length() <= 0L || file.length() > MAX_CACHE_FILE_BYTES) {
-            return out;
-        }
         try {
             JSONObject root = readRootJson(file);
-            if (root.optInt("version", 0) != CACHE_SCHEMA_VERSION) {
-                return out;
-            }
             JSONObject sourcesObj = root.optJSONObject("sources");
             if (sourcesObj == null) return out;
             JSONObject entry = sourcesObj.optJSONObject(sourceId);
             if (entry == null) return out;
+            if (custom != null && (custom.isEmpty()
+                    || !addressDigest(custom).equals(entry.optString("addressDigest")))) return out;
             JSONArray arr = entry.optJSONArray("channels");
             if (arr != null) {
                 parseChannelArray(arr, out);
@@ -462,7 +469,9 @@ public final class TvSourceRepository {
             if (data == null || data.length == 0) {
                 return new JSONObject();
             }
-            return new JSONObject(new String(data, "UTF-8"));
+            JSONObject root = new JSONObject(new String(data, "UTF-8"));
+            // A write must not relabel other sources from an incompatible schema.
+            return root.optInt("version", 0) == CACHE_SCHEMA_VERSION ? root : new JSONObject();
         } catch (Throwable ignored) {
             return new JSONObject();
         }

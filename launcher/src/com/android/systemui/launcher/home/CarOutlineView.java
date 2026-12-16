@@ -3,7 +3,6 @@ package com.android.systemui.launcher.home;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.BitmapRegionDecoder;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
@@ -22,9 +21,6 @@ import com.android.systemui.R;
 import com.android.systemui.core.perf.MainThreadAndObservers;
 import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.ui.CarDeckTheme;
-
-import java.io.IOException;
-import java.io.InputStream;
 
 /** Original reference artwork for each TPMS theme, composited over the live card. */
 public final class CarOutlineView extends View {
@@ -75,6 +71,8 @@ public final class CarOutlineView extends View {
     private final Rect mSourceRegion = new Rect();
     private final RectF mArtworkBounds = new RectF();
     private final Bitmap[] mArtworkCache = new Bitmap[CarDeckTheme.THEME_COUNT];
+    private static final int MAX_ART_ATTEMPTS = 3;
+    private final int[] mArtworkAttempts = new int[CarDeckTheme.THEME_COUNT];
     private final boolean[] mArtworkRequested = new boolean[CarDeckTheme.THEME_COUNT];
     private int mArtStroke;
     private int mAccent;
@@ -101,17 +99,17 @@ public final class CarOutlineView extends View {
             mThemeId = palette.themeId;
             switch (mThemeId) {
                 case CarDeckTheme.THEME_SPORT:
-                    mArtResource = R.drawable.tpms_car_sport_reference;
+                    mArtResource = R.drawable.tpms_car_sport;
                     mSourceRegion.set(264, 185, 549, 332);
                     setArtworkMatte(164f, 255f, 244f, 234f);
                     break;
                 case CarDeckTheme.THEME_SIMPLE:
-                    mArtResource = R.drawable.tpms_car_simple_reference;
+                    mArtResource = R.drawable.tpms_car_simple;
                     mSourceRegion.set(249, 216, 648, 351);
                     mArtworkPaint.setColorFilter(null);
                     break;
                 default:
-                    mArtResource = R.drawable.tpms_car_classic_reference;
+                    mArtResource = R.drawable.tpms_car_classic;
                     mSourceRegion.set(270, 247, 608, 386);
                     setArtworkMatte(48f, 245f, 249f, 255f);
                     break;
@@ -149,60 +147,46 @@ public final class CarOutlineView extends View {
 
     private void loadArtworkAsync() {
         final int themeId = mThemeId;
-        if (mArtworkRequested[themeId]) return;
+        if (mArtworkCache[themeId] != null || mArtworkRequested[themeId]
+                || mArtworkAttempts[themeId] >= MAX_ART_ATTEMPTS) return;
+        mArtworkAttempts[themeId]++;
         mArtworkRequested[themeId] = true;
         final int resource = mArtResource;
         final Rect sourceRegion = new Rect(mSourceRegion);
-        CarDeckBgPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    final Bitmap bitmap = decodeArtwork(resource, sourceRegion,
-                            themeId == CarDeckTheme.THEME_SIMPLE);
-                    if (bitmap == null) {
-                        return;
-                    }
-                    MainThreadAndObservers.mainHandler().post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (bitmap.isRecycled()) {
-                                return;
-                            }
-                            mArtworkCache[themeId] = bitmap;
-                            invalidate();
-                        }
-                    });
-                } catch (Throwable e) {
-                    Log.w("CarDeck.TpmsArt", "Unable to decode car artwork for theme " + themeId, e);
-                }
+        CarDeckBgPool.execute(() -> {
+            Bitmap decoded = null;
+            try {
+                decoded = decodeArtwork(resource, sourceRegion, themeId == CarDeckTheme.THEME_SIMPLE);
+            } catch (RuntimeException | OutOfMemoryError e) {
+                Log.w("CarDeck.TpmsArt", "Unable to decode car artwork for theme " + themeId, e);
             }
+            final Bitmap result = decoded;
+            MainThreadAndObservers.mainHandler().post(() -> {
+                if (result != null && !result.isRecycled()) {
+                    mArtworkCache[themeId] = result;
+                    mArtworkRequested[themeId] = false;
+                    if (mThemeId == themeId) invalidate();
+                    return;
+                }
+                // Keep the request marked pending during backoff, including across redraws.
+                MainThreadAndObservers.mainHandler().postDelayed(() -> {
+                    mArtworkRequested[themeId] = false;
+                    if (mThemeId == themeId && getWindowToken() != null) loadArtworkAsync();
+                }, 500L * mArtworkAttempts[themeId]);
+            });
         });
     }
 
-    /** Decode and mask on the shared worker so JPEG I/O never blocks a desktop frame. */
-    private Bitmap decodeArtwork(int resource, Rect sourceRegion, boolean simple) throws IOException {
-        try (InputStream stream = getResources().openRawResource(resource)) {
-            BitmapRegionDecoder decoder = BitmapRegionDecoder.newInstance(stream, false);
-            if (decoder == null) {
-                return null;
-            }
-            try {
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                options.inScaled = false;
-                Bitmap bitmap = decoder.decodeRegion(sourceRegion, options);
-                if (bitmap == null) {
-                    return null;
-                }
-                if (simple) {
-                    Bitmap masked = maskSimpleArtwork(bitmap, sourceRegion);
-                    bitmap.recycle();
-                    bitmap = masked;
-                }
-                return bitmap;
-            } finally {
-                decoder.recycle();
-            }
+    private Bitmap decodeArtwork(int resource, Rect sourceRegion, boolean simple) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        options.inScaled = false;
+        Bitmap bitmap = BitmapFactory.decodeResource(getResources(), resource, options);
+        if (bitmap == null || !simple) return bitmap;
+        try {
+            return maskSimpleArtwork(bitmap, sourceRegion);
+        } finally {
+            bitmap.recycle();
         }
     }
 

@@ -1,6 +1,8 @@
 package com.android.systemui.carplay;
 
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 
 import com.android.systemui.carplay.model.ManualHotspotSecurity;
@@ -11,7 +13,6 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
-import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.ConscryptMode;
 
@@ -21,10 +22,36 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = {30}, manifest = Config.NONE)
+@Config(sdk = {30}, manifest = Config.NONE, application = android.app.Application.class)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 public class CarPlayCrossProcessSyncTest {
     private Context context;
+
+    // Capture only calls made through this context. Other background services
+    // may start concurrently and share Robolectric's application-wide queue.
+    private static final class RoutingContext extends ContextWrapper {
+        private Intent started;
+
+        RoutingContext(Context base) {
+            super(base);
+        }
+
+        @Override public Context getApplicationContext() {
+            return this;
+        }
+
+        @Override public ComponentName startService(Intent intent) {
+            if (started != null) throw new AssertionError("Unexpected second service start");
+            started = intent;
+            return intent.getComponent();
+        }
+
+        Intent takeStartedService() {
+            Intent result = started;
+            started = null;
+            return result;
+        }
+    }
 
     @Before
     public void setUp() {
@@ -102,19 +129,23 @@ public class CarPlayCrossProcessSyncTest {
 
     @Test
     public void crossProcessActionsRouteThroughCarPlayConnectService() {
-        CarPlayCore.openHost(context);
-        Intent openIntent = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService();
+        RoutingContext routing = new RoutingContext(context);
+        CarPlayCore.openHost(routing);
+        Intent openIntent = routing.takeStartedService();
         assertNotNull(openIntent);
+        assertEquals(CarPlayConnectService.class.getName(), openIntent.getComponent().getClassName());
         assertEquals(CarPlayConnectService.ACTION_OPEN_HOST, openIntent.getAction());
 
-        CarPlayCore.disconnect(context);
-        Intent disconnectIntent = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService();
+        CarPlayCore.disconnect(routing);
+        Intent disconnectIntent = routing.takeStartedService();
         assertNotNull(disconnectIntent);
+        assertEquals(CarPlayConnectService.class.getName(), disconnectIntent.getComponent().getClassName());
         assertEquals(CarPlayConnectService.ACTION_DISCONNECT, disconnectIntent.getAction());
 
-        CarPlayCore.queryState(context);
-        Intent queryIntent = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService();
+        CarPlayCore.queryState(routing);
+        Intent queryIntent = routing.takeStartedService();
         assertNotNull(queryIntent);
+        assertEquals(CarPlayConnectService.class.getName(), queryIntent.getComponent().getClassName());
         assertEquals(CarPlayConnectService.ACTION_QUERY_STATE, queryIntent.getAction());
     }
 
@@ -129,15 +160,11 @@ public class CarPlayCrossProcessSyncTest {
                 com.android.systemui.ui.CarDeckSettings.getCarPlayConnectionMode(context));
 
         // Switch to wired cross-process via CarPlayCore.switchConnectionMode.
-        org.robolectric.shadows.ShadowApplication application =
-                Shadows.shadowOf(RuntimeEnvironment.getApplication());
-        // Discard service starts queued during application initialization and settings reads.
-        while (application.getNextStartedService() != null) {
-            // Drain the queue before exercising the switch.
-        }
-        CarPlayCore.switchConnectionMode(context, "wired", true);
-        Intent switchIntent = application.getNextStartedService();
+        RoutingContext routing = new RoutingContext(context);
+        CarPlayCore.switchConnectionMode(routing, "wired", true);
+        Intent switchIntent = routing.takeStartedService();
         assertNotNull(switchIntent);
+        assertEquals(CarPlayConnectService.class.getName(), switchIntent.getComponent().getClassName());
         assertEquals(CarPlayConnectService.ACTION_SWITCH_CONNECTION_MODE, switchIntent.getAction());
         assertEquals("wired", switchIntent.getStringExtra(CarPlayConnectService.EXTRA_CONNECTION_MODE));
 

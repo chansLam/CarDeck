@@ -19,6 +19,8 @@ import android.widget.TextView;
 
 import com.android.systemui.R;
 import com.android.systemui.notification.NotificationRecord;
+import com.android.systemui.notification.NotificationStack;
+import com.android.systemui.notification.SystemUiNotificationListener;
 import com.android.systemui.ui.CarDeckTheme;
 
 /**
@@ -78,6 +80,54 @@ public class HeadsUpNotificationView extends LinearLayout {
         super.onFinishInflate();
         mContentHolder = (FrameLayout) findViewById(R.id.content_holder);
         Frost.bindAll(this);
+        // The banner used to be inert: tapping it neither opened the app nor went away.
+        setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onBannerClicked();
+            }
+        });
+    }
+
+    private void onBannerClicked() {
+        NotificationRecord record = mRecord;
+        if (record == null) {
+            return;
+        }
+        Notification n = record.notification;
+        if (n != null && n.contentIntent != null) {
+            try {
+                n.contentIntent.send();
+            } catch (Throwable t) {
+                android.util.Log.w("CarDeck.HeadsUp", "contentIntent send failed: " + t);
+            }
+        }
+        if (n != null && (n.flags & Notification.FLAG_AUTO_CANCEL) != 0) {
+            SystemUiNotificationListener listener = SystemUiNotificationListener.getInstance();
+            if (listener != null) {
+                listener.cancel(record);
+            }
+            NotificationStack.get().remove(record.key);
+        }
+        hide();
+    }
+
+    /**
+     * In-place update of the notification currently on the banner: swap the content without
+     * replaying the slide-in or restarting the dismiss timer.
+     *
+     * @return {@code true} if the banner was showing this key and has been refreshed.
+     */
+    public boolean update(NotificationRecord record) {
+        if (record == null || mContentHolder == null || mRecord == null
+                || getVisibility() != VISIBLE || !record.key.equals(mRecord.key)) {
+            return false;
+        }
+        mRecord = record;
+        CarDeckTheme.Palette palette = CarDeckTheme.current(getContext());
+        mContentHolder.removeAllViews();
+        mContentHolder.addView(buildContent(record, getContext(), palette));
+        return true;
     }
 
     @Override

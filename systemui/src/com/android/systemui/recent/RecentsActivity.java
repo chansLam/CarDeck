@@ -934,17 +934,46 @@ public class RecentsActivity extends Activity {
     }
 
     private void bringForward(ActivityManager.RecentTaskInfo info) {
-        try {
-            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            int taskId = taskId(info);
-            Log.d(TAG, "bringForward id=" + info.id + " taskId=" + taskId
-                    + " pkg=" + info.baseIntent.getComponent().getPackageName());
-            am.moveTaskToFront(taskId, ActivityManager.MOVE_TASK_WITH_HOME);
-            Log.d(TAG, "moveTaskToFront ok for " + taskId);
-        } catch (Throwable t) {
-            Log.w(TAG, "moveTaskToFront failed: " + t);
+        boolean moved = false;
+        // RecentTaskInfo.id is -1 once the task has no live activities (process killed and its
+        // records dropped); moveTaskToFront(persistentId) is then a silent no-op on 4.4, exactly
+        // like AOSP RecentsPanelView, relaunch it from its base intent instead.
+        if (info.id >= 0) {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                int taskId = taskId(info);
+                Log.d(TAG, "bringForward id=" + info.id + " taskId=" + taskId
+                        + " pkg=" + info.baseIntent.getComponent().getPackageName());
+                am.moveTaskToFront(taskId, ActivityManager.MOVE_TASK_WITH_HOME);
+                moved = true;
+                Log.d(TAG, "moveTaskToFront ok for " + taskId);
+            } catch (Throwable t) {
+                Log.w(TAG, "moveTaskToFront failed: " + t);
+            }
+        }
+        if (!moved) {
+            relaunchFromBaseIntent(info);
         }
         finish();
+    }
+
+    private void relaunchFromBaseIntent(ActivityManager.RecentTaskInfo info) {
+        if (info == null || info.baseIntent == null) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(info.baseIntent);
+            if (info.origActivity != null) {
+                intent.setComponent(info.origActivity);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
+                    | Intent.FLAG_ACTIVITY_TASK_ON_HOME
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            Log.d(TAG, "relaunched task from baseIntent " + intent.getComponent());
+        } catch (Throwable t) {
+            Log.w(TAG, "relaunch from baseIntent failed: " + t);
+        }
     }
 
     private int dp(int value) {
@@ -1001,9 +1030,22 @@ public class RecentsActivity extends Activity {
 
     /** Horizontal strip that settles on a card after a fling. */
     private final class TaskStripScroll extends HorizontalScrollView {
+        private static final long SETTLE_POLL_MS = 48L;
+        private int mLastPolledX = Integer.MIN_VALUE;
+        /**
+         * Waits for the inertial fling started by {@code super.onTouchEvent(ACTION_UP)} to come to
+         * rest before snapping; snapping right away aborted the fling and bounced the strip back.
+         */
         private final Runnable mSnap = new Runnable() {
             @Override
             public void run() {
+                int x = getScrollX();
+                if (x != mLastPolledX) {
+                    mLastPolledX = x;
+                    postDelayed(this, SETTLE_POLL_MS);
+                    return;
+                }
+                mLastPolledX = Integer.MIN_VALUE;
                 snapToNearest();
             }
         };
@@ -1019,11 +1061,21 @@ public class RecentsActivity extends Activity {
         public boolean onTouchEvent(MotionEvent ev) {
             boolean handled = super.onTouchEvent(ev);
             int action = ev.getActionMasked();
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (action == MotionEvent.ACTION_DOWN) {
                 removeCallbacks(mSnap);
-                post(mSnap);
+                mLastPolledX = Integer.MIN_VALUE;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                removeCallbacks(mSnap);
+                mLastPolledX = getScrollX();
+                postDelayed(mSnap, SETTLE_POLL_MS);
             }
             return handled;
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            removeCallbacks(mSnap);
+            super.onDetachedFromWindow();
         }
 
         private void snapToNearest() {
@@ -1084,7 +1136,13 @@ public class RecentsActivity extends Activity {
         }
 
         void setFallbackIcon(Drawable icon) {
-            mIcon = icon;
+            // The same drawable is shown by the card's header ImageView; draw a private copy so
+            // changing its bounds here never disturbs that view.
+            Drawable copy = icon;
+            if (icon != null && icon.getConstantState() != null) {
+                copy = icon.getConstantState().newDrawable(getResources());
+            }
+            mIcon = copy;
             invalidate();
         }
 
@@ -1125,8 +1183,25 @@ public class RecentsActivity extends Activity {
                 canvas.drawPath(mRoundedPath, mBitmapPaint);
             } else {
                 canvas.drawPath(mRoundedPath, mFill);
+                drawFallbackIcon(canvas, w, h);
             }
             canvas.drawRoundRect(mBounds, mRadii[0], mRadii[0], mStroke);
+        }
+
+        /** No snapshot (protected window, cold task): centre the app icon on the dark plate. */
+        private void drawFallbackIcon(Canvas canvas, int w, int h) {
+            Drawable icon = mIcon;
+            if (icon == null) {
+                return;
+            }
+            int size = Math.min(Math.min(w, h) / 2, 128);
+            if (size <= 0) {
+                return;
+            }
+            int left = (w - size) / 2;
+            int top = (h - size) / 2;
+            icon.setBounds(left, top, left + size, top + size);
+            icon.draw(canvas);
         }
     }
 }

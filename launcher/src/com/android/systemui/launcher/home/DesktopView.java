@@ -84,7 +84,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     private final StartupTiming mStartupTiming;
     /** Cold start builds the shell first and mounts cluster, rail, and widgets across later frames. */
     private final boolean mDeferChrome;
-    private boolean mWidgetsMounted;
     private boolean mChromeFinished;
     private boolean mResumeChromePending;
     private final PagerView mPager;
@@ -98,6 +97,9 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     private AppMenuView mMenu;
     private com.android.systemui.ui.CarDeckTheme.Watcher mThemeWatcher;
     private boolean mFirstFramePainted;
+    private boolean mDestroyed;
+    private Runnable mPendingCatalogBind;
+    private final long mShellStartMs = SystemClock.uptimeMillis();
     private boolean mResumed;
     private ContentObserver mRailObserver;
     private ContentObserver mIndicatorObserver;
@@ -197,33 +199,20 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         finishChrome();
     }
 
-    /**
-     * Mounts one deferred cold-start piece. HomeActivity calls this after a frame has been
-     * submitted so the wallpaper stays on screen while the cluster, rail, and widget cards
-     * are built.
-     *
-     * @return true when another slice should be scheduled after the next frame
-     */
+    /** Build the header and rail together, then mount cards with their final geometry.
+     * Returning true lets HomeActivity yield before the more expensive card hierarchy. */
     public boolean mountNextStartupSlice() {
-        if (!mDeferChrome || mChromeFinished) {
-            return false;
-        }
-        long startMs = SystemClock.uptimeMillis();
+        if (!mDeferChrome || mChromeFinished) return false;
         if (mCluster == null) {
+            long startMs = SystemClock.uptimeMillis();
             mountStatusCluster();
             startupPhase("status_cluster", startMs);
-            return true;
-        }
-        if (mRail == null) {
+            startMs = SystemClock.uptimeMillis();
             mountRail();
             startupPhase("rail_build", startMs);
             return true;
         }
-        if (!mWidgetsMounted) {
-            mountWidgets();
-            startupPhase("page_build", startMs);
-            return true;
-        }
+        mountWidgets();
         finishChrome();
         return false;
     }
@@ -252,10 +241,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     private void mountWidgets() {
         long phaseStartMs = SystemClock.uptimeMillis();
         bindInitialPage();
-        mWidgetsMounted = true;
-        if (mDeferChrome) {
-            return;
-        }
         startupPhase("page_build", phaseStartMs);
     }
 
@@ -267,12 +252,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         applyTheme();
         startupPhase("theme_apply", phaseStartMs);
         mChromeFinished = true;
-        if (mResumeChromePending) {
-            mResumeChromePending = false;
-            if (mResumed) {
-                resumeChrome();
-            }
-        }
     }
 
     private void startupPhase(String name, long startMs) {
@@ -447,7 +426,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         if (mRail != null) {
             mRail.applyTheme(p);
         }
-        if (mWidgets != null) {
+        if (mWidgets != null && (mChromeFinished || !mWidgets.isUsingPalette(p))) {
             mWidgets.applyTheme(p);
             for (int i = 0; i < mWidgets.getChildCount(); i++) {
                 mWidgets.getChildAt(i).invalidate();
@@ -477,14 +456,18 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             @Override
             public void onPageChanged(int page) {
                 mIndicator.setCurrentPage(page);
+                mWidgets.setPageActive(page == 0);
                 mountGridPageIfNeeded(page);
+                updateVisibleGlassCardCount(page);
                 if (page >= 1) {
                     loadCompleteCatalog();
                 }
             }
         });
-        mInitialLoadScheduled = true;
-        postDelayed(mInitialAppsLoad, INITIAL_APPS_DELAY_MS);
+        if (!mLoadInFlight && !mAppsLoaded) {
+            mInitialLoadScheduled = true;
+            postDelayed(mInitialAppsLoad, INITIAL_APPS_DELAY_MS);
+        }
         mPager.setOnScrollActiveListener(new PagerView.OnScrollActiveListener() {
             @Override
             public void onScrollActiveChanged(boolean active) {
@@ -562,6 +545,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     }
 
     private void loadAppsAsync(final boolean isRefresh, final boolean completeScan) {
+        if (mDestroyed) return;
+        mPendingCatalogBind = null;
         final int generation = ++mLoadGeneration;
         mLoadInFlight = true;
         final Context appContext = getContext().getApplicationContext();
@@ -572,13 +557,17 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 final LoadedApps loaded = loadOrderSnapshot(appContext, completeScan);
                 final boolean servedComplete = completeScan || AppCatalog.catalogServedFromCache();
                 final long catalogMs = SystemClock.uptimeMillis() - catalogStartMs;
-                post(new Runnable() {
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
                     @Override
                     public void run() {
-                        if (generation != mLoadGeneration) {
+                        if (mDestroyed || generation != mLoadGeneration) {
                             if (completeScan) {
                                 mCompleteCatalogInFlight = false;
                             }
+                            return;
+                        }
+                        if (mDeferChrome && !mFirstFramePainted) {
+                            mPendingCatalogBind = this;
                             return;
                         }
                         mLoadInFlight = false;
@@ -604,6 +593,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                         long pageStartMs = SystemClock.uptimeMillis();
                         rebuildAppPages();
                         startupPhase("page_build_deferred", pageStartMs);
+                        if (firstLoad) startupPhase("shell_to_grid", mShellStartMs);
                         if (page > 0) {
                             mPager.smoothScrollToPage(Math.min(page, mPager.getPageCount() - 1));
                         }
@@ -856,6 +846,29 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         }
     }
 
+    private void updateVisibleGlassCardCount(int pagerIndex) {
+        int count;
+        if (pagerIndex <= 0) {
+            count = mWidgets != null ? mWidgets.getChildCount() : 0;
+        } else {
+            View pageView = mPager.getPageAt(pagerIndex);
+            if (pageView instanceof android.view.ViewGroup
+                    && ((android.view.ViewGroup) pageView).getChildCount() > 0) {
+                count = ((android.view.ViewGroup) pageView).getChildCount();
+            } else {
+                count = HomeMetrics.pageCapacity();
+            }
+        }
+        boolean wasDegraded = GlassSurface.isDegradedMode();
+        GlassSurface.setVisibleGlassCardCount(count);
+        if (wasDegraded != GlassSurface.isDegradedMode()) {
+            View current = mPager.getPageAt(pagerIndex);
+            if (current != null) {
+                current.invalidate();
+            }
+        }
+    }
+
     /** Hides a tile immediately when a package disappeared while HOME was in front. */
     private void dropTilesForPackage(String pkg) {
         boolean changed = false;
@@ -863,9 +876,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             CarApp app = mOrder.get(i);
             if (app != null && pkg.equals(app.pkg)) {
                 mOrder.remove(i);
-                if (!mHidden.contains(app.id)) {
-                    mHidden.add(app.id);
-                }
                 changed = true;
             }
         }
@@ -875,7 +885,6 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         mLoadGeneration++;
         mLoadInFlight = false;
         saveOrder();
-        saveHidden();
         rebuildAppPages();
         int page = mPager.getCurrentPage();
         int maxPage = Math.max(0, mPager.getPageCount() - 1);
@@ -959,8 +968,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 }
             };
             try {
-                getContext().registerReceiver(mRailReceiver,
-                        new IntentFilter(CarDeckActions.ACTION_RAIL_CHANGED));
+                CarDeckActions.registerInternalReceiver(getContext(), mRailReceiver,
+                        CarDeckActions.ACTION_RAIL_CHANGED);
             } catch (Throwable t) {
                 Log.w(TAG, "register rail broadcast receiver failed: " + t);
                 mRailReceiver = null;
@@ -1126,7 +1135,11 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                     }
                     mPackageRefreshAttempts = 0;
                     mLastLoadCompleteMs = 0L;
-                    loadAppsAsync(true);
+                    boolean needComplete = mCompleteCatalogDone
+                            || (mPager != null && mPager.getCurrentPage() >= 1);
+                    mCompleteCatalogDone = false;
+                    mCompleteCatalogInFlight = false;
+                    loadAppsAsync(true, needComplete);
                 }
             };
         }
@@ -1136,7 +1149,14 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
 
     /** Called by {@link com.android.systemui.launcher.HomeActivity} immediately after Frame 1 paints. */
     public void onFirstFramePainted() {
+        if (mDestroyed || mFirstFramePainted || !mChromeFinished) return;
         mFirstFramePainted = true;
+        if (mWidgets != null) mWidgets.onDesktopFramePainted();
+        if (mResumeChromePending && mResumed) {
+            mResumeChromePending = false;
+            mCluster.onResume();
+            mWidgets.onResume();
+        }
         mIdleQueue.enqueue(new Runnable() {
             @Override
             public void run() {
@@ -1149,6 +1169,10 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                 applyGridSettingsIfChanged(true);
             }
         });
+        if (mPendingCatalogBind != null) {
+            new Handler(Looper.getMainLooper()).post(mPendingCatalogBind);
+            mPendingCatalogBind = null;
+        }
         // Report the 6 widget cards on Page 0 to GlassSurface so degradation triggers cleanly if >6.
         GlassSurface.setVisibleGlassCardCount(mWidgets != null ? mWidgets.getChildCount() : 0);
         if (!mAppsLoaded && !mLoadInFlight) {
@@ -1172,8 +1196,10 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
 
     public void onResume() {
         mResumed = true;
-        if (mDeferChrome && !mChromeFinished) {
+        if (mDeferChrome && !mFirstFramePainted) {
             mResumeChromePending = true;
+            // Read the catalog alongside chrome construction, but never mount grids before Page 0.
+            if (!mLoadInFlight && !mAppsLoaded) loadAppsAsync(false);
             syncCarPlayPlayingState();
             return;
         }
@@ -1192,9 +1218,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         if (mCluster != null) {
             mCluster.onResume();
         }
-        if (mRail != null) {
-            mRail.refresh();
-        }
+        // applyRailVisibility already refreshes the visible rail.
         if (appearanceChanged) {
             loadAppsAsync(true);
         } else {
@@ -1236,6 +1260,10 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             return false;
         }
         mLastAppearanceKey = fp;
+        if (triggerReload && !mAppsLoaded && mLoadInFlight) {
+            // Discard the prefetched order if settings changed before observers were registered.
+            loadAppsAsync(true);
+        }
         if (mAppsLoaded) {
             int page = mPager.getCurrentPage();
             rebuildAppPages();
@@ -1303,6 +1331,10 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
 
     /** Releases wallpaper bitmaps and desktop watchers when the hosting Activity is destroyed. */
     public void onDestroy() {
+        mDestroyed = true;
+        mLoadGeneration++;
+        mPendingCatalogBind = null;
+        mLoadInFlight = false;
         mResumed = false;
         stopRailWatchers();
         if (mThemeWatcher != null) {

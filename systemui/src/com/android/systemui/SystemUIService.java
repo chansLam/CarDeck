@@ -17,11 +17,9 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
 import android.media.AudioManager;
-import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.Parcel;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -38,7 +36,6 @@ import com.android.systemui.gesture.ThreeFingerScreenshot;
 import com.android.systemui.screenshot.ScreenshotTaker;
 import com.android.systemui.notification.NotificationRecord;
 import com.android.systemui.notification.NotificationStack;
-import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.perf.MemoryBudgetMonitor;
 import com.android.systemui.statusbar.phone.AcHudPolicy;
 import com.android.systemui.statusbar.phone.AcSignalBridge;
@@ -46,6 +43,7 @@ import com.android.systemui.statusbar.phone.AirConditionPanel;
 import com.android.systemui.statusbar.phone.BrightnessHud;
 import com.android.systemui.statusbar.phone.CanLightHeightBridge;
 import com.android.systemui.statusbar.phone.CarStatusBar;
+import com.android.systemui.statusbar.phone.CoagentSettingsCallbackHub;
 import com.android.systemui.statusbar.phone.HudMetrics;
 import com.android.systemui.statusbar.phone.OptionLightPanel;
 import com.android.systemui.statusbar.phone.PlateGate;
@@ -165,20 +163,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
     private ContentObserver mVolumeObserver;
     private BroadcastReceiver mVolumeReceiver;
     private BroadcastReceiver mProtocolReceiver;
-    private volatile IBinder mSettingService;
-    private volatile IBinder mSettingCallback;
-    private volatile IBinder.DeathRecipient mSettingDeathRecipient;
-    private static final long VOLUME_CALLBACK_RETRY_MS = 1000L;
-    private boolean mVolumeCallbackRetryScheduled;
-    private final Runnable mVolumeCallbackRetry = new Runnable() {
-        @Override
-        public void run() {
-            mVolumeCallbackRetryScheduled = false;
-            if (!mDestroyed) {
-                attachCoagentSettingVolumeCallback();
-            }
-        }
-    };
     private ContentObserver mCarHudObserver;
     private ContentObserver mNavModeObserver;
     private ThreeFingerScreenshot mThreeFingerScreenshot;
@@ -191,7 +175,15 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                 public void onNotificationsChanged(NotificationRecord added,
                                                   NotificationRecord removed) {
                     if (added != null) {
-                        showHeadsUp(added);
+                        if (NotificationStack.isInPlaceUpdate(added, removed)) {
+                            // Progress / media / chat-count updates re-post the same key many
+                            // times; refresh the banner if it shows this key, never re-pop it.
+                            if (mHeadsUpView != null) {
+                                mHeadsUpView.update(added);
+                            }
+                        } else {
+                            showHeadsUp(added);
+                        }
                     } else if (removed != null && mHeadsUpView != null
                             && removed == mHeadsUpView.getRecord()) {
                         mHeadsUpView.hide();
@@ -237,7 +229,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             try {
                 detachQuietly(mSettingsPanel);
                 mSettingsPanel = null;
-                mPanelVisible = false;
+                setPanelVisible(false);
                 rebuiltAny = true;
             } catch (Throwable t) {
                 failedAny = true;
@@ -330,6 +322,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             return;
         }
         mVendorBridgesAttached = true;
+        mHandler.removeCallbacks(mVendorAttachRunnable);
         long t = SystemClock.uptimeMillis();
         try {
             attachSwcVolume();
@@ -427,7 +420,8 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         long t0 = SystemClock.uptimeMillis();
         // Core path ONLY: status/notification bridge, nav mode observer, gesture nav.
         // Vehicle/vendor bridges (AC, CAN HUD, coagent volume callback, SWC, 3-finger mirror)
-        // stay dormant until first panel open, volume key, or demo command (2.3).
+        // stay dormant until first panel open, volume key, demo command, coagent READY, or
+        // VENDOR_ATTACH_DELAY_MS after core init, whichever comes first (2.3).
         ensureCoreNavAndGestures();
         logStartupPhase("core_nav_gestures", SystemClock.uptimeMillis() - t0);
         // Volume is the one vendor path that must be live before the first key event.  The
@@ -467,11 +461,31 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             mWatchdogRebuildFailed = false;
             mHandler.postDelayed(mWatchdogRunnable, WATCHDOG_INTERVAL_MS);
         }
-        // Factory {@code mIsValidated = true} 2000 ms after the HUD is built: no volume/AC plate
-        // may pop during boot. The same delay now guards every panel that honours AcHudPolicy.
+        // Factory {@code mIsValidated = true} 2000 ms after the HUD is built: no volume plate
+        // may pop during boot. AC uses the live shade state instead.
         mHandler.postDelayed(mReadyRunnable, HUD_READY_DELAY_MS);
+        // Do not depend on catching com.coagent.intent.action.READY: on a warm restart of this
+        // process (or when coagent came up before our receiver) the broadcast is long gone, and
+        // steering volume / AC HUD / headlight / 3-finger screenshot would stay dormant until the
+        // first shade pull. ensureVendorBridgesAttached() is idempotent.
+        mHandler.removeCallbacks(mVendorAttachRunnable);
+        mHandler.postDelayed(mVendorAttachRunnable, VENDOR_ATTACH_DELAY_MS);
         return START_STICKY;
     }
+
+    private final Runnable mVendorAttachRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (mDestroyed) {
+                return;
+            }
+            try {
+                ensureVendorBridgesAttached("boot-delay");
+            } catch (Throwable t) {
+                Log.w(TAG, "delayed vendor attach failed: " + t);
+            }
+        }
+    };
 
     private final Runnable mReadyRunnable = new Runnable() {
         @Override
@@ -803,7 +817,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
             // No coagent.settings (AVD / foreign ROM): keep a working local fallback.
             try {
                 if (dir == 0) {
-                    boolean nextMute = !am.isStreamMute(android.media.AudioManager.STREAM_MUSIC);
+                    boolean nextMute = !HeadUnitVolumeBridge.isMusicMuted(am);
                     am.setStreamMute(android.media.AudioManager.STREAM_MUSIC, nextMute);
                 } else {
                     am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC,
@@ -908,171 +922,39 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         attachCoagentSettingVolumeCallback();
     }
 
+    /**
+     * {@code onCurrentVolumeNotify} from coagent.settings, delivered on the main thread by the
+     * shared {@link CoagentSettingsCallbackHub} (one callback slot for volume and brightness).
+     */
+    private final CoagentSettingsCallbackHub.VolumeListener mCoagentVolumeListener =
+            new CoagentSettingsCallbackHub.VolumeListener() {
+                @Override
+                public void onVolumeNotify(int index, int volume, boolean needShow) {
+                    if (mDestroyed) {
+                        return;
+                    }
+                    int shown = volume;
+                    if (index == SettingVolumeContract.INDEX_NAVI && volume < 0) {
+                        HeadUnitVolumeBridge.Snapshot snap =
+                                HeadUnitVolumeBridge.get(SystemUIService.this).snapshot();
+                        shown = SettingVolumeContract.displayVolume(index, volume,
+                                snap == null ? -1 : snap.navi);
+                    }
+                    Diag.data(SystemUIService.this, "VOLUME.coagent",
+                            "idx=" + index + " vol=" + volume + " show=" + needShow);
+                    WTVolumePanel.getInstance(SystemUIService.this)
+                            .onExternalVolumeChanged(index, shown, needShow);
+                }
+            };
+
     private void attachCoagentSettingVolumeCallback() {
         if (mDestroyed) {
             return;
         }
-        IBinder current = mSettingService;
-        if (current != null && current.isBinderAlive()) {
-            return;
-        }
-        CarDeckBgPool.execute(new Runnable() {
-            @Override
-            public void run() {
-                if (mDestroyed) {
-                    return;
-                }
-                try {
-                    final IBinder svc = com.android.systemui.core.ipc.HiddenApiBridge.getService("coagent.settings");
-                    if (svc == null) {
-                        scheduleVolumeCallbackRetry();
-                        return;
-                    }
-                    if (mDestroyed) {
-                        return;
-                    }
-                    final String ifaceDesc = "com.coagent.proxy.binder.service.ISettingInterface";
-                    final String cbDesc = "com.coagent.proxy.binder.callback.ISettingCallBackInterface";
-                    final Binder cb = new Binder() {
-                        @Override
-                        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                                throws android.os.RemoteException {
-                            if (code == 2) { // onCurrentVolumeNotify(int index, int volume, boolean needShow)
-                                data.enforceInterface(cbDesc);
-                                final int index = data.readInt();
-                                final int volume = data.readInt();
-                                final boolean needShow = data.readInt() != 0;
-                                if (reply != null) {
-                                    reply.writeNoException();
-                                }
-                                if (mDestroyed) {
-                                    return true;
-                                }
-                                // Reply before any further binder call. snapshot() transacts back
-                                // into coagent.settings, and this callback is already on that thread.
-                                mHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        if (mDestroyed) {
-                                            return;
-                                        }
-                                        int shown = volume;
-                                        if (index == SettingVolumeContract.INDEX_NAVI && volume < 0) {
-                                            HeadUnitVolumeBridge.Snapshot snap =
-                                                    HeadUnitVolumeBridge.get(SystemUIService.this).snapshot();
-                                            shown = SettingVolumeContract.displayVolume(index, volume,
-                                                    snap == null ? -1 : snap.navi);
-                                        }
-                                        Diag.data(SystemUIService.this, "VOLUME.coagent",
-                                                "idx=" + index + " vol=" + volume + " show=" + needShow);
-                                        WTVolumePanel.getInstance(SystemUIService.this)
-                                                .onExternalVolumeChanged(index, shown, needShow);
-                                    }
-                                });
-                                return true;
-                            }
-                            if (code >= 1 && code <= 10) {
-                                data.enforceInterface(cbDesc);
-                                if (reply != null) {
-                                    reply.writeNoException();
-                                }
-                                return true;
-                            }
-                            return super.onTransact(code, data, reply, flags);
-                        }
-                    };
-                    cb.attachInterface(null, cbDesc);
-                    Parcel data = Parcel.obtain();
-                    Parcel reply = Parcel.obtain();
-                    try {
-                        data.writeInterfaceToken(ifaceDesc);
-                        data.writeStrongBinder(cb);
-                        svc.transact(25, data, reply, 0); // registerCallBack
-                        reply.readException();
-                    } finally {
-                        reply.recycle();
-                        data.recycle();
-                    }
-                    if (mDestroyed) {
-                        unregisterCoagentSettingCallback(svc, cb);
-                        return;
-                    }
-                    final IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
-                        @Override
-                        public void binderDied() {
-                            if (mSettingService == svc) {
-                                mSettingService = null;
-                                mSettingCallback = null;
-                                mSettingDeathRecipient = null;
-                            }
-                            Log.w(TAG, "coagent.settings binder died; scheduling reconnect");
-                            scheduleVolumeCallbackRetry();
-                        }
-                    };
-                    try {
-                        svc.linkToDeath(death, 0);
-                    } catch (Throwable linkErr) {
-                        Log.w(TAG, "coagent.settings linkToDeath failed: " + linkErr);
-                        unregisterCoagentSettingCallback(svc, cb);
-                        scheduleVolumeCallbackRetry();
-                        return;
-                    }
-                    IBinder prevSvc = mSettingService;
-                    IBinder.DeathRecipient prevDeath = mSettingDeathRecipient;
-                    if (prevSvc != null && prevDeath != null) {
-                        try {
-                            prevSvc.unlinkToDeath(prevDeath, 0);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    mSettingService = svc;
-                    mSettingCallback = cb;
-                    mSettingDeathRecipient = death;
-                    Diag.data(SystemUIService.this, "VOLUME.svc", "coagent.settings registered");
-                } catch (Throwable t) {
-                    Log.w(TAG, "coagent.settings volume callback failed: " + t);
-                    scheduleVolumeCallbackRetry();
-                }
-            }
-        });
-    }
-
-    private static void unregisterCoagentSettingCallback(IBinder svc, IBinder cb) {
-        if (svc == null || cb == null) {
-            return;
-        }
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken("com.coagent.proxy.binder.service.ISettingInterface");
-            data.writeStrongBinder(cb);
-            svc.transact(26, data, reply, 0); // unregisterCallBack
-        } catch (Throwable ignored) {
-        } finally {
-            reply.recycle();
-            data.recycle();
-        }
-    }
-
-    private void scheduleVolumeCallbackRetry() {
-        if (mDestroyed) {
-            return;
-        }
-        mHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (mDestroyed || mVolumeCallbackRetryScheduled) {
-                    return;
-                }
-                mVolumeCallbackRetryScheduled = true;
-                mHandler.postDelayed(mVolumeCallbackRetry, VOLUME_CALLBACK_RETRY_MS);
-            }
-        });
+        CoagentSettingsCallbackHub.get().addVolumeListener(mCoagentVolumeListener);
     }
 
     private void detachVolumeObserver() {
-        mHandler.removeCallbacks(mVolumeCallbackRetry);
-        mVolumeCallbackRetryScheduled = false;
         if (mVolumeObserver != null) {
             com.android.systemui.core.perf.MainThreadAndObservers
                     .unregisterObserverSafe(this, mVolumeObserver);
@@ -1083,26 +965,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                     .unregisterReceiverSafe(this, mVolumeReceiver);
             mVolumeReceiver = null;
         }
-        final IBinder svc = mSettingService;
-        final IBinder cb = mSettingCallback;
-        final IBinder.DeathRecipient death = mSettingDeathRecipient;
-        mSettingService = null;
-        mSettingCallback = null;
-        mSettingDeathRecipient = null;
-        if (svc != null && death != null) {
-            try {
-                svc.unlinkToDeath(death, 0);
-            } catch (Throwable ignored) {
-            }
-        }
-        if (svc != null && cb != null) {
-            CarDeckBgPool.execute(new Runnable() {
-                @Override
-                public void run() {
-                    unregisterCoagentSettingCallback(svc, cb);
-                }
-            });
-        }
+        CoagentSettingsCallbackHub.get().removeVolumeListener(mCoagentVolumeListener);
         try {
             WTVolumePanel.dismissIfCreated();
         } catch (Throwable ignored) {
@@ -1173,6 +1036,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         mHandler.removeCallbacks(mWindowDiagRunnable);
         mHandler.removeCallbacks(mWatchdogRunnable);
         mHandler.removeCallbacks(mReadyRunnable);
+        mHandler.removeCallbacks(mVendorAttachRunnable);
         mVendorBridgesAttached = false;
         mWindowDiagScheduled = false;
         mWatchdogScheduled = false;
@@ -1344,6 +1208,17 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
                 hideSettingsPanel();
             }
         });
+        panel.setOnUserInteraction(new Runnable() {
+            @Override
+            public void run() {
+                // Dragging a slider or browsing notifications must not be cut off by the 8 s
+                // auto-collapse; restart it on every touch while the shade is open.
+                if (mPanelVisible) {
+                    mHandler.removeCallbacks(mPanelTimeout);
+                    mHandler.postDelayed(mPanelTimeout, PANEL_TIMEOUT_MS);
+                }
+            }
+        });
         WindowManager.LayoutParams lp = buildPanelParams(WindowTypes.TYPE_STATUS_BAR_PANEL);
         try {
             mWindowManager.addView(panel, lp);
@@ -1374,7 +1249,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         if (mSettingsPanel == null || mPanelVisible) {
             return;
         }
-        mPanelVisible = true;
+        setPanelVisible(true);
         mHandler.removeCallbacks(mHideSettingsCommit);
         final DropDownMenuView panel = mSettingsPanel;
         // iOS-style backdrop dimming: the shade's two cards stay translucent glass, but the desktop
@@ -1438,7 +1313,7 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         if (mSettingsPanel == null || !mPanelVisible) {
             return;
         }
-        mPanelVisible = false;
+        setPanelVisible(false);
         final DropDownMenuView panel = mSettingsPanel;
         panel.animate().alpha(0f).translationY(-24f)
                 .setDuration(HudMetrics.ANIM_MS).start();
@@ -1447,7 +1322,13 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         Log.i(TAG, "quick settings panel hidden");
     }
 
+    private void setPanelVisible(boolean visible) {
+        mPanelVisible = visible;
+        AcHudPolicy.setShadeOpen(visible);
+    }
+
     private void detachSettingsPanel() {
+        setPanelVisible(false);
         if (mWindowManager == null || mSettingsPanel == null) {
             return;
         }
@@ -1469,8 +1350,10 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
         lp.width = WindowManager.LayoutParams.MATCH_PARENT;
         // The factory shade is a fixed-height band between the bars; WRAP_CONTENT would
         // collapse it, because the layout's columns are fill_parent. There is no status bar
-        // window any more, so the shade now starts at the very top of the screen.
-        lp.height = Math.max(320, screenH - resolveNavigationBarHeight());
+        // window any more, so the shade now starts at the very top of the screen, and there is
+        // no navigation bar window either (the rail lives inside the launcher, PhoneWindowManager
+        // reserves zero inset), so subtracting navigation_bar_size left a 48 px dead strip.
+        lp.height = Math.max(320, screenH);
         lp.format = PixelFormat.TRANSLUCENT;
         lp.gravity = Gravity.TOP;
         lp.y = 0;
@@ -1700,24 +1583,6 @@ public class SystemUIService extends Service implements PhoneStatusBarView.Panel
     /** True while CarDeck HomeActivity is in the foreground. */
     private boolean isHomeForeground() {
         return com.android.systemui.ui.CarDeckSettings.getInt(this, "cardeck_home_foreground", 0) != 0;
-    }
-
-    private int resolveNavigationBarHeight() {
-        int id = getResources().getIdentifier("navigation_bar_size", "dimen", "com.android.systemui");
-        if (id <= 0) {
-            id = getResources().getIdentifier("navigation_bar_size", "dimen", getPackageName());
-        }
-        if (id > 0) {
-            try {
-                int px = getResources().getDimensionPixelSize(id);
-                if (px > 0) {
-                    return px;
-                }
-            } catch (Throwable ignored) {
-                // fall through to the default below
-            }
-        }
-        return 48;
     }
 }
 

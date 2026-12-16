@@ -58,7 +58,7 @@ class CarPlayBonjourDualStackTest {
             factory.`when`<JmDNS> { JmDNS.create(ipv6, "carplay-020000000002") }.thenReturn(v6)
             factory.`when`<JmDNS> { JmDNS.create(ipv4, "carplay-020000000002") }.thenReturn(v4)
             val bonjour = CarPlayBonjour(context, config, identity, ipv6.hostAddress, true,
-                additionalAddresses = listOf(ipv4))
+                additionalAddresses = listOf(ipv4), singleResponder = false)
             bonjour.start()
             assertTrue(bonjour.diagnosticSnapshot().contains("mdnsFamilies=IPv6,IPv4"))
             listOf(v6, v4).forEach { dns ->
@@ -86,7 +86,7 @@ class CarPlayBonjourDualStackTest {
         `when`(event.info).thenReturn(info)
         `when`(event.name).thenReturn("test-phone")
         CarPlayBonjour(context, config, identity, ipv6.hostAddress, true,
-            additionalAddresses = listOf(ipv4)).use { bonjour ->
+            additionalAddresses = listOf(ipv4), singleResponder = false).use { bonjour ->
             val listener = ReflectionHelpers.getField<ServiceListener>(bonjour, "interfaceListener")
             listener.serviceResolved(event)
             val queue = ReflectionHelpers.getField<java.util.concurrent.LinkedBlockingQueue<*>>(bonjour, "interfaceServices")
@@ -138,7 +138,7 @@ class CarPlayBonjourDualStackTest {
     @Test fun probesSelectMatchingLocalFamilyAndApplyIpv6InterfaceScope() {
         setup()
         val bonjour = CarPlayBonjour(context, config, identity, ipv6.hostAddress, true,
-            additionalAddresses = listOf(ipv4))
+            additionalAddresses = listOf(ipv4), singleResponder = false)
         fun invoke(name: String, target: InetAddress): InetAddress = ReflectionHelpers.callInstanceMethod(
             bonjour, name, ClassParameter.from(InetAddress::class.java, target))
         assertEquals(ipv4, invoke("sourceAddressFor", InetAddress.getByName("192.0.2.20")))
@@ -192,7 +192,7 @@ class CarPlayBonjourDualStackTest {
             factory.`when`<JmDNS> { JmDNS.create(ipv6, "carplay-020000000002") }.thenReturn(first)
             factory.`when`<JmDNS> { JmDNS.create(ipv4, "carplay-020000000002") }.thenReturn(second)
             val bonjour = CarPlayBonjour(context, config, identity, ipv6.hostAddress, true,
-                additionalAddresses = listOf(ipv4))
+                additionalAddresses = listOf(ipv4), singleResponder = false)
             assertThrows(IOException::class.java) { bonjour.start() }
             verify(first).close()
             verify(second).close()

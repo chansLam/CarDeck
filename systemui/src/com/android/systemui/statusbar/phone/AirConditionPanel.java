@@ -37,7 +37,7 @@ import com.android.systemui.ui.CarDeckTheme;
  * live signals: electric AC -> low, dual set temperatures -> high, otherwise medium.
  */
 public class AirConditionPanel implements AcSignalBridge.Listener {
-    private static final String TAG = "CarDeck.AirConditionPanel";
+    private static final String TAG = "CarDeck.ACPanel";
     private static final long TIMEOUT_MS = 3000L;
     static final float HI_TEMP = -2f;
     static final float LO_TEMP = -1f;
@@ -221,7 +221,7 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         WindowManager.LayoutParams lp = window.getAttributes();
         lp.token = null;
-        lp.type = 2010; // factory AirConditionPanel
+        lp.type = WindowManager.LayoutParams.TYPE_SYSTEM_ERROR; // factory AirConditionPanel
         lp.format = android.graphics.PixelFormat.TRANSLUCENT;
         // Factory box, 1:1: AirConditionPanel calls initDialog(view, 848|744, 172) and sets
         // lp.y = 486. The layout roots are sized to the same numbers, so the plate lands where
@@ -299,25 +299,16 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
 
     @Override
     public void onAcSignalsChanged() {
-        // Factory behaviour: a changed AC status raises the plate (subject to AcHudPolicy gates).
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    onAcSignalsChangedOnMain();
-                }
-            });
-            return;
-        }
-        onAcSignalsChangedOnMain();
+        onAcSignalsChanged(false, false);
     }
 
-    private void onAcSignalsChangedOnMain() {
-        if (mDialog != null && mDialog.isShowing()) {
-            refresh();
+    @Override
+    public void onAcSignalsChanged(boolean fanEvent, boolean modeEvent) {
+        if (!onMainThread()) {
+            mHandler.post(() -> onAcSignalsChanged(fanEvent, modeEvent));
             return;
         }
-        showIfUserAdjusted();
+        showIfUserAdjusted(fanEvent, modeEvent);
     }
 
     /** Explicit user-triggered open (gesture / tap / button). */
@@ -389,27 +380,32 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
                 + " R=" + CoagentAcBridge.INSTANCE.getRightTemperature()
                 + " electric=" + AcSignalBridge.get().getElectricLevel()
                 + " wind=" + AcSignalBridge.get().getWindLevel());
-        if (mDialog != null && mDialog.isShowing()) {
-            refresh();
-            return;
-        }
-        showIfUserAdjusted();
+        showIfUserAdjusted(false, false);
     }
 
-    /**
-     * Factory {@code AirConditionPanel.setDialogShow} trigger. The status manager already filters
-     * identical repeats, so a fan or set-point delta is the user turning something and the plate
-     * comes up unless one of the factory gates blocks it. A fan delta also means the user left
-     * AUTO, which is why it is allowed to bypass the high/medium AUTO mute.
-     */
-    private void showIfUserAdjusted() {
+    // Factory tx5/tx6 request display even on the first callback or a repeated value.
+    // Keep the delta fallback for snapshots and the separate temperature bridge.
+    private void showIfUserAdjusted(boolean fanEvent, boolean modeEvent) {
         int wind = AcSignalBridge.get().getWindLevel();
-        float left = CoagentAcBridge.INSTANCE.getLeftTemperature();
-        float right = CoagentAcBridge.INSTANCE.getRightTemperature();
-        int trigger = AcHudTrigger.classify(mShownWind, wind, mShownLeft, mShownRight, left, right);
+        // CoagentAcBridge is the primary set-point source, but on single-callback-slot ROMs it
+        // can be displaced; fall back to the AcSignalBridge CAN temperature so a knob turn still
+        // raises the plate. (No simulator fallback here: it must never look like a user change.)
+        float left = liveTemp(CoagentAcBridge.INSTANCE.getLeftTemperature(),
+                AcSignalBridge.get().getLeftTemp());
+        float right = liveTemp(CoagentAcBridge.INSTANCE.getRightTemperature(),
+                AcSignalBridge.get().getRightTemp());
+        int trigger = fanEvent ? AcHudTrigger.FAN : modeEvent ? AcHudTrigger.WIND_MODE
+                : AcHudTrigger.classify(mShownWind, wind, mShownLeft, mShownRight, left, right);
         mShownWind = wind;
         mShownLeft = left;
         mShownRight = right;
+        if (isShowing()) {
+            refresh();
+            if (trigger != AcHudTrigger.NONE && trigger != AcHudTrigger.BASELINE) {
+                resetTimeout();
+            }
+            return;
+        }
         if (trigger == AcHudTrigger.BASELINE) {
             Diag.data(mContext, "AC.gate.baseline",
                     "wind=" + wind + " L=" + left + " R=" + right);
@@ -421,14 +417,36 @@ public class AirConditionPanel implements AcSignalBridge.Listener {
         boolean manualFan = trigger == AcHudTrigger.FAN;
         Diag.data(mContext, "AC.gate.change", "trigger=" + trigger + " wind=" + wind
                 + " L=" + left + " R=" + right + " manualFan=" + manualFan);
-        if (!AcHudPolicy.allowNow(mContext, manualFan)) {
+        if (AcHudPolicy.isShadeOpen()) {
+            Diag.data(mContext, "AC.gate", "hold shade open");
             return;
         }
-        if (mDialog == null) {
-            buildDialog();
+        // The gates read the top task and two coagent.source values over binder; evaluate them
+        // off the main thread and raise the plate when the decision comes back.
+        AcHudPolicy.allowNowAsync(mContext, manualFan, new AcHudPolicy.Decision() {
+            @Override
+            public void onDecision(boolean allowed) {
+                if (!allowed || AcHudPolicy.isShadeOpen() || !isLiveInstance()) {
+                    return;
+                }
+                if (mDialog == null) {
+                    buildDialog();
+                }
+                refresh();
+                show();
+            }
+        });
+    }
+
+    private boolean isLiveInstance() {
+        synchronized (AirConditionPanel.class) {
+            return sInstance == this;
         }
-        refresh();
-        show();
+    }
+
+    /** Primary temperature when real, otherwise the secondary bridge's value (may be unset). */
+    static float liveTemp(float primary, float fallback) {
+        return isRealTemp(primary) ? primary : fallback;
     }
 
     /** Package-visible for unit tests: whether the floating AC dialog is currently visible. */

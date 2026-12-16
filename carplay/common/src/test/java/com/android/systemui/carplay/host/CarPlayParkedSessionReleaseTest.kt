@@ -146,6 +146,36 @@ class CarPlayParkedSessionReleaseTest {
     }
 
     @Test
+    fun parkedStopKeepsWaitersAndSessionSlotUntilSinkCloses() {
+        val owner = Any()
+        val sink = mock(AndroidMediaSink::class.java)
+        val controller = mock(CarPlayController::class.java)
+        val display = mock(CarPlaySessionDisplay::class.java)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(2)
+        doAnswer {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            null
+        }.`when`(sink).close()
+        assertTrue(CarPlayBackgroundSession.store(controller, sink, 800, 480, owner, display) { it() })
+        CarPlayBackgroundSession.park(owner)
+        CarPlayBackgroundSession.stop { finished.countDown() }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            CarPlayBackgroundSession.stop { finished.countDown() }
+            assertTrue(CarPlayBackgroundSession.isStopping())
+            assertEquals(2L, finished.count)
+            assertFalse(CarPlayBackgroundSession.store(controller, sink, 800, 480, owner, display) { it() })
+        } finally {
+            release.countDown()
+        }
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertFalse(CarPlayBackgroundSession.hasSession())
+    }
+
+    @Test
     fun anOlderShellCannotClearTheCurrentReconnectCallback() {
         val older = Any()
         val current = Any()

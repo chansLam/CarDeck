@@ -100,7 +100,9 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     private String mSearchQuery = "";
     private TvM3uParser.Channel mCurrentChannel;
     private int mCurrentSourceIndex = 0;
-    private int mPlayToken = 0;
+    private volatile int mPlayToken = 0;
+    private volatile int mSourceGeneration;
+    private boolean mResumed;
     private boolean mMuted = false;
     private boolean mDrawerVisible = true;
     private boolean mSurfaceReady = false;
@@ -220,6 +222,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onResume() {
         super.onResume();
+        mResumed = true;
         if (mIdleExitController != null) {
             mIdleExitController.cancel();
         }
@@ -237,6 +240,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     protected void onPause() {
+        mResumed = false;
         releasePlayer();
         if (mIdleExitController != null && !isChangingConfigurations()) {
             mIdleExitController.onPause();
@@ -252,6 +256,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     protected void onDestroy() {
+        mSourceGeneration++;
         if (mIdleExitController != null) {
             mIdleExitController.cancel();
         }
@@ -678,6 +683,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     // ------------------------------------------------------------------ Source Loading & Filtering
 
     private void loadSources(final String sourceId, final boolean forceNetwork) {
+        final int generation = ++mSourceGeneration;
         mRepo.setSelectedSourceId(sourceId);
         TvSourceRepository.SourcePreset preset = TvSourceRepository.findPreset(sourceId);
         mSourceStatusTv.setText("正在加载：" + preset.label + "…");
@@ -686,11 +692,12 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         mExecutor.execute(new Runnable() {
             @Override
             public void run() {
+                if (generation != mSourceGeneration) return;
                 final TvSourceRepository.LoadResult res = mRepo.fetchChannels(sourceId, forceNetwork);
                 mMain.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (isFinishing()) return;
+                        if (isFinishing() || generation != mSourceGeneration) return;
                         mAllChannels.clear();
                         mAllChannels.addAll(res.channels);
                         applyFilterAndRefreshList();
@@ -711,8 +718,8 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
                             showCenterStatus(false, "请选择左侧频道开始观看");
                         }
                         // If we loaded from cache on startup, quietly refresh in background once
-                        if (res.fromCache && !forceNetwork && !mAllChannels.isEmpty()) {
-                            refreshSilently(sourceId);
+                        if (res.refreshNeeded && !mAllChannels.isEmpty()) {
+                            refreshSilently(sourceId, generation);
                         }
                     }
                 });
@@ -720,16 +727,17 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
-    private void refreshSilently(final String sourceId) {
+    private void refreshSilently(final String sourceId, final int generation) {
         mExecutor.execute(new Runnable() {
             @Override
             public void run() {
+                if (generation != mSourceGeneration) return;
                 final TvSourceRepository.LoadResult fresh = mRepo.fetchChannels(sourceId, true);
                 if (fresh.fromCache || fresh.channels.isEmpty()) return;
                 mMain.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (isFinishing() || !sourceId.equals(mRepo.getSelectedSourceId())) return;
+                        if (isFinishing() || generation != mSourceGeneration) return;
                         mAllChannels.clear();
                         mAllChannels.addAll(fresh.channels);
                         applyFilterAndRefreshList();
@@ -817,7 +825,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         ensureSurfaceView();
         mCurrentChannel = ch;
         mCurrentSourceIndex = Math.max(0, Math.min(sourceIndex, ch.sources.size() - 1));
-        mPlayToken++;
+        releasePlayer();
         mPlayStartUptimeMs = SystemClock.uptimeMillis();
         mFirstFrameLoggedForPlay = false;
         final int token = mPlayToken;
@@ -827,22 +835,19 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         showCenterStatus(true, "正在缓冲 " + ch.name
                 + "（线路 " + (mCurrentSourceIndex + 1) + "/" + ch.sources.size() + "）…");
 
-        if (!mSurfaceReady) {
-            return;
-        }
-
-        releasePlayer();
+        if (!mResumed || !mSurfaceReady) return;
         final TvM3uParser.StreamSource src = ch.sources.get(mCurrentSourceIndex);
 
         // Prepare proxy URL on dedicated executor (so channel list refresh never stalls playback)
         mProxyExecutor.execute(new Runnable() {
             @Override
             public void run() {
+                if (token != mPlayToken) return;
                 final String playableUrl = mProxy.wrapUrl(src.url, src.userAgent, src.referer);
                 mMain.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (isFinishing() || token != mPlayToken || !mSurfaceReady) return;
+                        if (!mResumed || isFinishing() || token != mPlayToken || !mSurfaceReady) return;
                         startMediaPlayer(playableUrl, token);
                     }
                 });
@@ -909,8 +914,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
                 public boolean onError(MediaPlayer mediaPlayer, int what, int extra) {
                     if (token != mPlayToken) return true;
                     mMain.removeCallbacks(mPrepareTimeoutTask);
-                    Log.w(TAG, "MediaPlayer error what=" + what + " extra=" + extra
-                            + " url=" + playableUrl);
+                    Log.w(TAG, "MediaPlayer error what=" + what + " extra=" + extra);
                     tryNextSourceOrReport("线路播放失败 (" + what + ")");
                     return true;
                 }
@@ -921,7 +925,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
             mMain.removeCallbacks(mPrepareTimeoutTask);
             mMain.postDelayed(mPrepareTimeoutTask, PLAY_PREPARE_TIMEOUT_MS);
         } catch (Throwable t) {
-            Log.w(TAG, "startMediaPlayer failed", t);
+            Log.w(TAG, "startMediaPlayer failed: " + t.getClass().getSimpleName());
             tryNextSourceOrReport("无法打开视频流");
         }
     }
@@ -949,6 +953,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void releasePlayer() {
+        mPlayToken++;
         mMain.removeCallbacks(mPrepareTimeoutTask);
         MediaPlayer mp = mPlayer;
         mPlayer = null;
@@ -1004,7 +1009,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         mSurfaceReady = true;
-        if (mCurrentChannel != null && mPlayer == null) {
+        if (mResumed && mCurrentChannel != null && mPlayer == null) {
             playChannel(mCurrentChannel, mCurrentSourceIndex);
         }
     }

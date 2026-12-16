@@ -13,7 +13,7 @@ import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.robolectric.shadows.ShadowMediaCodecList
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], manifest = Config.NONE)
+@Config(shadows = [DecoderListShadow::class], sdk = [29], manifest = Config.NONE)
 class CarPlayRotationTest {
     @Before fun setup() { ShadowMediaCodecList.reset() }
     @After fun cleanup() { ShadowMediaCodecList.reset() }

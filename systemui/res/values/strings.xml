@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="config_statusBarComponent">com.android.systemui.statusbar.phone.PhoneStatusBar</string>
-    <string name="system_ui_date_pattern">@android:string/config_systemCallStreaming</string>
+    <string name="config_statusBarComponent" translatable="false">com.android.systemui.statusbar.phone.PhoneStatusBar</string>
+    <string name="system_ui_date_pattern">EEEE, MMM d</string>
+    <string name="status_bar_date_formatter">%2$s\n%1$s</string>
     <string name="app_label">System UI</string>
     <string name="status_bar_clear_all_button">Clear</string>
     <string name="status_bar_recent_remove_item_title">Remove from list</string>
@@ -24,8 +25,8 @@ Use only the supplied charger."</string>
     <string name="status_bar_settings_mute_label">MUTE</string>
     <string name="status_bar_settings_auto_brightness_label">AUTO</string>
     <string name="status_bar_settings_notifications">Notifications</string>
-    <string name="status_bar_settings_battery_meter_format">%d%%</string>
-    <string name="status_bar_network_name_separator">|</string>
+    <string name="status_bar_settings_battery_meter_format" translatable="false">%d%%</string>
+    <string name="status_bar_network_name_separator" translatable="false">|</string>
     <string name="bluetooth_tethered">Bluetooth tethered</string>
     <string name="status_bar_input_method_settings_configure_input_methods">Set up input methods</string>
     <string name="status_bar_use_physical_keyboard">Physical keyboard</string>
@@ -183,20 +184,20 @@ If you re-enable data, you may be charged by the operator."</string>
     <string name="quick_settings_wifi_off_label">Wi-Fi Off</string>
     <string name="quick_settings_remote_display_no_connection_label">Cast Screen</string>
     <string name="quick_settings_brightness_dialog_auto_brightness_label">AUTO</string>
-    <string name="battery_meter_very_low_overlay_symbol">!</string>
+    <string name="battery_meter_very_low_overlay_symbol" translatable="false">!</string>
     <string name="ssl_ca_cert_warning">"Network may
 be monitored"</string>
-    <string name="digit_zero">0</string>
-    <string name="digit_one">1</string>
-    <string name="digit_two">2</string>
-    <string name="digit_three">3</string>
-    <string name="digit_four">4</string>
-    <string name="digit_five">5</string>
-    <string name="digit_six">6</string>
-    <string name="digit_seven">7</string>
-    <string name="digit_eight">8</string>
-    <string name="digit_nine">9</string>
-    <string name="digit_ten">10</string>
+    <string name="digit_zero" translatable="false">0</string>
+    <string name="digit_one" translatable="false">1</string>
+    <string name="digit_two" translatable="false">2</string>
+    <string name="digit_three" translatable="false">3</string>
+    <string name="digit_four" translatable="false">4</string>
+    <string name="digit_five" translatable="false">5</string>
+    <string name="digit_six" translatable="false">6</string>
+    <string name="digit_seven" translatable="false">7</string>
+    <string name="digit_eight" translatable="false">8</string>
+    <string name="digit_nine" translatable="false">9</string>
+    <string name="digit_ten" translatable="false">10</string>
     <string name="volon">声音开启</string>
     <string name="voloff">声音关闭</string>
     <string name="myphone">我的iPhone</string>
@@ -232,8 +233,8 @@ be monitored"</string>
     <string name="usb_connected">USB Connected</string>
     <string name="usb_charge">Charging preferred</string>
     <string name="usb_data">Data preferred</string>
-    <string name="temp_wt">0</string>
-    <string name="celsius">℃</string>
+    <string name="temp_wt" translatable="false">0</string>
+    <string name="celsius" translatable="false">℃</string>
     <string name="no_notifications">no notifications</string>
     <string name="smart_ventilate_text">车内温度偏高，建议开启智能通风</string>
     <string name="smart_ventilate_title">智能通风</string>
@@ -242,13 +243,15 @@ be monitored"</string>
     <string name="u_disk_insert">U disk has been inserted</string>
     <string name="u_disk_not_insert">U disk is not inserted</string>
     <string name="usb_reading">USB Loading...</string>
+    <string name="tip_now_mute">The system is muted. Turn the sound back on to hear audio.</string>
+    <string name="usb_removed">USB device removed</string>
     <!-- CarDeck v2 SystemUI copy -->
     <string name="cardeck_v2_shade_title">控制中心</string>
     <string name="cardeck_v2_shade_notify_title">通知</string>
     <string name="cardeck_v2_clear_all">全部清除</string>
     <string name="cardeck_v2_notify_empty">暂无通知</string>
-<string name="cardeck_v2_recents_title">最近任务</string>
-<string name="cardeck_v2_recents_empty">暂无最近任务</string>
+    <string name="cardeck_v2_recents_title">最近任务</string>
+    <string name="cardeck_v2_recents_empty">暂无最近任务</string>
     <string name="cardeck_v2_toggle_wifi">无线网络</string>
     <string name="cardeck_v2_toggle_bt">蓝牙</string>
     <string name="cardeck_v2_toggle_mute">静音</string>

@@ -87,6 +87,56 @@ public final class DiskCacheStore {
         }
     }
 
+    /** Caller owns the stream. Opening the file before checking its size pins one version. */
+    FileInputStream openEntry(String key) throws IOException {
+        if (key == null || key.isEmpty()) return null;
+        File file = fileForKey(key);
+        if (!file.isFile()) return null;
+        FileInputStream input = new FileInputStream(file);
+        try {
+            long size = input.getChannel().size();
+            if (size > 0 && size <= mMaxFileBytes) {
+                file.setLastModified(System.currentTimeMillis());
+                return input;
+            }
+        } catch (IOException | RuntimeException e) {
+            input.close();
+            throw e;
+        }
+        input.close();
+        return null;
+    }
+
+    interface Encoder {
+        boolean encode(java.io.OutputStream output) throws IOException;
+    }
+
+    /** Stream large entries into a sibling temp file. Only publish a complete, bounded entry. */
+    boolean putStream(String key, Encoder encoder) throws IOException {
+        if (key == null || key.isEmpty() || encoder == null) return false;
+        if (!mRootDir.isDirectory() && !mRootDir.mkdirs() && !mRootDir.isDirectory()) return false;
+        File tmp = File.createTempFile("cache-", ".tmp", mRootDir);
+        try {
+            try (java.io.BufferedOutputStream output = new java.io.BufferedOutputStream(
+                    new FileOutputStream(tmp), 32768)) {
+                if (!encoder.encode(output)) return false;
+            }
+            long size = tmp.length();
+            if (size <= 0 || size > mMaxFileBytes) return false;
+            synchronized (mLock) {
+                File target = fileForKey(key);
+                long previous = target.length();
+                if (!tmp.renameTo(target)) return false;
+                mTrackedBytes = mTrackedBytes < 0L ? scanTotalBytesLocked()
+                        : Math.max(0L, mTrackedBytes - previous) + size;
+                if (mTrackedBytes > mMaxTotalBytes) evictIfNeededLocked();
+                return true;
+            }
+        } finally {
+            tmp.delete();
+        }
+    }
+
     /** Returns true if a valid cached entry exists for {@code key}. */
     public boolean contains(String key) {
         if (key == null || key.isEmpty()) {

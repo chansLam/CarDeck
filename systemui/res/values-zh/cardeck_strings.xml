@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="system_ui_date_pattern">M月d日 EEEE</string>
+    <string name="accessibility_battery_level">电量 %d%%</string>
+    <string name="volon">声音开启</string>
+    <string name="voloff">声音关闭</string>
+    <string name="myphone">我的iPhone</string>
+    <string name="unreadmesg">2条消息</string>
+    <string name="message">消息</string>
+    <string name="appName">应用名称</string>
+    <string name="smart_ventilate_title">智能通风</string>
+    <string name="smart_ventilate_action">去开启</string>
+    <string name="cardeck_v2_shade_title">控制中心</string>
+    <string name="cardeck_v2_shade_notify_title">通知</string>
+    <string name="cardeck_v2_clear_all">全部清除</string>
+    <string name="cardeck_v2_notify_empty">暂无通知</string>
+    <string name="cardeck_v2_recents_title">最近任务</string>
+    <string name="cardeck_v2_recents_empty">暂无最近任务</string>
+    <string name="cardeck_v2_toggle_wifi">无线网络</string>
+    <string name="cardeck_v2_toggle_bt">蓝牙</string>
+    <string name="cardeck_v2_toggle_mute">静音</string>
+    <string name="cardeck_v2_toggle_screen">息屏</string>
+    <string name="cardeck_v2_demo_notify_title">导航已就绪</string>
+    <string name="cardeck_v2_demo_notify_text">车机版高德已下载离线地图，可直接开始导航</string>
+    <string name="option_light_title">大灯高度</string>
+</resources>

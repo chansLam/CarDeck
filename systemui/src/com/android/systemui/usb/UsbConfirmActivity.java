@@ -51,12 +51,6 @@ public class UsbConfirmActivity extends Activity {
         if (device == null) {
             return "USB 配件";
         }
-        if (Build.VERSION.SDK_INT >= 21) {
-            String product = device.getProductName();
-            if (product != null && product.length() > 0) {
-                return product;
-            }
-        }
         String name = device.getDeviceName();
         return (name != null && name.length() > 0) ? name : "USB 设备";
     }

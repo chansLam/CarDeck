@@ -67,12 +67,6 @@ public class UsbPermissionActivity extends Activity {
         if (device == null) {
             return "USB";
         }
-        if (Build.VERSION.SDK_INT >= 21) {
-            String product = device.getProductName();
-            if (product != null && product.length() > 0) {
-                return product;
-            }
-        }
         String name = device.getDeviceName();
         return (name != null && name.length() > 0) ? name : "USB";
     }

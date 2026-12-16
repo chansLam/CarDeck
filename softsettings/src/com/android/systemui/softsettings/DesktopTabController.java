@@ -25,7 +25,6 @@ import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.HomeMetrics;
 
 import java.io.File;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -38,7 +37,7 @@ import java.util.List;
  */
 final class DesktopTabController {
 
-    private static final String TAG = "CarDeck.Settings.Desktop";
+    private static final String TAG = "CarDeck.DesktopPrefs";
 
     /** Theme dropdown labels: index 0 = follow factory driving mode, 1..3 = manual themes. */
     private static final String[] THEME_DROPDOWN_LABELS = {
@@ -105,6 +104,7 @@ final class DesktopTabController {
     private Bitmap mLocalThumbBitmap;
     private String mLocalThumbPath = "";
     private int mLocalThumbSeq;
+    private final android.util.SparseArray<Object> mWallpaperRequests = new android.util.SparseArray<>();
 
     private LinearLayout mOnlineControlsRow;
     private HorizontalScrollView mCategoryScroll;
@@ -113,7 +113,7 @@ final class DesktopTabController {
     private TextView mOnlineStatus;
     private HorizontalScrollView mOnlineGalleryScroll;
     private LinearLayout mOnlineRowSingle;
-    private final List<Bitmap> mOnlineThumbBitmaps = new ArrayList<Bitmap>();
+    private String mPendingOnlineKey = "";
     private int mOnlineRequestSeq;
 
     private DesktopPreviewView mPreview;
@@ -686,6 +686,7 @@ final class DesktopTabController {
                 @Override
                 public void onClick(View v) {
                     int tid = resolveBgTargetThemeId();
+                    if (!CarDeckSettings.BG_ONLINE.equals(source)) mWallpaperRequests.remove(tid);
                     CarDeckSettings.putString(mActivity, CarDeckSettings.bgSourceKey(tid), source);
                     mHost.onThemeOrAppearanceChanged();
                     if (CarDeckSettings.BG_ONLINE.equals(source)) {
@@ -837,7 +838,6 @@ final class DesktopTabController {
                     int tid = resolveBgTargetThemeId();
                     CarDeckSettings.putString(mActivity, CarDeckSettings.bgOnlineModeKey(tid), mode);
                     refresh();
-                    fetchOnlineGallery(true);
                 }
             });
             mOnlineModeChips[i] = c;
@@ -968,6 +968,7 @@ final class DesktopTabController {
     void onLocalBgPicked(String path) {
         if (TextUtils.isEmpty(path)) return;
         int tid = resolveBgTargetThemeId();
+        mWallpaperRequests.remove(tid);
         CarDeckSettings.putString(mActivity, CarDeckSettings.bgImageKey(tid), path);
         CarDeckSettings.putString(mActivity, CarDeckSettings.bgSourceKey(tid), CarDeckSettings.BG_LOCAL);
         mHost.onThemeOrAppearanceChanged();
@@ -1073,6 +1074,7 @@ final class DesktopTabController {
             // Cancel any in-flight online gallery callback so a stale response can never
             // unhide the online strip while Default or Local background mode is active.
             ++mOnlineRequestSeq;
+            mPendingOnlineKey = "";
             mOnlineGalleryScroll.setVisibility(View.GONE);
             mOnlineStatus.setVisibility(View.GONE);
         }
@@ -1111,6 +1113,8 @@ final class DesktopTabController {
             return;
         }
         final int seq = ++mLocalThumbSeq;
+        mLocalThumb.setImageBitmap(null);
+        recycleLocalThumb();
         mLocalThumbPath = path;
         com.android.systemui.perf.CarDeckBgPool.execute(new Runnable() {
             @Override
@@ -1159,6 +1163,7 @@ final class DesktopTabController {
         String base = CarDeckSettings.getString(mActivity, CarDeckSettings.KEY_ONLINE_BASE);
         String query = resolveActiveOnlineQuery(mode);
         final String reqKey = buildOnlineRequestKey(mode);
+        if (reqKey.equals(mPendingOnlineKey)) return;
         if (!force && reqKey.equals(mLoadedOnlineKey) && mOnlineRowSingle.getChildCount() > 0) {
             mOnlineStatus.setVisibility(View.GONE);
             mOnlineGalleryScroll.setVisibility(View.VISIBLE);
@@ -1166,7 +1171,9 @@ final class DesktopTabController {
         }
 
         final int seq = ++mOnlineRequestSeq;
-        mLoadedOnlineKey = reqKey;
+        mPendingOnlineKey = reqKey;
+        mLoadedOnlineKey = "";
+        clearOnlineThumbs();
         OnlineGallery.markGalleryOpened();
         mOnlineGalleryScroll.setVisibility(View.GONE);
         mOnlineStatus.setText("正在加载在线壁纸…");
@@ -1176,6 +1183,7 @@ final class DesktopTabController {
             @Override
             public void onResult(List<OnlineGallery.GalleryItem> items, String statusMessage) {
                 if (seq != mOnlineRequestSeq || mActivity.isFinishing()) return;
+                mPendingOnlineKey = "";
                 if (!CarDeckSettings.BG_ONLINE.equals(
                         CarDeckSettings.getBgSource(mActivity, resolveBgTargetThemeId()))) {
                     return;
@@ -1191,6 +1199,7 @@ final class DesktopTabController {
                 }
                 mOnlineStatus.setVisibility(View.GONE);
                 mOnlineGalleryScroll.setVisibility(View.VISIBLE);
+                mLoadedOnlineKey = reqKey;
                 for (int i = 0; i < items.size(); i++) {
                     View tile = buildOnlineThumbTile(items.get(i));
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -1212,11 +1221,16 @@ final class DesktopTabController {
             @Override
             public void onClick(View v) {
                 final int targetTid = resolveBgTargetThemeId();
+                // A later selection for the same theme supersedes this download.
+                final Object request = new Object();
+                mWallpaperRequests.put(targetTid, request);
                 mUi.toast("正在下载壁纸…");
                 OnlineGallery.downloadWallpaper(mActivity, item, new OnlineGallery.DownloadCallback() {
                     @Override
                     public void onResult(File file, String statusMessage) {
-                        if (mActivity.isFinishing()) return;
+                        if (mWallpaperRequests.get(targetTid) != request) return;
+                        mWallpaperRequests.remove(targetTid);
+                        if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
                         if (file == null) {
                             mUi.toast(TextUtils.isEmpty(statusMessage) ? "下载失败" : statusMessage);
                             return;
@@ -1257,11 +1271,7 @@ final class DesktopTabController {
             @Override
             public void onBitmap(Bitmap bitmap) {
                 if (bitmap == null || bitmap.isRecycled()) return;
-                if (mActivity.isFinishing()) {
-                    return;
-                }
-                // Bitmaps are owned by OnlineGallery's shared 8 MB LruCache; never recycle directly.
-                mOnlineThumbBitmaps.add(bitmap);
+                if (mActivity.isFinishing() || tile.getParent() != mOnlineRowSingle) return;
                 iv.setImageBitmap(bitmap);
             }
         });
@@ -1283,10 +1293,12 @@ final class DesktopTabController {
     private void clearOnlineThumbs() {
         if (mOnlineRowSingle != null) mOnlineRowSingle.removeAllViews();
         // Do NOT recycle bitmaps here: they live in OnlineGallery's 8 MB memory LRU cache.
-        mOnlineThumbBitmaps.clear();
     }
 
     void destroy() {
+        ++mLocalThumbSeq;
+        ++mOnlineRequestSeq;
+        mWallpaperRequests.clear();
         recycleLocalThumb();
         clearOnlineThumbs();
         if (mPkgReceiver != null) {

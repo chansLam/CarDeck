@@ -7,6 +7,7 @@ import android.provider.Settings;
 import android.util.AttributeSet;
 import android.util.Log;
 import android.view.Display;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.ImageView;
@@ -18,6 +19,7 @@ import com.android.systemui.R;
 import com.android.systemui.bridge.InputBridge;
 import com.android.systemui.car.CarAppLauncher;
 import com.android.systemui.car.CarApps;
+import com.android.systemui.car.CarPackages;
 import com.android.systemui.statusbar.policy.DeadZone;
 import com.android.systemui.statusbar.policy.KeyButtonView;
 import com.android.systemui.ui.CarDeckTheme;
@@ -36,7 +38,21 @@ import com.android.systemui.ui.GlassSurface;
  * not installed (AVD).
  */
 public class NavigationBarView extends LinearLayout {
-    private static final String TAG = "CarDeck.NavigationBarView";
+    private static final String TAG = "CarDeck.NavBarView";
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            try {
+                getContext().sendBroadcast(new Intent(CarPackages.SPEECH + ".action.RECEIVE_EXIT_SPEECH")
+                        .setPackage(CarPackages.SPEECH)
+                        .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY));
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "Speech overlay dismissal unavailable", unavailable);
+            }
+        }
+        return super.onInterceptTouchEvent(event);
+    }
 
     // StatusBarManager disable bits (API 19 values)
     public static final int DISABLE_HOME = 0x00200000;

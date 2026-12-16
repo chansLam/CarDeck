@@ -49,17 +49,14 @@ class ProcessExitDiagnosticsTest {
         }
     }
 
-    @Test @Config(sdk = [30]) fun onlyOwnPackageAndThreeRecentExitsAreRequested() {
-        val app = RuntimeEnvironment.getApplication()
+    @Test @Config(sdk = [30]) fun newerHostsDoNotQueryProcessHistoryEither() {
         val manager = mock(ActivityManager::class.java)
-        `when`(manager.getHistoricalProcessExitReasons(app.packageName, 0, 3)).thenReturn(emptyList())
-        val context = object : ContextWrapper(app) {
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getSystemService(name: String): Any? =
                 if (name == Context.ACTIVITY_SERVICE) manager else super.getSystemService(name)
         }
-        assertTrue(ProcessExitDiagnostics.report(context).contains("available=true count=0"))
-        verify(manager).getHistoricalProcessExitReasons(app.packageName, 0, 3)
-        verifyNoMoreInteractions(manager)
+        assertTrue(ProcessExitDiagnostics.report(context).contains("available=false"))
+        verifyNoInteractions(manager)
     }
 
     @Test fun missingFutureTimestampsAndUnknownReasonsRemainUnknown() {

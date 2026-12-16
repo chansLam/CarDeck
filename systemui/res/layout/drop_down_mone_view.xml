@@ -23,7 +23,7 @@
             android:paddingStart="28.0px" android:paddingEnd="20.0px">
             <TextView android:id="@id/cardeck_shade_title" android:text="@string/cardeck_v2_shade_title" android:tag="fg_primary"
                 android:textSize="32.0px" android:textColor="@color/cardeck_text_primary"
-                android:letterSpacing="0.06" android:singleLine="true"
+                android:singleLine="true"
                 android:layout_width="0.0px" android:layout_height="wrap_content"
                 android:layout_weight="1.0" />
             <TextView android:id="@id/cardeck_shade_mode" android:tag="fg_secondary" android:textSize="19.0px"
@@ -186,7 +186,7 @@
             android:layout_width="fill_parent" android:layout_height="56.0px"
             android:paddingStart="24.0px" android:paddingEnd="24.0px">
             <TextView android:text="@string/cardeck_v2_shade_notify_title" android:tag="fg_primary" android:textSize="28.0px"
-                android:textColor="@color/cardeck_text_primary" android:letterSpacing="0.04"
+                android:textColor="@color/cardeck_text_primary"
                 android:singleLine="true" android:layout_width="0.0px"
                 android:layout_height="wrap_content" android:layout_weight="1.0" />
             <TextView android:id="@id/cardeck_shade_notify_count" android:tag="fg_accent" android:textSize="20.0px"

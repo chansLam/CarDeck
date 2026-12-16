@@ -603,11 +603,6 @@ final class AboutTabController {
                 Throwable error = null;
                 try {
                     CarPlayDiagnostics.requestFlushLogs(appCtx);
-                    try {
-                        Thread.sleep(120L);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                    }
                     report = buildUnifiedDiagnosticReport(appCtx);
                     saved = CarPlayDiagnostics.saveReport(appCtx, fileName, report, preferredRoot);
                     if (report != null) {
@@ -1102,7 +1097,7 @@ final class AboutTabController {
                 dismissFactoryProgress();
                 refreshBackupUi();
                 new AlertDialog.Builder(mActivity)
-                        .setTitle("已取消卸载")
+                        .setTitle(replacedThisBuild ? "已卸载" : "已取消卸载")
                         .setMessage(summary)
                         .setPositiveButton("确定", null)
                         .show();

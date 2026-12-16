@@ -153,10 +153,10 @@ class VideoDecoderIdrHoldTest {
         keyFrameRequests.set(0)
 
         sink.setSurface(110, b)
-        // Wait for the IDR hold timeout to trigger a decoder rebuild on the worker loop.
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-        while (System.nanoTime() < deadline && fakeCodec.configuredSurfaces.size < configsBefore + 2) {
-            Thread.sleep(20)
+        // onConfigured runs inside configureDecoder, before the worker requests the next IDR.
+        // Keep the original deadline and wait for both observable effects of recovery.
+        awaitUntil(timeoutMs = 3_000L) {
+            fakeCodec.configuredSurfaces.size >= configsBefore + 2 && keyFrameRequests.get() >= 2
         }
 
         assertTrue(

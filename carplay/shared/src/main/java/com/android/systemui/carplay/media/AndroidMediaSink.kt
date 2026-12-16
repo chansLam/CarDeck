@@ -375,12 +375,13 @@ class AndroidMediaSink(
             }
             videoDecoder(type) to mirrorDecoders(type)
         }
-        targets.first.submit(naluBytes, count, senderNanos, arrivalNanos)
+        // submit transfers ownership and may recycle the buffer synchronously.
         targets.second.forEach { mirror ->
             val copy = VideoFrameBuffers.take(count)
             naluBytes.copyInto(copy, 0, 0, count)
             mirror.submit(copy, count, senderNanos, arrivalNanos)
         }
+        targets.first.submit(naluBytes, count, senderNanos, arrivalNanos)
     }
 
     override fun onVideoFrameDropped(type: Int) {

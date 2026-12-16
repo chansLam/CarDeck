@@ -62,12 +62,8 @@ class WifiScanPauseTest {
     }
 
     @Test
-    fun readsTheTransactionCodeFromTheFramework() {
-        val expected = Class.forName("android.net.wifi.IWifiManager\$Stub")
-            .getDeclaredField("TRANSACTION_enableWifiConnectivityManager")
-            .apply { isAccessible = true }
-            .getInt(null)
-        assertEquals(expected, WifiScanPause.enableConnectivityManagerTransaction())
+    fun neverUsesAndroidTenBinderTransactionsOnKitkatBuilds() {
+        assertNull(WifiScanPause.enableConnectivityManagerTransaction())
     }
 
     @Test

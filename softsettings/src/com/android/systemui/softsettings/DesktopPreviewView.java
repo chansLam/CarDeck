@@ -438,7 +438,10 @@ final class DesktopPreviewView extends FrameLayout {
         mBlurPendingKey = key;
         final int gen = ++mBlurGen;
         final CarDeckTheme.Palette pal = mPalette;
-        final Bitmap bmp = mWallpaper.getCurrentBitmap();
+        // WallpaperView owns (and recycles on the main thread) its current bitmap; reading it from
+        // BLUR_WORKER raced a wallpaper swap / detach. Take a tiny centre-crop copy here instead
+        // (160x60, a few hundred microseconds) and let the worker own that copy outright.
+        final Bitmap bmp = snapshotForBlur(mWallpaper.getCurrentBitmap());
         BLUR_WORKER.execute(new Runnable() {
             @Override
             public void run() {
@@ -446,6 +449,9 @@ final class DesktopPreviewView extends FrameLayout {
                 if (bmp != null && !bmp.isRecycled()) {
                     int veil = pal.night ? BackdropBlur.VEIL_NIGHT : BackdropBlur.VEIL_DAY;
                     built = BackdropBlur.createBlurredCopy(bmp, BLUR_W, BLUR_H, BLUR_RADIUS, veil);
+                }
+                if (bmp != null && !bmp.isRecycled()) {
+                    bmp.recycle();
                 }
                 if (built == null) {
                     built = BackdropBlur.renderProceduralBlurred(pal, BLUR_W, BLUR_H, BLUR_RADIUS);
@@ -474,6 +480,31 @@ final class DesktopPreviewView extends FrameLayout {
                 });
             }
         });
+    }
+
+    /** Main thread: centre-crop {@code src} into a private BLUR_W x BLUR_H bitmap, or null. */
+    private static Bitmap snapshotForBlur(Bitmap src) {
+        if (src == null || src.isRecycled()) {
+            return null;
+        }
+        try {
+            int bw = src.getWidth();
+            int bh = src.getHeight();
+            if (bw <= 0 || bh <= 0) {
+                return null;
+            }
+            Bitmap out = Bitmap.createBitmap(BLUR_W, BLUR_H, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(out);
+            float scale = Math.max((float) BLUR_W / bw, (float) BLUR_H / bh);
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.setScale(scale, scale);
+            m.postTranslate((BLUR_W - bw * scale) * 0.5f, (BLUR_H - bh * scale) * 0.5f);
+            c.drawBitmap(src, m, new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG | android.graphics.Paint.FILTER_BITMAP_FLAG));
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private void recyclePreviewBlur() {

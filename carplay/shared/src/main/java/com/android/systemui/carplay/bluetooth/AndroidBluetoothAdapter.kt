@@ -62,27 +62,40 @@ class AndroidBluetoothAdapter(
         adapter?.isEnabled == true
     }.getOrDefault(false)
 
+    // KitKat uses manifest BLUETOOTH and BLUETOOTH_ADMIN for these adapter calls.
+    @android.annotation.SuppressLint("MissingPermission")
     override fun enable(): Boolean = runCatching {
         val a = adapter ?: return false
         if (a.isEnabled) {
             return true
         }
-        a.enable()
+        if (!BluetoothCompat.canScan(context)) return false
+        try {
+            a.enable()
+        } catch (_: SecurityException) {
+            false
+        }
     }.getOrDefault(false)
 
     override fun getAdapterName(): String = adapterName
 
+    @android.annotation.SuppressLint("MissingPermission")
     override fun getPairedDevices(): List<CarPlayBluetoothDevice> {
         val a = adapter ?: return emptyList()
-        return runCatching {
-            (a.bondedDevices ?: emptySet()).map { device ->
+        return try {
+            a.bondedDevices.orEmpty().map { device ->
                 CarPlayBluetoothDevice(
                     name = device.name ?: "Unknown",
                     address = device.address,
                     isConnected = isDeviceConnected(device)
                 )
             }
-        }.getOrDefault(emptyList())
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (_: RuntimeException) {
+            // Some OEM stacks fail while the adapter is turning off.
+            emptyList()
+        }
     }
 
     override fun getConnectedDevice(): CarPlayBluetoothDevice? {
@@ -115,7 +128,7 @@ class AndroidBluetoothAdapter(
         val device = a.getRemoteDevice(deviceAddress)
         val serviceUuid = UUID.fromString(uuid)
         // Discovery holds the radio; SDP and socket connect both stall until it stops.
-        runCatching { a.cancelDiscovery() }
+        cancelDiscoveryIfAllowed(a)
         if (device.bondState != BluetoothDevice.BOND_BONDED) {
             runCatching { ensureClassicBond(device) }
         }
@@ -198,7 +211,7 @@ class AndroidBluetoothAdapter(
             address = device.address,
             timeoutMillis = 8_000L,
         ) {
-            runCatching { adapter.cancelDiscovery() }
+            cancelDiscoveryIfAllowed(adapter)
             runCatching { device.fetchUuidsWithSdp() }.getOrDefault(false)
         }
         return serviceCached(device, uuid)
@@ -233,6 +246,18 @@ class AndroidBluetoothAdapter(
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun cancelDiscoveryIfAllowed(adapter: BluetoothAdapter) {
+        if (!BluetoothCompat.canScan(context)) return
+        try {
+            adapter.cancelDiscovery()
+        } catch (_: SecurityException) {
+            // Scan permission can be revoked independently of RFCOMM access.
+        } catch (_: RuntimeException) {
+            // Discovery cancellation is best effort on OEM Bluetooth stacks.
+        }
+    }
+
     private fun connectSocket(
         device: BluetoothDevice,
         adapter: BluetoothAdapter,
@@ -245,7 +270,7 @@ class AndroidBluetoothAdapter(
         val latch = CountDownLatch(1)
         Thread({
             try {
-                runCatching { adapter.cancelDiscovery() }
+                cancelDiscoveryIfAllowed(adapter)
                 socket.connect()
             } catch (t: Throwable) {
                 result.set(t)

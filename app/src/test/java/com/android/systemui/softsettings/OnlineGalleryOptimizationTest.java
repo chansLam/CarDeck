@@ -48,6 +48,32 @@ public class OnlineGalleryOptimizationTest {
     }
 
     @Test
+    public void failedThumbTaskReleasesWaitersAndAllowsRetry() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        byte[] png = createSamplePngBytes(100, 80);
+        OnlineGallery.resetForTest(diskStore, (url, maxBytes) -> {
+            if (attempts.incrementAndGet() == 1) throw new IllegalStateException("test failure");
+            return new OnlineGallery.HttpResult(true, png, null);
+        });
+        for (int i = 0; i < 2; i++) {
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicReference<Bitmap> result = new AtomicReference<>();
+            OnlineGallery.loadThumb("https://example.invalid/retry.jpg", bmp -> {
+                result.set(bmp);
+                done.countDown();
+            });
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (done.getCount() > 0 && System.nanoTime() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                Thread.sleep(10);
+            }
+            assertEquals(0, done.getCount());
+            assertEquals(i == 1, result.get() != null);
+        }
+        assertEquals(2, attempts.get());
+    }
+
+    @Test
     public void concurrentThumbRequestsDeduplicateAndHitMemoryLru() throws Exception {
         final byte[] pngBytes = createSamplePngBytes(640, 240);
         final AtomicInteger networkCalls = new AtomicInteger(0);
@@ -109,6 +135,23 @@ public class OnlineGalleryOptimizationTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle();
         assertEquals(1, cacheHitCount.get());
         assertEquals(1, networkCalls.get());
+    }
+
+    @Test
+    public void listFailureAlwaysCompletesLoadingState() throws Exception {
+        OnlineGallery.resetForTest(diskStore, (url, maxBytes) -> {
+            throw new IllegalStateException("test failure");
+        });
+        AtomicReference<List<OnlineGallery.GalleryItem>> result = new AtomicReference<>();
+        OnlineGallery.fetchList("https://example.invalid", "recommend", "",
+                (items, status) -> result.set(items));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (result.get() == null && System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            Thread.sleep(10);
+        }
+        assertNotNull(result.get());
+        assertTrue(result.get().isEmpty());
     }
 
     @Test

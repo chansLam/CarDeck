@@ -27,6 +27,8 @@ class DiPlaySessionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // Service types do not exist on KitKat.
+    @android.annotation.SuppressLint("ForegroundServiceType")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             CarPlayRecoveryGate.userRequestedDisconnect()

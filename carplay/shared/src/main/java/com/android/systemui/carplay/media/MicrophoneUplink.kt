@@ -12,7 +12,6 @@ import com.android.systemui.carplay.airplay.AudioCodecKind
 import com.android.systemui.carplay.airplay.MicrophoneConfig
 import com.android.systemui.carplay.airplay.MicrophoneCounters
 import com.android.systemui.carplay.airplay.MicrophonePacketizer
-import com.android.systemui.carplay.compat.realSdkInt
 import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -20,6 +19,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import com.android.systemui.carplay.util.AppLog
+
+/** The legacy constructor works on the KitKat audio HAL without an AudioRecord.Builder probe. */
+internal object MicrophoneRecorder {
+    @android.annotation.SuppressLint("MissingPermission")
+    fun create(source: Int, rate: Int, mask: Int, bytes: Int): AudioRecord =
+        AudioRecord(source, rate, mask, AndroidAudioFormat.ENCODING_PCM_16BIT, bytes)
+}
 
 /**
  * Captures one PCM microphone stream and sends it back to the phone as sealed CarPlay RTP.
@@ -48,7 +54,7 @@ internal class MicrophoneUplink(
     @Volatile private var opusEncoder: OpusEncoder? = null
     @Volatile private var effects: List<AudioEffect> = emptyList()
     @Volatile private var echoCanceller: CallEchoCanceller? = null
-    private var thread: Thread? = null
+    @Volatile private var thread: Thread? = null
     /** The audio source actually used by the current recorder; null before start. */
     @Volatile private var usedSource: Int? = null
 
@@ -141,7 +147,7 @@ internal class MicrophoneUplink(
                 }
             }
             nextRecorder.startRecording()
-            stats.started(routeType(nextRecorder))
+            stats.started(null)
             thread = Thread({ capture(nextRecorder, nextSocket) }, "carplay-mic").apply {
                 isDaemon = true
                 start()
@@ -162,16 +168,7 @@ internal class MicrophoneUplink(
 
     private fun createRecorder(source: Int, channelMask: Int, bufferSize: Int): AudioRecord? {
         val recorder = try {
-            Api23AudioRecord.create(source, config.sampleRate, channelMask, bufferSize) ?: run {
-                @Suppress("DEPRECATION")
-                AudioRecord(
-                    source,
-                    config.sampleRate,
-                    channelMask,
-                    AndroidAudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize,
-                )
-            }
+            MicrophoneRecorder.create(source, config.sampleRate, channelMask, bufferSize)
         } catch (error: SecurityException) {
             AppLog.e(TAG, "microphone permission denied source=$source", error)
             stats.failure(MicrophoneFailureStage.RECORDER_CREATION, error)
@@ -262,7 +259,6 @@ internal class MicrophoneUplink(
         val frame = ByteArray(config.frameBytes)
         val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
         val counters = MicrophoneCounters()
-        val routeInfo = { routeType(recorder) }
         var canceller = echoCanceller
         val clock = canceller?.let { CaptureClock(config.sampleRate) }
         val reference = canceller?.let { ShortArray(it.frameSamples) }
@@ -272,7 +268,7 @@ internal class MicrophoneUplink(
                 stats.reading()
                 val count = recorder.read(readBuffer, 0, readBuffer.size)
                 stats.read(count)
-                if (count > 0) clock?.read(recorder, count / 2)
+                if (count > 0) clock?.read(count / 2)
                 if (count < 0) {
                     if (running.get()) {
                         AppLog.e(TAG, "microphone read failed code=$count")
@@ -281,7 +277,7 @@ internal class MicrophoneUplink(
                     return
                 }
                 if (count == 0) {
-                    stats.flush(routeType = routeInfo)
+                    stats.flush()
                     continue
                 }
                 var offset = 0
@@ -312,7 +308,7 @@ internal class MicrophoneUplink(
                         filled = 0
                     }
                 }
-                stats.flush(routeType = routeInfo)
+                stats.flush()
             }
         } catch (error: Exception) {
             if (running.get()) {
@@ -320,7 +316,7 @@ internal class MicrophoneUplink(
                 stats.failure(MicrophoneFailureStage.CAPTURE, error)
             }
         } finally {
-            stats.flush(ended = true, routeType = routeInfo)
+            stats.flush(ended = true)
             running.set(false)
             release()
         }
@@ -388,16 +384,6 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun routeType(recorder: AudioRecord): Int? {
-        // AudioRecord#getRoutedDevice() is API 23+; skip reflection + NoSuchMethodException on KitKat.
-        if (realSdkInt() < 23) return null
-        return runCatching {
-            val device = recorder.javaClass.getMethod("getRoutedDevice").invoke(recorder)
-                ?: return@runCatching null
-            device.javaClass.getMethod("getType").invoke(device) as Int
-        }.getOrNull()
-    }
-
     /** Capture can continue with the same recorder if the optional native processor stops working. */
     @Synchronized
     private fun restorePlatformEchoCancellation() {
@@ -432,7 +418,7 @@ internal class MicrophoneUplink(
 
     override fun close() {
         if (!running.compareAndSet(true, false)) {
-            release()
+            releaseUnlessWorkerAlive()
             return
         }
         // Issue #102: if a telephony uplink on VOICE_COMMUNICATION never captured any
@@ -469,6 +455,22 @@ internal class MicrophoneUplink(
                 Thread.currentThread().interrupt()
             }
             if (worker.isAlive) worker.interrupt()
+        }
+        releaseUnlessWorkerAlive()
+    }
+
+    /**
+     * The worker's finally block owns the final [release] while it is alive: it may still be inside
+     * a blocking native AudioRecord.read() (KitKat does not always return promptly after stop()) or
+     * an Opus/echo-canceller call. Releasing those native objects from this thread after the bounded
+     * join timed out is a use-after-free (SIGSEGV). [AudioRecord.stop] above unblocks the read, and
+     * running=false makes the worker exit and release on its own thread.
+     */
+    private fun releaseUnlessWorkerAlive() {
+        val worker = thread
+        if (worker != null && worker.isAlive && worker !== Thread.currentThread()) {
+            AppLog.w(TAG, "microphone worker still running after close; deferring release to it")
+            return
         }
         release()
     }
@@ -519,22 +521,14 @@ internal class MicrophoneUplink(
     }
 }
 
-/**
- * When each captured microphone sample was heard, on System.nanoTime's clock. Uses the recorder's
- * timestamp when the platform has one, otherwise assumes the newest sample arrived [FALLBACK_LATENCY_NS] ago.
- */
+/** KitKat estimates capture time from the read completion and recorder latency. */
 internal class CaptureClock(private val sampleRate: Int) {
-    private val timestamp = ReflectedAudioTimestamp()
-    private var samplesRead = 0L
     private var lastReadSamples = 0
     private var lastReadEndNs = 0L
 
-    fun read(recorder: AudioRecord, samples: Int) {
-        samplesRead += samples
+    fun read(samples: Int) {
         lastReadSamples = samples
-        val now = System.nanoTime()
-        val stamped = timestamp.endNanos(recorder, samplesRead, sampleRate)
-        lastReadEndNs = stamped ?: (now - FALLBACK_LATENCY_NS)
+        lastReadEndNs = System.nanoTime() - FALLBACK_LATENCY_NS
     }
 
     /** The capture time of the end of the first [samplesIntoRead] samples of the latest read. */
@@ -544,32 +538,4 @@ internal class CaptureClock(private val sampleRate: Int) {
     private companion object {
         const val FALLBACK_LATENCY_NS = 20_000_000L
     }
-}
-
-/** Optional AudioTimestamp support without linking its API 24 type into the dex signature. */
-private class ReflectedAudioTimestamp {
-    private val supported = realSdkInt() >= 24
-    private val timestampClass = if (supported) runCatching { Class.forName("android.media.AudioTimestamp") }.getOrNull() else null
-    private val timestamp = runCatching { timestampClass?.getConstructor()?.newInstance() }.getOrNull()
-    private val getTimestamp = runCatching {
-        timestampClass?.let {
-            AudioRecord::class.java.getMethod("getTimestamp", it, Int::class.javaPrimitiveType)
-        }
-    }.getOrNull()
-    private val nanoTimeField = runCatching { timestampClass?.getField("nanoTime") }.getOrNull()
-    private val framePositionField = runCatching { timestampClass?.getField("framePosition") }.getOrNull()
-
-    fun endNanos(recorder: AudioRecord, samplesRead: Long, sampleRate: Int): Long? = runCatching {
-        if (!supported) return@runCatching null
-        val stamp = timestamp ?: return@runCatching null
-        val method = getTimestamp ?: return@runCatching null
-        val nanoField = nanoTimeField ?: return@runCatching null
-        val frameField = framePositionField ?: return@runCatching null
-        val status = method.invoke(recorder, stamp, 0) as Int
-        if (status != AudioRecord.SUCCESS) return@runCatching null
-        val nanoTime = nanoField.getLong(stamp)
-        val framePosition = frameField.getLong(stamp)
-        if (nanoTime <= 0) null
-        else nanoTime + (samplesRead - framePosition) * 1_000_000_000L / sampleRate
-    }.getOrNull()
 }

@@ -18,14 +18,16 @@ internal object CarPlayBackgroundSession {
     @Synchronized fun hasSession(): Boolean = stopAction != null || stopping
     /** True only during [stop] teardown — UI must not treat this as still connected. */
     @Synchronized fun isStopping(): Boolean = stopping
-    private val stopWaiters = mutableListOf<() -> Unit>()
+    private var stopWaiters = mutableListOf<() -> Unit>()
 
     fun stop(completion: () -> Unit = {}) {
         val action: (((() -> Unit)) -> Unit)?
+        val waiters: MutableList<() -> Unit>
         var controllerToDetach: CarPlayController? = null
         synchronized(this) {
             if (stopping) { stopWaiters.add(completion); return }
             action = stopAction
+            waiters = stopWaiters
             controllerToDetach = controller
             if (action != null) { stopping = true; stopWaiters.add(completion) }
         }
@@ -33,8 +35,11 @@ internal object CarPlayBackgroundSession {
         if (action == null) { completion(); return }
         action.invoke {
             val callbacks = synchronized(this) {
+                // A forceReset may already have released these waiters and started a new stop.
+                if (stopWaiters !== waiters) return@invoke
                 stopping = false
-                stopWaiters.toList().also { stopWaiters.clear() }
+                stopWaiters = mutableListOf()
+                waiters
             }
             callbacks.forEach { it() }
         }
@@ -158,11 +163,14 @@ internal object CarPlayBackgroundSession {
         val parked = synchronized(this) {
             if (owner !== previousOwner) return@synchronized false
             val current = controller ?: return@synchronized false
+            val currentSink = sink
             owner = parkedOwner
             stopAction = { completion ->
                 runCatching { current.close() }
                 clear(current)
-                completion()
+                // No host will adopt this sink any more. Release its decoder/audio workers and the
+                // hardware codec slot once the controller has stopped feeding it.
+                closeSinkAfter(current, currentSink, completion)
             }
             true
         }
@@ -182,8 +190,8 @@ internal object CarPlayBackgroundSession {
         val callbacks = synchronized(this) {
             if (owner is CarPlayHostActivity) return
             controllerToDetach = controller
-            val pending = stopWaiters.toList()
-            stopWaiters.clear()
+            val pending = stopWaiters
+            stopWaiters = mutableListOf()
             stopAction = null
             stopping = false
             controller = null
@@ -197,6 +205,19 @@ internal object CarPlayBackgroundSession {
         }
         controllerToDetach?.let { CarPlayMediaKeys.detach(it) }
         callbacks.forEach { runCatching { it() } }
+    }
+
+    private fun closeSinkAfter(
+        closing: CarPlayController,
+        parkedSink: AndroidMediaSink?,
+        completion: () -> Unit,
+    ) {
+        Thread({
+            runCatching { closing.awaitClosed(PARKED_CLOSE_TIMEOUT_MILLIS) }
+            runCatching { parkedSink?.close() }
+            runCatching { parkedSink?.awaitVideoReleased(PARKED_CLOSE_TIMEOUT_MILLIS) }
+            completion()
+        }, "diplay-parked-sink-close").apply { isDaemon = true }.start()
     }
 
     private const val PARKED_CLOSE_TIMEOUT_MILLIS = 4_000L

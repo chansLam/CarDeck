@@ -17,9 +17,10 @@ class RealSdkIntTest {
         assertEquals(Build.VERSION_CODES.KITKAT, realSdkInt())
     }
 
-    @Test fun realReleaseKeepsTheReportedSdk() {
+    @Test fun newerReleaseStillUsesKitkatFeatures() {
         ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 27)
         ReflectionHelpers.setStaticField(Build.VERSION::class.java, "RELEASE", "8.1.0")
-        assertEquals(27, realSdkInt())
+        assertEquals(19, realSdkInt())
+        assertEquals(19, com.android.systemui.carplay.xcertplay.compat.realSdkInt())
     }
 }

@@ -188,6 +188,7 @@ internal class VideoDecoderHealthStateMachine(
         renderLatencyNs: Long,
         maxRenderLatencyNs: Long,
         behindSchedule: Boolean,
+        hasReplacement: Boolean = true,
     ): OutputDecision {
         if (activeSessionId != sessionId) {
             staleSessionDrops++
@@ -214,7 +215,8 @@ internal class VideoDecoderHealthStateMachine(
         if (presentationUs > 0L) lastPresentationUs = presentationUs
         if (renderWallNs > 0L) lastRenderWallNs = renderWallNs
 
-        val shouldSkipRender = behindSchedule || (renderLatencyNs > maxRenderLatencyNs && maxRenderLatencyNs > 0L)
+        val shouldSkipRender = hasReplacement &&
+            (behindSchedule || (renderLatencyNs > maxRenderLatencyNs && maxRenderLatencyNs > 0L))
         if (shouldSkipRender) {
             renderSkippedFrames++
             anomaly = true

@@ -3,7 +3,6 @@ package com.android.systemui.softsettings;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Binder;
-import android.os.Build;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
@@ -90,12 +89,6 @@ final class CacheCleaner {
             cleared += deleteContents(context.getExternalCacheDir());
         } catch (Throwable ignored) {
         }
-        if (Build.VERSION.SDK_INT >= 21) {
-            try {
-                cleared += deleteContents(getCodeCacheDirApi21(context));
-            } catch (Throwable ignored) {
-            }
-        }
         return cleared;
     }
 
@@ -107,90 +100,55 @@ final class CacheCleaner {
             bytes += dirBytes(context.getExternalCacheDir());
         } catch (Throwable ignored) {
         }
-        if (Build.VERSION.SDK_INT >= 21) {
-            try {
-                bytes += dirBytes(getCodeCacheDirApi21(context));
-            } catch (Throwable ignored) {
-            }
-        }
         return bytes;
-    }
-
-    @android.annotation.TargetApi(21)
-    private static File getCodeCacheDirApi21(Context context) {
-        return context.getCodeCacheDir();
     }
 
     static long dirBytes(File dir) {
         if (dir == null || !dir.exists()) return 0L;
         if (dir.isFile()) return dir.length();
-        long total = 0L;
-        int[] visits = new int[]{0};
-        total += dirBytesInto(dir, visits);
-        return total;
+        return walkContents(dir, false, new int[]{MAX_SCAN_VISITS});
     }
 
-    private static long dirBytesInto(File dir, int[] visits) {
-        if (dir == null || visits[0] >= MAX_SCAN_VISITS) return 0L;
-        File[] children;
-        try {
-            children = dir.listFiles();
-        } catch (Throwable t) {
-            return 0L;
-        }
-        if (children == null) return 0L;
-        long total = 0L;
-        for (File child : children) {
-            visits[0]++;
-            if (visits[0] >= MAX_SCAN_VISITS) break;
-            if (child == null) continue;
-            if (child.isDirectory()) {
-                total += dirBytesInto(child, visits);
-            } else {
-                total += child.length();
-            }
-        }
-        return total;
-    }
-
-    /** Recursively deletes the contents (not the directory itself); returns bytes removed. */
+    /** Count only files actually removed, even if a directory cannot be deleted. */
     static long deleteContents(File dir) {
         if (dir == null || !dir.isDirectory()) return 0L;
+        return walkContents(dir, true, null);
+    }
+
+    private static long walkContents(File dir, boolean delete, int[] remaining) {
         File[] children;
         try {
             children = dir.listFiles();
-        } catch (Throwable t) {
+        } catch (SecurityException denied) {
             return 0L;
         }
         if (children == null) return 0L;
-        long removed = 0L;
+        long total = 0L;
         for (File child : children) {
+            if (remaining != null && remaining[0]-- <= 0) break;
             if (child == null) continue;
-            long size = child.isDirectory() ? dirBytes(child) : child.length();
-            boolean ok = child.isDirectory() ? deleteTree(child) : child.delete();
-            if (ok) removed += size;
-        }
-        return removed;
-    }
-
-    private static boolean deleteTree(File dir) {
-        File[] children;
-        try {
-            children = dir.listFiles();
-        } catch (Throwable t) {
-            return false;
-        }
-        if (children != null) {
-            for (File child : children) {
-                if (child == null) continue;
-                if (child.isDirectory()) {
-                    deleteTree(child);
+            try {
+                if (isLink(child)) {
+                    // Remove only the link. The target may be outside the cache.
+                    if (delete) child.delete();
+                } else if (child.isDirectory()) {
+                    total += walkContents(child, delete, remaining);
+                    if (delete) child.delete();
                 } else {
-                    child.delete();
+                    long size = child.length();
+                    if (!delete || child.delete()) total += size;
                 }
+            } catch (java.io.IOException | SecurityException inaccessible) {
+                // Skip entries whose target cannot be verified.
             }
         }
-        return dir.delete();
+        return total;
+    }
+
+    private static boolean isLink(File file) throws java.io.IOException {
+        // Android 4.4 may alias the cache's ancestors (e.g. /sdcard).
+        File parent = file.getParentFile().getCanonicalFile();
+        return !new File(parent, file.getName()).equals(file.getCanonicalFile());
     }
 
     static long dataFreeBytes() {
@@ -224,25 +182,26 @@ final class CacheCleaner {
      * IPackageDataObserver is reached through a raw Binder so no hidden type is linked.
      */
     private static boolean requestSystemCacheClear(Context context) throws Exception {
-        final CountDownLatch latch = new CountDownLatch(1);
+        CacheObserverBinder callback = new CacheObserverBinder();
         Class<?> observerInterface = Class.forName("android.content.pm.IPackageDataObserver");
         Class<?> observerStub = Class.forName("android.content.pm.IPackageDataObserver$Stub");
         Object observer = observerStub
                 .getMethod("asInterface", IBinder.class)
-                .invoke(null, new CacheObserverBinder(latch));
+                .invoke(null, callback);
         Method freeStorageAndNotify = PackageManager.class.getMethod(
                 "freeStorageAndNotify", long.class, observerInterface);
         PackageManager pm = context.getPackageManager();
         freeStorageAndNotify.invoke(pm, Long.MAX_VALUE, observer);
-        return latch.await(SYSTEM_CLEAR_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        return callback.awaitSuccess(SYSTEM_CLEAR_TIMEOUT_MS);
     }
 
     /** Binder shim implementing IPackageDataObserver#onRemoveCompleted(String, boolean). */
-    private static final class CacheObserverBinder extends Binder {
-        private final CountDownLatch mLatch;
+    static final class CacheObserverBinder extends Binder {
+        private final CountDownLatch mLatch = new CountDownLatch(1);
+        private boolean mSucceeded;
 
-        CacheObserverBinder(CountDownLatch latch) {
-            mLatch = latch;
+        boolean awaitSuccess(long timeoutMs) throws InterruptedException {
+            return mLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && mSucceeded;
         }
 
         @Override
@@ -251,7 +210,7 @@ final class CacheCleaner {
             if (code == IBinder.FIRST_CALL_TRANSACTION) {
                 data.enforceInterface("android.content.pm.IPackageDataObserver");
                 data.readString();
-                data.readInt();
+                mSucceeded = data.readInt() != 0;
                 if (reply != null) {
                     reply.writeNoException();
                 }

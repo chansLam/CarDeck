@@ -32,7 +32,7 @@ class CarPlayConnectionDiagnosticLogTest {
     }
 
     @After fun cleanup() {
-        assertTrue(AsyncDiagnosticLog.awaitIdle(2_000))
+        flushLog()
         activity.javaClass.getDeclaredField("sessionLog").apply { isAccessible = true }
             .get(activity).let { (it as Closeable).close() }
         for (field in listOf("teardownExecutor", "airPlayCommandExecutor")) {
@@ -57,7 +57,6 @@ class CarPlayConnectionDiagnosticLogTest {
     }
 
     private fun flushLog() {
-        assertTrue(AsyncDiagnosticLog.awaitIdle(2_000))
         val active = activity.javaClass.getDeclaredField("sessionLog").apply { isAccessible = true }
             .get(activity) as SessionLogFile
         assertTrue(active.flush())

@@ -29,7 +29,7 @@ import com.android.systemui.ui.CarDeckTheme;
  *
  * <p>This is the reference plate of the cockpit: {@code wt_volume_panel.xml}, 720 x 128 px,
  * centred on the display with its bottom edge on {@link HudMetrics#HUD_BOTTOM}, and the same
- * fade/slide in-out as every other HUD. Window type {@code TYPE_KEYGUARD_DIALOG}, 2 s idle
+ * fade/slide in-out as every other HUD. Window type {@code TYPE_SYSTEM_ERROR}, 2 s idle
  * timeout that restarts on every touch, and the mute icon swap.
  *
  * <p>The audible volume is the MCU 0..40 media channel, so when {@link HeadUnitVolumeBridge} is
@@ -164,7 +164,7 @@ public class WTVolumePanel {
             int max = mAudioManager.getStreamMaxVolume(NAVI_STREAM);
             int value = Math.max(0, Math.min(max > 0 ? max : progress, progress));
             try {
-                mAudioManager.setStreamVolume(NAVI_STREAM, value, 4);
+                mAudioManager.setStreamVolume(NAVI_STREAM, value, AudioManager.FLAG_PLAY_SOUND);
             } catch (Throwable t) {
                 Log.w(TAG, "navi setStreamVolume failed: " + t);
             }
@@ -193,7 +193,7 @@ public class WTVolumePanel {
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         WindowManager.LayoutParams lp = window.getAttributes();
         lp.token = null;
-        lp.type = 2010; // factory WTVolumePanel uses 2010 (TYPE_KEYGUARD_DIALOG on KitKat)
+        lp.type = WindowManager.LayoutParams.TYPE_SYSTEM_ERROR; // factory WTVolumePanel uses 2010 (TYPE_SYSTEM_ERROR on KitKat)
         lp.format = android.graphics.PixelFormat.TRANSLUCENT;
         // Factory box, 1:1: WTVolumePanel sets 862 x 172 at y = 494. Every channel (media,
         // phone, navi, tts) shares this one plate; only the title changes.
@@ -335,7 +335,7 @@ public class WTVolumePanel {
                     + HeadUnitVolumeBridge.MAX_VOLUME + " muted=" + mHeadUnitMuted);
             return;
         }
-        boolean muted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+        boolean muted = HeadUnitVolumeBridge.isMusicMuted(mAudioManager);
         if (mExternalIndex >= 0 && mExternalVolume >= 0) {
             int shown = mExternalVolume;
             int max = HeadUnitVolumeBridge.MAX_VOLUME;

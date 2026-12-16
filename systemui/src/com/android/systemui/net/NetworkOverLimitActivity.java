@@ -18,7 +18,7 @@ import com.android.systemui.R;
  * raw {@code transact()} so it does not depend on the hidden AIDL class.
  */
 public class NetworkOverLimitActivity extends Activity {
-    private static final String TAG = "CarDeck.NetworkOverLimit";
+    private static final String TAG = "CarDeck.NetOverLimit";
     private static final String NETPOLICY_SERVICE = "netpolicy";
     private static final String NETPOLICY_DESCRIPTOR = "android.net.INetworkPolicyManager";
 

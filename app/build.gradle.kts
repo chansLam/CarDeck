@@ -1,19 +1,26 @@
 import org.gradle.api.GradleException
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
-import java.io.StringReader
 import java.io.StringWriter
+import javax.imageio.ImageIO
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
 import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 import org.w3c.dom.Element
-import org.xml.sax.InputSource
 
 plugins {
     alias(libs.plugins.android.application)
@@ -125,91 +132,102 @@ val cardeckPersistent = when (persistentProp) {
     "false", "0", "no" -> false
     else -> throw GradleException("Invalid -Ppersistent=$persistentProp (expected true or false)")
 }
+// With SystemUI the provider shares the main process, whose name is the final applicationId; the
+// debug build type appends ".avd", so it gets its own value below.
 val configProviderProcess = if (hasSystemUi) resolvedAppId else ":config"
+val debugConfigProviderProcess = if (hasSystemUi) "$resolvedAppId.avd" else ":config"
 
 // Merge base + enabled module AndroidManifest fragments into a generated manifest file.
-// Reading via providers.fileContents keeps Gradle configuration-cache inputs tracked accurately.
+// The merge runs inside a per-variant task (not at configuration time) and the result is handed to
+// AGP through variant.sources.manifests.addGeneratedManifestFile, so task wiring is automatic and a
+// configuration-cache hit after `clean` still regenerates the manifest.
 val manifestFragmentPaths = buildList {
     add("src/manifests/base/AndroidManifest.xml")
     if (oemHome) add("src/manifests/oemhome/AndroidManifest.xml")
     if (hasSystemUi) add("src/manifests/systemui/AndroidManifest.xml")
     if (hasTv) add("src/manifests/tv/AndroidManifest.xml")
 }
-
 val oemModeTag = if (oemHome) "-oem" else ""
-val generatedManifestDir = layout.buildDirectory.dir("generated/cardeckManifest/$moduleTag$oemModeTag").get().asFile
-val generatedManifestFile = generatedManifestDir.resolve("AndroidManifest.xml")
-val sharedUidManifest = generatedManifestDir.resolve("sharedUid/AndroidManifest.xml")
-val sharedUidManifestText = """
-    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-        android:sharedUserId="${'$'}{sharedUserId}" />
-""".trimIndent()
-sharedUidManifest.parentFile.mkdirs()
-if (!sharedUidManifest.isFile || sharedUidManifest.readText() != sharedUidManifestText) {
-    sharedUidManifest.writeText(sharedUidManifestText)
-}
 
-run {
-    val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-    val androidNs = "http://schemas.android.com/apk/res/android"
+abstract class GenerateCardeckManifest : DefaultTask() {
+    /** Ordered: the first file is the base manifest, the rest are module fragments. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val fragments: ConfigurableFileCollection
 
-    fun parseXml(path: String) = dbf.newDocumentBuilder().parse(
-        InputSource(StringReader(providers.fileContents(layout.projectDirectory.file(path)).asText.get()))
-    )
+    @get:OutputFile
+    abstract val outputManifest: RegularFileProperty
 
-    val baseDoc = parseXml(manifestFragmentPaths.first())
-    val baseManifest = baseDoc.documentElement
-    baseManifest.removeAttributeNS(androidNs, "sharedUserId")
-    val baseApp = baseManifest.getElementsByTagName("application").item(0) as Element
+    @TaskAction
+    fun generate() {
+        val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val fragmentFiles = fragments.files.toList()
+        if (fragmentFiles.isEmpty()) throw GradleException("No CarDeck manifest fragments configured")
 
-    val existingPermissions = mutableSetOf<String>()
-    val basePermNodes = baseManifest.getElementsByTagName("uses-permission")
-    for (i in 0 until basePermNodes.length) {
-        val el = basePermNodes.item(i) as Element
-        existingPermissions += el.getAttributeNS(androidNs, "name")
-            .ifEmpty { el.getAttribute("android:name") }
-    }
+        fun nameOf(el: Element) = el.getAttributeNS(androidNs, "name").ifEmpty { el.getAttribute("android:name") }
 
-    for (fragPath in manifestFragmentPaths.drop(1)) {
-        val fragDoc = parseXml(fragPath)
-        val fragManifest = fragDoc.documentElement
+        // DocumentBuilder.parse(File) honours the XML encoding declaration (UTF-8 labels).
+        val baseDoc = dbf.newDocumentBuilder().parse(fragmentFiles.first())
+        val baseManifest = baseDoc.documentElement
+        // sharedUserId is contributed per build type by src/manifests/shareduid.
+        baseManifest.removeAttributeNS(androidNs, "sharedUserId")
+        val baseApp = baseManifest.getElementsByTagName("application").item(0) as Element
 
-        val permNodes = fragManifest.getElementsByTagName("uses-permission")
-        for (i in 0 until permNodes.length) {
-            val el = permNodes.item(i) as Element
-            val permName = el.getAttributeNS(androidNs, "name")
-                .ifEmpty { el.getAttribute("android:name") }
-            if (permName.isNotEmpty() && existingPermissions.add(permName)) {
-                baseManifest.insertBefore(baseDoc.importNode(el, true), baseApp)
-            }
+        fun collectNames(tag: String): MutableSet<String> {
+            val names = mutableSetOf<String>()
+            val nodes = baseManifest.getElementsByTagName(tag)
+            for (i in 0 until nodes.length) names += nameOf(nodes.item(i) as Element)
+            return names
         }
+        val existingByTag = mapOf(
+            "uses-permission" to collectNames("uses-permission"),
+            // <permission> declarations live in the fragment that owns the guarded component
+            // (e.g. recent.permission.PRELOAD in the systemui fragment).
+            "permission" to collectNames("permission"),
+        )
 
-        val fragApps = fragManifest.getElementsByTagName("application")
-        if (fragApps.length > 0) {
-            val fragApp = fragApps.item(0) as Element
-            val children = fragApp.childNodes
-            for (i in 0 until children.length) {
-                val child = children.item(i)
-                if (child is Element) {
-                    baseApp.appendChild(baseDoc.importNode(child, true))
+        for (fragFile in fragmentFiles.drop(1)) {
+            val fragManifest = dbf.newDocumentBuilder().parse(fragFile).documentElement
+
+            for ((tag, existing) in existingByTag) {
+                val nodes = fragManifest.getElementsByTagName(tag)
+                for (i in 0 until nodes.length) {
+                    val el = nodes.item(i) as Element
+                    val name = nameOf(el)
+                    if (name.isNotEmpty() && existing.add(name)) {
+                        baseManifest.insertBefore(baseDoc.importNode(el, true), baseApp)
+                    }
+                }
+            }
+
+            val fragApps = fragManifest.getElementsByTagName("application")
+            if (fragApps.length > 0) {
+                val children = (fragApps.item(0) as Element).childNodes
+                for (i in 0 until children.length) {
+                    val child = children.item(i)
+                    if (child is Element) {
+                        baseApp.appendChild(baseDoc.importNode(child, true))
+                    }
                 }
             }
         }
-    }
 
-    val writer = StringWriter()
-    TransformerFactory.newInstance().newTransformer().apply {
-        setOutputProperty(OutputKeys.INDENT, "yes")
-        setOutputProperty(OutputKeys.ENCODING, "UTF-8")
-        setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "4")
-        transform(DOMSource(baseDoc), StreamResult(writer))
-    }
-    val mergedText = writer.toString()
-    generatedManifestFile.parentFile.mkdirs()
-    if (!generatedManifestFile.isFile || generatedManifestFile.readText(Charsets.UTF_8) != mergedText) {
-        generatedManifestFile.writeText(mergedText, Charsets.UTF_8)
+        val writer = StringWriter()
+        TransformerFactory.newInstance().newTransformer().apply {
+            setOutputProperty(OutputKeys.INDENT, "yes")
+            setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "4")
+            transform(DOMSource(baseDoc), StreamResult(writer))
+        }
+        val out = outputManifest.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText(writer.toString(), Charsets.UTF_8)
     }
 }
+
+// Static (checked-in) build-type overlay that only contributes android:sharedUserId.
+val sharedUidManifest = file("src/manifests/shareduid/AndroidManifest.xml")
 
 val releaseKeystorePath = (project.findProperty("keystorePath") as String?)?.trim()?.takeIf { it.isNotEmpty() }
     ?: System.getenv("CarDeck_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
@@ -217,8 +235,8 @@ val releaseKeystorePath = (project.findProperty("keystorePath") as String?)?.tri
 val releaseKeystoreFile = file(releaseKeystorePath)
 val hasReleaseKeystore = releaseKeystoreFile.isFile
 
-val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 20000000
-val appVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "2.0.0"
+val appVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 20000001
+val appVersionName = (project.findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "2.0.1"
 
 android {
     namespace = "com.android.systemui"
@@ -233,9 +251,7 @@ android {
     defaultConfig {
         applicationId = resolvedAppId
         minSdk = 19
-        // The car runs a 4.4-era platform, so the shipping build stays at 19; a phone / tablet
-        // preview can pass -PtargetSdk=23 so the OS stops nagging about the legacy SDK level.
-        targetSdk = (project.findProperty("targetSdk") as String?)?.toInt() ?: 19
+        targetSdk = 19
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("boolean", "HAS_SYSTEMUI", hasSystemUi.toString())
@@ -259,7 +275,9 @@ android {
             getByName("release").manifest.srcFile(sharedUidManifest)
         }
         getByName("main") {
-            manifest.srcFile(generatedManifestFile)
+            // Empty placeholder; the merged CarDeck manifest is added per variant by
+            // generate<Variant>CardeckManifest (see androidComponents below).
+            manifest.srcFile("src/manifests/stub/AndroidManifest.xml")
 
             res.directories.clear()
             if (hasSystemUi) res.directories.add("../systemui/res")
@@ -313,11 +331,16 @@ android {
             // method-reference limit before R8 removes unused library code. Keep debug single-dex
             // so the AVD artifact exercises the same packaging constraint as the head unit.
             isMinifyEnabled = true
-            isShrinkResources = false
+            // Resource shrinking (safe mode); dynamic getIdentifier() targets are pinned in
+            // launcher/res/raw/cardeck_keep.xml.
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            // The SystemUI build hosts ConfigProvider in the main process, which is named after the
+            // suffixed debug applicationId.
+            manifestPlaceholders["configProviderProcess"] = debugConfigProviderProcess
             // AVD preview: a data-less shared uid, so the normal debug package installs on any
             // emulator; use -PsharedUserId=android.uid.system when re-signing with the platform key,
             // or -PsharedUserId= to omit sharedUserId completely.
@@ -337,7 +360,7 @@ android {
                 manifestPlaceholders["sharedUserId"] = releaseSharedUserId
             }
             isMinifyEnabled = true
-            isShrinkResources = false
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -354,6 +377,25 @@ android {
             // cleanly into nativeLibraryDir and System.loadLibrary works.
             useLegacyPackaging = true
         }
+        resources {
+            excludes += listOf(
+                // BouncyCastle Picnic (post-quantum) LowMC constant tables, ~1.2 MB. Nothing in the
+                // tree uses org.bouncycastle.pqc; only EC/X.509/SHA JCA + lightweight AEAD/X25519.
+                "/org/bouncycastle/pqc/**",
+                // PKIXCertPathReviewer message bundles (legacy org.bouncycastle.x509 API, unused).
+                "/org/bouncycastle/x509/CertPathReviewerMessages*.properties",
+                // Kotlin builtins / module metadata: only kotlin-reflect reads these (not shipped).
+                "/kotlin/**",
+                "/META-INF/*.kotlin_module",
+            )
+        }
+    }
+
+    androidResources {
+        // Default (unqualified) resources are always kept. Locales the project actually ships
+        // translations for: zh-rCN/zh-rHK/zh-rTW (systemui, launcher), ar/es/ru/uk (carplay).
+        // Drops the 80+ library locales.
+        localeFilters += listOf("en", "zh", "zh-rCN", "zh-rHK", "zh-rTW", "ar", "es", "ru", "uk")
     }
 
     compileOptions {
@@ -367,6 +409,61 @@ android {
         disable += "MissingDefaultResource"
         disable += "ExtraTranslation"
         disable += "NotSibling"
+    }
+}
+
+// Generate lossless, unscaled crops once for all variants.
+abstract class GenerateTpmsArtwork : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val references: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputRes: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val dest = outputRes.dir("drawable-nodpi").get().asFile
+        dest.mkdirs()
+        for (file in references) {
+            val name = file.nameWithoutExtension.removeSuffix("_reference")
+            // Coordinates match CarOutlineView's reference mask.
+            val (x, y, width, height) = when (name) {
+                "tpms_car_classic" -> listOf(270, 247, 338, 139)
+                "tpms_car_sport" -> listOf(264, 185, 285, 147)
+                "tpms_car_simple" -> listOf(249, 216, 399, 135)
+                else -> error("Unexpected TPMS image: $file")
+            }
+            val image = ImageIO.read(file)
+            check(image.width == 2412 && image.height == 978) { "Unexpected size for $file" }
+            check(ImageIO.write(image.getSubimage(x, y, width, height), "png", dest.resolve("$name.png")))
+        }
+    }
+}
+
+val generateTpmsArtwork = tasks.register<GenerateTpmsArtwork>("generateTpmsArtwork") {
+    references.from(listOf("classic", "sport", "simple").map {
+        layout.projectDirectory.file("../launcher/res/drawable-nodpi/tpms_car_${it}_reference.jpg")
+    })
+    outputRes.set(layout.buildDirectory.dir("generated/tpmsArtwork/res"))
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(generateTpmsArtwork, GenerateTpmsArtwork::outputRes)
+        val taskName = "generate" + variant.name.replaceFirstChar { it.uppercase() } + "CardeckManifest"
+        val generateManifest = tasks.register<GenerateCardeckManifest>(taskName) {
+            fragments.from(manifestFragmentPaths.map { layout.projectDirectory.file(it) })
+            outputManifest.convention(
+                layout.buildDirectory.file(
+                    "generated/cardeckManifest/$moduleTag$oemModeTag/${variant.name}/AndroidManifest.xml"
+                )
+            )
+        }
+        variant.sources.manifests.addGeneratedManifestFile(
+            generateManifest,
+            GenerateCardeckManifest::outputManifest,
+        )
     }
 }
 

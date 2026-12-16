@@ -56,8 +56,20 @@ class AudioStream(
     private var controlThread: Thread? = null
     private var started = false
 
-    fun listen(listener: Listener): Pair<Int, Int> {
+    @Synchronized fun listen(listener: Listener): Pair<Int, Int> {
+        check(!closed.get() && dataSocket == null) { "Audio stream already started or closed" }
+        try {
+            return startSockets(listener)
+        } catch (error: Exception) {
+            // A failed control bind must release the already bound RTP port.
+            close()
+            throw error
+        }
+    }
+
+    private fun startSockets(listener: Listener): Pair<Int, Int> {
         val data = bindAnyPort()
+        dataSocket = data
         // Keep short Wi-Fi bursts in the kernel while decrypting or scheduling pauses
         // the receive thread. The platform may cap this request; log the actual size.
         val originalBufferBytes = runCatching { data.receiveBufferSize }.getOrDefault(0)
@@ -66,7 +78,6 @@ class AudioStream(
         }
         onDiagnostic("Audio UDP receive buffer type=$streamType original=$originalBufferBytes requested=$AUDIO_RECEIVE_BUFFER_BYTES actual=${runCatching { data.receiveBufferSize }.getOrDefault(0)}")
         val control = bindAnyPort()
-        dataSocket = data
         controlSocket = control
         dataThread = Thread({ runData(data, listener) }, "airplay-audio-rx").apply {
             isDaemon = true
@@ -79,7 +90,7 @@ class AudioStream(
         return data.localPort to control.localPort
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
         if (!closed.compareAndSet(false, true)) return
         dataSocket?.close()
         controlSocket?.close()
@@ -196,7 +207,10 @@ class AudioStream(
                 listener.onRtp(rtp, sample)
                 stats.processed()
             }
-        } finally { stats.flush(ended = true) }
+        } finally {
+            close()
+            stats.flush(ended = true)
+        }
     }
 
     private fun runControl(socket: DatagramSocket) {

@@ -2,7 +2,6 @@
 package com.android.systemui.carplay.host
 
 import android.view.View
-import androidx.core.view.WindowCompat
 import com.android.systemui.carplay.CarPlayHostActivity
 import com.android.systemui.carplay.HarmanFullscreenCompat
 
@@ -64,7 +63,7 @@ internal class HostImmersion(private val activity: CarPlayHostActivity) {
     fun applyFullscreenMode() {
         val multiWindow = activity.isMultiWindowActive()
         if (activity.harmanFullscreenEnabled) {
-            WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+            activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
             // Apply the OEM-specific bit last; the standard insets controller does not preserve it.
             HarmanFullscreenCompat.apply(activity.window)
             activity.harmanFullscreenApplied = true

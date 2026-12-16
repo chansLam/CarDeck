@@ -151,8 +151,8 @@ def main() -> None:
       <ol class="steps">
         <li>停车并断开 CarPlay。下载对应 APK，用 <code>SHA256SUMS.txt</code> 核对。</li>
         <li>安装前先用 ES 文件浏览器把 <code>/system/app</code> 里的原厂文件备份出来，尤其是 <code>systemui.apk</code>。出现问题时把备份复制回去即可回滚。</li>
-        <li>用 ES 文件浏览器把 APK 复制到 <code>/system/app</code>。「桌面」和「桌面 + 直播」可以单独安装，不必替换原厂系统界面。</li>
-        <li>「系统界面」和「完整版」必须替换该目录中的 <code>systemui.apk</code>，然后重启车机。</li>
+        <li>首次安装「桌面」或「桌面 + 直播」可保留原厂系统界面。已有 CarDeck 的用户请优先选择相同发行组合，核对包名、签名和共享 UID。</li>
+        <li>首次部署「系统界面」或「完整版」时，需要替换 <code>/system/app/systemui.apk</code>，然后重启车机。已有同签名版本的用户可在桌面设置中检查更新。</li>
       </ol>
     </section>
     <section id="usage">
@@ -169,7 +169,7 @@ def main() -> None:
       </ul>
     </section>
     <section id="notes">
-      <h2>变更</h2>
+      <h2>v{e(version)} 变更</h2>
       <ul class="notes">{''.join(notes)}</ul>
     </section>
     <footer>

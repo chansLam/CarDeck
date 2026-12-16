@@ -621,8 +621,8 @@ public class CarDeckThemeTest {
     public void carOutlineUsesReferenceArtworkForEachThemeAndPreservesWheelStates() {
         CarOutlineView car = new CarOutlineView(context);
         car.setTireState(CarOutlineView.WHEEL_FL, CarOutlineView.STATE_ALARM);
-        int[] resources = {R.drawable.tpms_car_classic_reference,
-                R.drawable.tpms_car_sport_reference, R.drawable.tpms_car_simple_reference};
+        int[] resources = {R.drawable.tpms_car_classic,
+                R.drawable.tpms_car_sport, R.drawable.tpms_car_simple};
         RectF[] bounds = new RectF[CarDeckTheme.THEME_COUNT];
         for (int theme = 0; theme < CarDeckTheme.THEME_COUNT; theme++) {
             car.applyTheme(CarDeckTheme.palette(theme, false));

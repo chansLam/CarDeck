@@ -1070,7 +1070,7 @@ class NcmUsbBridge internal constructor(
                 )
                 @Suppress("DEPRECATION")
                 val legacyEligible = LegacyNcmClaim.eligible(
-                    Build.VERSION.SDK_INT, Build.BOARD, Build.HARDWARE, Build.CPU_ABI, vendorId,
+                    realSdkInt(), Build.BOARD, Build.HARDWARE, Build.CPU_ABI, vendorId,
                     function.control.interfaceClass, function.control.interfaceSubclass,
                     function.data.interfaceClass,
                 )

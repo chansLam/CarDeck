@@ -17,7 +17,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.ConscryptMode;
 
 import java.io.File;
-import java.io.FileInputStream;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -25,6 +25,57 @@ import java.util.List;
 @Config(sdk = {30}, manifest = Config.NONE)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 public class TvLoadingOptimizationTest {
+
+    @Test
+    public void changingCustomAddressDoesNotReusePreviousChannels() throws Exception {
+        TvSourceRepository repo = new TvSourceRepository(RuntimeEnvironment.getApplication());
+        String old = repo.getCustomUrl();
+        try {
+            repo.setCustomUrl("https://example.invalid/a.m3u?auth=private");
+            repo.saveCacheSync(TvSourceRepository.SOURCE_CUSTOM,
+                    TvSourceRepository.builtInFallbackChannels());
+            assertFalse(repo.loadCachedChannels(TvSourceRepository.SOURCE_CUSTOM).isEmpty());
+            repo.setCustomUrl("https://example.invalid/b.m3u");
+            assertTrue(repo.loadCachedChannels(TvSourceRepository.SOURCE_CUSTOM).isEmpty());
+            assertFalse(new String(Files.readAllBytes(repo.getCacheFile().toPath()),
+                    "UTF-8").contains("auth=private"));
+        } finally {
+            repo.setCustomUrl(old);
+        }
+    }
+
+    @Test
+    public void pauseInvalidatesPendingPlaybackEvenIfSurfaceSurvives() {
+        ActivityController<TvActivity> controller = Robolectric.buildActivity(TvActivity.class)
+                .create().start().resume();
+        TvActivity activity = controller.get();
+        try {
+            activity.surfaceCreated(null);
+            int before = org.robolectric.util.ReflectionHelpers.getField(activity, "mPlayToken");
+            controller.pause();
+            int after = org.robolectric.util.ReflectionHelpers.getField(activity, "mPlayToken");
+            assertTrue(before != after);
+        } finally {
+            controller.stop().destroy();
+        }
+    }
+
+    @Test
+    public void savingAnotherSourceDoesNotReviveIncompatibleCache() throws Exception {
+        TvSourceRepository repo = new TvSourceRepository(RuntimeEnvironment.getApplication());
+        File file = repo.getCacheFile();
+        repo.saveCacheSync(TvSourceRepository.SOURCE_GUOVIN,
+                TvSourceRepository.builtInFallbackChannels());
+        JSONObject root = new JSONObject(new String(Files.readAllBytes(file.toPath()), "UTF-8"));
+        root.put("version", TvSourceRepository.CACHE_SCHEMA_VERSION + 1);
+        Files.write(file.toPath(), root.toString().getBytes("UTF-8"));
+        assertTrue(repo.loadCachedChannels(TvSourceRepository.SOURCE_GUOVIN).isEmpty());
+
+        repo.saveCacheSync(TvSourceRepository.SOURCE_RECOMMENDED,
+                TvSourceRepository.builtInFallbackChannels());
+        assertTrue(repo.loadCachedChannels(TvSourceRepository.SOURCE_GUOVIN).isEmpty());
+        assertFalse(repo.loadCachedChannels(TvSourceRepository.SOURCE_RECOMMENDED).isEmpty());
+    }
 
     @Test
     public void channelCachePersistsToDiskJsonWithVersionAndMtime() throws Exception {
@@ -47,14 +98,7 @@ public class TvLoadingOptimizationTest {
         assertTrue("Cache file must live under getCacheDir()/tv_channels.json",
                 cacheFile.isFile() && cacheFile.getName().equals("tv_channels.json"));
 
-        byte[] raw = new byte[(int) cacheFile.length()];
-        FileInputStream fis = new FileInputStream(cacheFile);
-        try {
-            int n = fis.read(raw);
-            assertTrue(n > 0);
-        } finally {
-            fis.close();
-        }
+        byte[] raw = Files.readAllBytes(cacheFile.toPath());
         JSONObject root = new JSONObject(new String(raw, "UTF-8"));
         assertEquals(TvSourceRepository.CACHE_SCHEMA_VERSION, root.getInt("version"));
         assertTrue(root.getLong("mtime") > 0L);

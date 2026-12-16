@@ -256,8 +256,12 @@ public final class PagerView extends HorizontalScrollView {
             mVelocity = VelocityTracker.obtain();
         }
         mVelocity.addMovement(ev);
-        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            holdScrollActive();
+        // A child may consume DOWN before the pager intercepts MOVE. Extend the quiet
+        // period through long drags as well as the final snap animation.
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN
+                || (ev.getActionMasked() == MotionEvent.ACTION_MOVE && !mScrollActive)) {
+            removeCallbacks(mScrollEnd);
+            setScrollActive(true);
         }
         boolean handled = super.onTouchEvent(ev);
         switch (ev.getActionMasked()) {

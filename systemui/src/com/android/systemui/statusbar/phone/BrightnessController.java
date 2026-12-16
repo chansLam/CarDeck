@@ -14,7 +14,10 @@ import android.widget.SeekBar;
 
 import com.android.systemui.R;
 import com.android.systemui.glass.Frost;
+import com.android.systemui.perf.CarDeckBgPool;
 import com.android.systemui.ui.CarDeckTheme;
+
+import java.util.concurrent.Executor;
 
 /**
  * Binds {@code layout/normal_brightness.xml} (and {@code brightness_hud_panel.xml}) to the
@@ -43,6 +46,16 @@ public class BrightnessController implements HeadUnitBrightnessBridge.Listener {
     private int mLastWrittenStep = -1;
     private int mLastAutoIconRes = -1;
     private int mLastPaletteKey = 0;
+    /** Last auto flag applied to the UI; drives the optimistic auto toggle. Main thread. */
+    private boolean mLastAuto;
+    /** Bumped for every hardware read; stale async results are dropped. Main thread. */
+    private int mSyncGen;
+    /**
+     * {@code coagent.settings} reads/writes (getSettingsInfo, tx24/tx52) are synchronous binder
+     * calls that can block for tens of ms while the MCU is busy; keep them off the UI thread and
+     * serialized so a toggle's write always lands before its read-back.
+     */
+    private final Executor mIo = CarDeckBgPool.newSerialExecutor();
     private final Runnable mReleaseMoveRunnable = new Runnable() {
         @Override
         public void run() {
@@ -204,14 +217,45 @@ public class BrightnessController implements HeadUnitBrightnessBridge.Listener {
         if (mSeekBar == null) {
             return;
         }
-        HeadUnitBrightnessBridge.Snapshot snap = mBridge.snapshot();
+        final int gen = ++mSyncGen;
+        mIo.execute(new Runnable() {
+            @Override
+            public void run() {
+                final HeadUnitBrightnessBridge.Snapshot snap = mBridge.snapshot();
+                postSnapshot(gen, snap);
+            }
+        });
+    }
+
+    private void postSnapshot(final int gen, final HeadUnitBrightnessBridge.Snapshot snap) {
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (gen == mSyncGen) {
+                    applySnapshot(snap);
+                }
+            }
+        });
+    }
+
+    private void applySnapshot(HeadUnitBrightnessBridge.Snapshot snap) {
+        if (mSeekBar == null || snap == null) {
+            return;
+        }
         int step = Math.max(0, Math.min(MAX_STEP, snap.step));
         boolean auto = snap.auto;
-        mSeekBar.setMax(MAX_STEP);
-        mSeekBar.setProgress(step);
-        if (mHudGauge != null) {
-            mHudGauge.setFraction((float) step / (float) Math.max(1, MAX_STEP));
+        if (!mTracking) {
+            mSeekBar.setMax(MAX_STEP);
+            mSeekBar.setProgress(step);
+            if (mHudGauge != null) {
+                mHudGauge.setFraction((float) step / (float) Math.max(1, MAX_STEP));
+            }
         }
+        applyAutoState(auto);
+    }
+
+    private void applyAutoState(boolean auto) {
+        mLastAuto = auto;
         mSeekBar.setSeekBarEnable(!auto);
         mSeekBar.setAlpha(auto ? 0.5f : 1f);
         if (mAutoButton != null) {
@@ -254,8 +298,19 @@ public class BrightnessController implements HeadUnitBrightnessBridge.Listener {
     }
 
     private void toggleAutoBrightness() {
-        HeadUnitBrightnessBridge.Snapshot snap = mBridge.snapshot();
-        mBridge.setAutoBrightness(!snap.auto);
-        syncFromHardware();
+        if (mSeekBar == null) {
+            return;
+        }
+        // Optimistic flip from the last state we drew, then write + read back off the UI thread.
+        final boolean next = !mLastAuto;
+        applyAutoState(next);
+        final int gen = ++mSyncGen;
+        mIo.execute(new Runnable() {
+            @Override
+            public void run() {
+                mBridge.setAutoBrightness(next);
+                postSnapshot(gen, mBridge.snapshot());
+            }
+        });
     }
 }

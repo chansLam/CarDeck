@@ -34,6 +34,7 @@ import com.android.systemui.ui.CarDeckTheme;
 import com.android.systemui.ui.GlassSurface;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -606,6 +607,7 @@ final class AppsTabController {
     private LinearLayout buildAppRow(final CarApp app, boolean isShownOnDesktop,
                                      final int visibleIdx, CarDeckTheme.Palette p) {
         final LinearLayout row = new LinearLayout(mActivity);
+        row.setTag(app.id);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(mUi.dp(10), 0, mUi.dp(10), 0);
@@ -618,7 +620,7 @@ final class AppsTabController {
             handle.setOnTouchListener(new View.OnTouchListener() {
                 @Override
                 public boolean onTouch(View v, MotionEvent event) {
-                    return handleDragTouch(row, visibleIdx, event);
+                    return handleDragTouch(row, event);
                 }
             });
             row.addView(handle, new LinearLayout.LayoutParams(mUi.dp(34), mUi.dp(56)));
@@ -721,8 +723,12 @@ final class AppsTabController {
         return tv;
     }
 
-    /** Touch drag-to-reorder within the left column; swaps adjacent rows as finger moves. */
-    private boolean handleDragTouch(View rowView, int visibleIdx, MotionEvent event) {
+    /**
+     * Touch drag-to-reorder within the left column. The dragged row is never detached: the
+     * neighbouring rows are moved around it instead. Rebuilding the list (removeAllViews) on the
+     * first swap destroyed the view that owned the touch stream, so a drag stopped after one cell.
+     */
+    private boolean handleDragTouch(View rowView, MotionEvent event) {
         if (!TextUtils.isEmpty(mQuery) || mFilterMode != FILTER_ALL) {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
                 mUi.toast("清空搜索与筛选后可拖动排序");
@@ -730,31 +736,35 @@ final class AppsTabController {
             return true;
         }
         int stepPx = mUi.dp(ROW_HEIGHT + ROW_GAP);
-        switch (event.getAction()) {
+        switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                mDragIndex = visibleIdx;
+                mDragIndex = mLeftList == null ? -1 : mLeftList.indexOfChild(rowView);
                 mDragStartRawY = event.getRawY();
                 if (mLeftScroll != null) {
                     mLeftScroll.requestDisallowInterceptTouchEvent(true);
                 }
                 rowView.setAlpha(0.72f);
                 return true;
-            case MotionEvent.ACTION_MOVE:
-                if (mDragIndex < 0 || mDragIndex >= mVisibleIds.size()) return true;
+            case MotionEvent.ACTION_MOVE: {
+                if (mDragIndex < 0 || mLeftList == null) return true;
                 float dy = event.getRawY() - mDragStartRawY;
                 int deltaSteps = (int) (dy / stepPx);
-                if (deltaSteps != 0) {
-                    int target = Math.max(0, Math.min(mVisibleIds.size() - 1, mDragIndex + deltaSteps));
-                    if (target != mDragIndex) {
-                        String id = mVisibleIds.remove(mDragIndex);
-                        mVisibleIds.add(target, id);
-                        mDragIndex = target;
-                        mDragStartRawY = event.getRawY();
-                        saveOrderAndHidden();
-                        renderColumns();
+                if (deltaSteps == 0) return true;
+                int moved = 0;
+                int dir = deltaSteps > 0 ? 1 : -1;
+                for (int s = 0; s < Math.abs(deltaSteps); s++) {
+                    if (!moveDraggedRow(rowView, dir)) {
+                        break;
                     }
+                    moved += dir;
+                }
+                if (moved != 0) {
+                    mDragIndex = mLeftList.indexOfChild(rowView);
+                    mDragStartRawY += moved * stepPx;
+                    fixRowMargins(mLeftList);
                 }
                 return true;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 rowView.setAlpha(1f);
@@ -768,6 +778,50 @@ final class AppsTabController {
                 return true;
             default:
                 return false;
+        }
+    }
+
+    /**
+     * Moves the neighbour of {@code rowView} (in direction {@code dir}) to the other side of it
+     * and swaps the two ids in {@link #mVisibleIds}. Returns false at either end of the list.
+     */
+    private boolean moveDraggedRow(View rowView, int dir) {
+        int from = mLeftList.indexOfChild(rowView);
+        int neighborIdx = from + dir;
+        if (from < 0 || neighborIdx < 0 || neighborIdx >= mLeftList.getChildCount()) {
+            return false;
+        }
+        View neighbor = mLeftList.getChildAt(neighborIdx);
+        Object draggedId = rowView.getTag();
+        Object neighborId = neighbor.getTag();
+        if (!(draggedId instanceof String) || !(neighborId instanceof String)) {
+            return false;
+        }
+        int a = mVisibleIds.indexOf(draggedId);
+        int b = mVisibleIds.indexOf(neighborId);
+        if (a < 0 || b < 0) {
+            return false;
+        }
+        Collections.swap(mVisibleIds, a, b);
+        mLeftList.removeViewAt(neighborIdx);
+        mLeftList.addView(neighbor, from);
+        return true;
+    }
+
+    /** First row has no top gap, every other row keeps {@link #ROW_GAP}. */
+    private void fixRowMargins(LinearLayout list) {
+        int gap = mUi.dp(ROW_GAP);
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            ViewGroup.LayoutParams raw = child.getLayoutParams();
+            if (raw instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) raw;
+                int want = i > 0 ? gap : 0;
+                if (lp.topMargin != want) {
+                    lp.topMargin = want;
+                    child.setLayoutParams(lp);
+                }
+            }
         }
     }
 

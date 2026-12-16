@@ -36,12 +36,7 @@ android {
 
 dependencies {
     api(project(":carplay-shared"))
-    implementation(libs.androidx.activity)
-    implementation(libs.androidx.appcompat)
-    implementation(libs.androidx.fragment)
-    implementation(libs.androidx.recyclerview)
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
     // OkHttp 3.12 is the last API 19-compatible line. Keep the legacy updater off
     // Android 4.4's system HttpsURLConnection, which can fall back to SSLv3.
     implementation("com.squareup.okhttp3:okhttp-urlconnection:3.12.13")

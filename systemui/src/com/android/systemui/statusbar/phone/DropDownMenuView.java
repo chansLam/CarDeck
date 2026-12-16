@@ -65,6 +65,11 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     private ViewGroup mCards;
     private boolean mDownOnPlate;
     private Runnable mOnCollapse;
+    private Runnable mOnUserInteraction;
+    /** Serial worker for coagent.settings volume reads issued while the shade opens. */
+    private final java.util.concurrent.Executor mVolumeIo =
+            com.android.systemui.perf.CarDeckBgPool.newSerialExecutor();
+    private int mVolumeSyncGen;
     private boolean mNotifListenerRegistered;
     private int mLastStaticThemeKey = 0;
     private int mLastToggleThemeKey = 0;
@@ -104,6 +109,12 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     private TextView mMediaPlay;
     private SeekBar mMediaProgress;
     private MediaStateHub.State mMediaState;
+    private final Runnable mMediaProgressTick = new Runnable() {
+        @Override public void run() {
+            refreshMediaProgress();
+        }
+    };
+    private android.content.BroadcastReceiver mMediaSyncReceiver;
     private final MediaStateHub.Listener mMediaListener = new MediaStateHub.Listener() {
         @Override
         public void onMediaStateChanged(final MediaStateHub.State state) {
@@ -133,12 +144,24 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         mOnCollapse = onCollapse;
     }
 
+    /** Called on every touch inside the shade so the host can restart its auto-collapse timer. */
+    public void setOnUserInteraction(Runnable onUserInteraction) {
+        mOnUserInteraction = onUserInteraction;
+    }
+
     /**
      * A press that starts on one of the two glass plates belongs to the panel; a press anywhere
      * else in the (transparent) window is a backdrop tap and closes it.
      */
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
+        if (mOnUserInteraction != null) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_MOVE) {
+                mOnUserInteraction.run();
+            }
+        }
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
             mDownOnPlate = isOnPlate(event.getX(), event.getY());
         } else if (event.getActionMasked() == MotionEvent.ACTION_UP && !mDownOnPlate) {
@@ -262,7 +285,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             return;
         }
         Frost.tintSeekBar(mMediaSeekBar, CarDeckTheme.current(getContext()));
-        syncMediaVolumeSlider();
+        syncVolumeStateAsync(CarDeckTheme.current(getContext()), true);
         mMediaSeekBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
@@ -313,7 +336,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             previous.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                    dispatchShadeMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
                 }
             });
         }
@@ -321,7 +344,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             next.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
+                    dispatchShadeMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
                 }
             });
         }
@@ -329,7 +352,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             mMediaPlay.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    MediaStateHub.dispatchKey(getContext(), android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+                    dispatchShadeMediaKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
                 }
             });
         }
@@ -337,6 +360,26 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             mMediaProgress.setMax(1000);
         }
         applyMediaState(MediaStateHub.current());
+    }
+
+    private void dispatchShadeMediaKey(final int keyCode) {
+        final Context ctx = getContext();
+        try {
+            android.content.Intent intent = new android.content.Intent(
+                    com.android.systemui.CarDeckActions.ACTION_MEDIA_CONTROL);
+            intent.setPackage(ctx.getPackageName());
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_KEYCODE, keyCode);
+            ctx.sendOrderedBroadcast(intent, null, new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, android.content.Intent resultIntent) {
+                    if (getResultCode() != android.app.Activity.RESULT_OK) {
+                        MediaStateHub.dispatchKey(ctx, keyCode);
+                    }
+                }
+            }, null, android.app.Activity.RESULT_CANCELED, null, null);
+        } catch (Throwable ignored) {
+            MediaStateHub.dispatchKey(ctx, keyCode);
+        }
     }
 
     private void applyMediaState(MediaStateHub.State state) {
@@ -355,17 +398,31 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             mMediaPlay.setText(state.playing ? "Ⅱ" : "▶");
             mMediaPlay.setContentDescription(state.playing ? "暂停" : "播放");
         }
-        if (mMediaProgress != null) {
-            int progress = state.durationMs > 0
-                    ? (int) Math.max(0L, Math.min(1000L,
-                            state.positionMs * 1000L / state.durationMs)) : 0;
-            mMediaProgress.setProgress(progress);
-            mMediaProgress.setEnabled(state.hasTrack() && state.durationMs > 0);
+        refreshMediaProgress();
+    }
+
+    private void refreshMediaProgress() {
+        removeCallbacks(mMediaProgressTick);
+        MediaStateHub.State state = mMediaState;
+        if (mMediaProgress == null || state == null) return;
+        long position = state.positionAt(android.os.SystemClock.elapsedRealtime());
+        boolean known = state.hasTrack() && state.durationMs > 0;
+        mMediaProgress.setProgress(known ? (int) (position * 1000.0 / state.durationMs) : 0);
+        mMediaProgress.setEnabled(known);
+        if (known && state.playing && position < state.durationMs
+                && isShown() && getWindowVisibility() == VISIBLE) {
+            postDelayed(mMediaProgressTick, 1000L);
         }
     }
 
-    private void syncMediaVolumeSlider() {
-        syncMediaVolumeSlider(HeadUnitVolumeBridge.get(getContext()).snapshot());
+    @Override protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (mMediaProgress != null) refreshMediaProgress();
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (mMediaProgress != null) refreshMediaProgress();
     }
 
     private void syncMediaVolumeSlider(HeadUnitVolumeBridge.Snapshot snap) {
@@ -516,7 +573,39 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         if (mBrightness != null) {
             mBrightness.attach();
         }
+        if (mMediaSyncReceiver == null) {
+            mMediaSyncReceiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, android.content.Intent intent) {
+                    if (intent == null) {
+                        return;
+                    }
+                    String title = intent.getStringExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_TITLE);
+                    String artist = intent.getStringExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_ARTIST);
+                    long pos = intent.getLongExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_POS, 0L);
+                    long dur = intent.getLongExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_DURATION, 0L);
+                    boolean playing = intent.getBooleanExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_PLAYING, false);
+                    MediaStateHub.update(title, artist, pos, dur, playing, null);
+                }
+            };
+            try {
+                com.android.systemui.CarDeckActions.registerInternalMediaReceiver(
+                        getContext(), mMediaSyncReceiver, com.android.systemui.CarDeckActions.ACTION_MEDIA_STATE_SYNC);
+            } catch (Throwable ignored) {
+                mMediaSyncReceiver = null;
+            }
+        }
         MediaStateHub.addListener(mMediaListener);
+        if (mMediaSyncReceiver != null) {
+            getContext().sendBroadcast(new android.content.Intent(
+                    com.android.systemui.CarDeckActions.ACTION_MEDIA_STATE_REQUEST)
+                    .setPackage(getContext().getPackageName()));
+        }
         if (mAirCard == null) {
             mAirCard = new DropDownAirCard(getContext());
             mAirCard.attach(this);
@@ -533,6 +622,14 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             mBrightness.detach();
         }
         MediaStateHub.removeListener(mMediaListener);
+        removeCallbacks(mMediaProgressTick);
+        if (mMediaSyncReceiver != null) {
+            try {
+                getContext().unregisterReceiver(mMediaSyncReceiver);
+            } catch (Throwable ignored) {
+            }
+            mMediaSyncReceiver = null;
+        }
         if (mAirCard != null) {
             mAirCard.detach();
             mAirCard = null;
@@ -607,10 +704,10 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             applyGlyphTint(this, palette);
         }
         updateCardsPadding();
-        HeadUnitVolumeBridge.Snapshot volSnap = HeadUnitVolumeBridge.get(getContext()).snapshot();
-        syncToggles(palette, volSnap);
+        // getSettingsInfo is a synchronous coagent.settings transaction; read it off the UI thread
+        // so the shade's slide-in never waits on the MCU.
+        syncVolumeStateAsync(palette, true);
         refreshNotifications();
-        syncMediaVolumeSlider(volSnap);
         if (mBrightness != null) {
             mBrightness.applyTheme(palette);
             mBrightness.refresh();
@@ -652,8 +749,40 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
     }
 
     public void syncToggles() {
-        syncToggles(CarDeckTheme.current(getContext()),
-                HeadUnitVolumeBridge.get(getContext()).snapshot());
+        syncVolumeStateAsync(CarDeckTheme.current(getContext()), false);
+    }
+
+    /**
+     * Reads the head-unit volume snapshot on a background thread, then repaints the toggles (and
+     * optionally the media slider) on the UI thread. Stale reads are dropped by generation.
+     */
+    private void syncVolumeStateAsync(final CarDeckTheme.Palette palette, final boolean slider) {
+        final int gen = ++mVolumeSyncGen;
+        final HeadUnitVolumeBridge hw = HeadUnitVolumeBridge.get(getContext());
+        mVolumeIo.execute(new Runnable() {
+            @Override
+            public void run() {
+                HeadUnitVolumeBridge.Snapshot snap = null;
+                try {
+                    snap = hw.snapshot();
+                } catch (Throwable t) {
+                    Log.w(TAG, "volume snapshot failed: " + t);
+                }
+                final HeadUnitVolumeBridge.Snapshot result = snap;
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != mVolumeSyncGen) {
+                            return;
+                        }
+                        syncToggles(palette, result);
+                        if (slider) {
+                            syncMediaVolumeSlider(result);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void syncToggles(CarDeckTheme.Palette palette, HeadUnitVolumeBridge.Snapshot volSnap) {
@@ -684,7 +813,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
         }
         if (mMute != null) {
             boolean on = volSnap != null ? volSnap.muted
-                    : mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+                    : HeadUnitVolumeBridge.isMusicMuted(mAudioManager);
             int state = on ? 1 : 0;
             if (themeChanged || mLastMuteState != state) {
                 mLastMuteState = state;
@@ -772,7 +901,7 @@ public class DropDownMenuView extends LinearLayout implements NotificationStack.
             });
         } else {
             try {
-                boolean next = !mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC);
+                boolean next = !HeadUnitVolumeBridge.isMusicMuted(mAudioManager);
                 mAudioManager.setStreamMute(AudioManager.STREAM_MUSIC, next);
                 paintToggle(mMute, next);
                 mLastMuteState = next ? 1 : 0;

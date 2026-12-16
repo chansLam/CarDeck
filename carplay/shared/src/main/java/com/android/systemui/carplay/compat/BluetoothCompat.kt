@@ -7,7 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
-import android.os.Build
+import android.content.pm.PackageManager
 
 /**
  * Compatibility helper for Bluetooth APIs across Android versions.
@@ -16,19 +16,29 @@ import android.os.Build
  * class verification errors (NoClassDefFoundError) on legacy platforms like Android 4.2.2 (API 17).
  */
 object BluetoothCompat {
+    @JvmStatic
+    fun canConnect(context: Context): Boolean =
+        context.checkCallingOrSelfPermission(android.Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED
+
+    @JvmStatic
+    fun canScan(context: Context): Boolean =
+        context.checkCallingOrSelfPermission(android.Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
+
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     fun getAdapter(context: Context): BluetoothAdapter? {
+        if (!canConnect(context)) return null
         return BluetoothCompatApi18.getAdapter(context)
     }
 
     @SuppressLint("MissingPermission")
     fun getConnectedGattDevices(context: Context): List<BluetoothDevice> {
+        if (!canConnect(context)) return emptyList()
         return BluetoothCompatApi18.getConnectedGattDevices(context)
     }
 }
 
-@TargetApi(Build.VERSION_CODES.JELLY_BEAN_MR2)
+@TargetApi(18)
 private object BluetoothCompatApi18 {
     @SuppressLint("MissingPermission")
     fun getAdapter(context: Context): BluetoothAdapter? {

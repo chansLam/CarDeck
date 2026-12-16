@@ -1,7 +1,6 @@
 package com.android.systemui.carplay.media
 
 import android.media.MediaCodec
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Process
 import android.os.Build
@@ -12,7 +11,6 @@ import com.android.systemui.carplay.compat.CarPlayHardwareProfile
 import com.android.systemui.carplay.compat.clearBufferCacheCompat
 import com.android.systemui.carplay.compat.inputBufferCompat
 import com.android.systemui.carplay.compat.invalidateOutputBuffersCompat
-import com.android.systemui.carplay.compat.realSdkInt
 import java.io.Closeable
 import java.nio.ByteBuffer
 import com.android.systemui.carplay.util.AppLog
@@ -63,7 +61,6 @@ internal class VideoDecoder(
     @Volatile private var running = true
     @Volatile private var decoder: MediaCodec? = null
     @Volatile private var outputSurface: Surface? = surface
-    private var parking: ParkingOutput? = null
     private var lastConfig: VideoJob.Config? = null
     private var renderedFrameLogged = false
     private var submittedFrameLogged = false
@@ -98,11 +95,6 @@ internal class VideoDecoder(
     private val collapseScanoutBursts = CarPlayHardwareProfile.isLegacyVideoHardware()
     private val scanout = ScanoutGate.forDevice()
     private var lastKeyFrameRequestNs = 0L
-    // Self-heal cursor for sustained renderSkipped growth within a single session:
-    // tracks continuous renderSkipped delta since the last clean recovery so persistent
-    // macroblocking/tearing triggers codec flush + IDR request instead of staying corrupted.
-    private var renderSkippedAtLastSelfHeal = 0
-    private var lastRenderSkippedSelfHealNs = 0L
     /**
      * A new surface reconfigures the codec before the iPhone's opening IDR arrives.
      * Requesting a keyframe in that gap makes iOS reset the encoder; the IDR already on the
@@ -174,7 +166,7 @@ internal class VideoDecoder(
         queue.offer(VideoJob.SurfaceChanged(surface, surfaceWidth, surfaceHeight))
     }
 
-    /** Asks the worker to stop rendering to [surface], parking the codec when [park]. */
+    /** Asks the worker to stop rendering to [surface], releasing the codec on KitKat. */
     fun requestDetach(surface: Surface, park: Boolean): SurfaceDetachRequest {
         check(Thread.currentThread() !== thread) { "detach from the decoder worker" }
         return SurfaceDetachRequest(surface, park).also { queue.offer(VideoJob.DetachSurface(it)) }
@@ -249,7 +241,7 @@ internal class VideoDecoder(
                                     ) {
                                         // Never silently drop encoded P-frames: discard only with
                                         // immediate IDR hold + sync-frame request + health record.
-                                        queue.discardFrames()
+                                        queue.discardUntilKeyframe()
                                         emitHealth(health.onEncodedFrameDropped("backlog_800ms").healthEvent)
                                         recover("video backlog exceeded 800 ms")
                                     } else {
@@ -284,7 +276,6 @@ internal class VideoDecoder(
                             }
                         }
                         is VideoJob.FrameDropped -> {
-                            queue.discardFrames()
                             emitHealth(health.onEncodedFrameDropped("decrypt_auth").healthEvent)
                             recoverBacklog("video frame auth/decrypt failure", flushCodec = true)
                         }
@@ -295,7 +286,6 @@ internal class VideoDecoder(
                         null -> Unit
                     }
                     decoder?.let(::drainOutput)
-                    maybeSelfHealRenderSkipped()
                     maybeRebuildAfterIdrHoldTimeout()
                     maybeRebuildAfterOutputStall()
                     stats.logIfDue()?.let(report)
@@ -323,9 +313,6 @@ internal class VideoDecoder(
             // A silent worker exit leaves the host cover up with no further stats; say it once.
             if (running) report("decoder worker exited unexpectedly")
             else report("decoder worker exited")
-            // The codec is gone, so nothing renders to any surface or to the parking consumer any more.
-            parking?.close()
-            parking = null
             queue.drain().forEach { job ->
                 when (job) {
                     is VideoJob.DetachSurface -> job.request.complete(DetachOutcome.RELEASED)
@@ -352,6 +339,10 @@ internal class VideoDecoder(
                 AppLog.i(TAG, "video decoder config unchanged; keeping existing decoder")
             }
             return
+        }
+        if (previous != null && (previous.codec != config.codec || !previous.codecData.contentEquals(config.codecData))) {
+            openingHold.clear()
+            surfaceReplay.clear()
         }
         lastConfig = config
         duplicateConfigLogged = false
@@ -389,7 +380,7 @@ internal class VideoDecoder(
         }
         // Old KitKat (API 19) decoders often ignore csd-0/csd-1; prepend SPS/PPS
         // in-band to the first frame (and again after resync/flush) so it decodes cleanly.
-        cachedInBandSpsPps = if (codec != VideoCodec.H265 && realSdkInt() <= Build.VERSION_CODES.KITKAT) {
+        cachedInBandSpsPps = if (codec != VideoCodec.H265) {
             val (sps, pps) = MediaCodecSupport.avcParameterSets(codecData)
             if (sps.isNotEmpty() && pps.isNotEmpty()) {
                 START_CODE + sps + START_CODE + pps
@@ -419,7 +410,7 @@ internal class VideoDecoder(
             lastStallCheckNs = 0L
             consecutiveInputWithoutOutput = 0
             health.onConfigured(width, height)
-            val decoderName = safeDecoderName(next)
+            val decoderName = runCatching { checkNotNull(next).name }.getOrNull() ?: "unknown"
             val hwDecoder = !decoderName.startsWith("OMX.google.")
             report("decoder=$decoderName mime=$mime size=${width}x$height directSurface=true hwDecoder=$hwDecoder session=$sessionId")
             AppLog.i(
@@ -431,21 +422,12 @@ internal class VideoDecoder(
         }
     }
 
-    /** MediaCodec.getName() is optional and reached through an API-19-safe reflection helper. */
-    private fun safeDecoderName(codec: MediaCodec): String =
-        runCatching {
-            platformMediaCodec("decoderName", arrayOf(MediaCodec::class.java), codec) as String
-        }.getOrDefault("unknown")
-
     private data class DecoderAttempt(val codecName: String?, val tuned: Boolean)
 
     private fun buildFormat(mime: String, csd: List<ByteArray>, tuned: Boolean): MediaFormat =
         MediaFormat.createVideoFormat(mime, width, height).apply {
             if (tuned) {
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
-                runCatching {
-                    platformMediaCodec("setRealtimePriority", arrayOf(MediaFormat::class.java), this)
-                }
             }
             csd.forEachIndexed { index, bytes -> setByteBuffer("csd-$index", ByteBuffer.wrap(bytes)) }
         }
@@ -461,17 +443,6 @@ internal class VideoDecoder(
             val format = buildFormat(mime, csd, attempt.tuned)
             val codec = attempt.codecName?.let { MediaCodec.createByCodecName(it) } ?: createDecoder(mime)
             candidate = codec
-            if (attempt.tuned) {
-                runCatching {
-                    platformMediaCodec(
-                        "enableLowLatency",
-                        arrayOf(MediaCodec::class.java, MediaFormat::class.java, String::class.java),
-                        codec,
-                        format,
-                        mime,
-                    )
-                }
-            }
             codec.configure(format, surface, null, 0)
             codec.start()
             codec
@@ -492,13 +463,13 @@ internal class VideoDecoder(
      * Software fallback uses the API 16 codec list and the standard `OMX.google.` prefix.
      */
     private fun softwareDecoderName(mime: String): String? = runCatching {
-        platformMediaCodec("softwareDecoderName", arrayOf(String::class.java), mime) as String?
+        PlatformMediaCodec.softwareDecoderName(mime)
     }.getOrNull()
 
     private fun createDecoder(mime: String): MediaCodec {
         if (mime == VIDEO_HEVC_MIME && preferSoftwareHevcDecoder) {
             val software = runCatching {
-                platformMediaCodec("softwareDecoderName", arrayOf(String::class.java), mime) as String?
+                PlatformMediaCodec.softwareDecoderName(mime)
             }.getOrNull()
             if (software != null) {
                 try {
@@ -520,50 +491,11 @@ internal class VideoDecoder(
     private fun detach(request: SurfaceDetachRequest) {
         var outcome = DetachOutcome.RELEASED
         try {
-            outcome = detachAction(outputSurface, request.surface, request.park, decoder != null)
-            when (outcome) {
-                DetachOutcome.NOT_RENDERING -> Unit
-                DetachOutcome.PARKED -> {
-                    // KitKat ImageReader rejects the codec color format (getNumPlanesFromFormat).
-                    // Building a parking surface there throws and leaves the picture black on return.
-                    // Release the decoder; the rebuilt SurfaceView asks for a keyframe.
-                    val codec = checkNotNull(decoder)
-                    val canMoveSurface = runCatching {
-                        platformMediaCodec(
-                            "supportsOutputSurface",
-                            arrayOf(MediaCodec::class.java),
-                            codec,
-                        ) as Boolean
-                    }.getOrDefault(false)
-                    if (!canMoveSurface) {
-                        outcome = DetachOutcome.RELEASED
-                        outputSurface = null
-                        releaseDecoder()
-                        AppLog.i(TAG, "video decoder released on surface detach")
-                    } else {
-                        val consumer = parking ?: ParkingOutput(width, height).also { parking = it }
-                        try {
-                            platformMediaCodec(
-                                "setOutputSurface",
-                                arrayOf(MediaCodec::class.java, Surface::class.java),
-                                codec,
-                                consumer.surface,
-                            )
-                            outputSurface = consumer.surface
-                            AppLog.i(TAG, "video decoder parked off screen")
-                        } catch (error: Exception) {
-                            AppLog.w(TAG, "video decoder could not park; releasing it", error)
-                            outcome = DetachOutcome.RELEASED
-                            outputSurface = null
-                            releaseDecoder()
-                        }
-                    }
-                }
-                DetachOutcome.RELEASED -> {
-                    outputSurface = null
-                    releaseDecoder()
-                    AppLog.i(TAG, "video decoder detached from surface")
-                }
+            // API 19 binds a codec to its original Surface for its entire lifetime.
+            outcome = detachAction(outputSurface, request.surface, false, decoder != null)
+            if (outcome == DetachOutcome.RELEASED) {
+                outputSurface = null
+                releaseDecoder()
             }
         } catch (error: Exception) {
             outcome = DetachOutcome.RELEASED
@@ -571,7 +503,7 @@ internal class VideoDecoder(
             releaseDecoder()
             throw error
         } finally {
-            if (outcome == DetachOutcome.PARKED || outcome == DetachOutcome.RELEASED) {
+            if (outcome == DetachOutcome.RELEASED) {
                 surfaceReattachNeedsKeyFrame = true
             }
             request.complete(outcome)
@@ -636,27 +568,6 @@ internal class VideoDecoder(
         // configureDecoder replays the opening hold internally. Prefer frames that arrived while
         // no surface existed; otherwise paint the persistent pre-detach GOP.
         val openingChainPending = openingHold.hasCompleteChain()
-        val codec = decoder
-        if (codec != null) {
-            try {
-                platformMediaCodec(
-                    "setOutputSurface",
-                    arrayOf(MediaCodec::class.java, Surface::class.java),
-                    codec,
-                    surface,
-                )
-                // A new surface is a new picture. Report the next shown frame again so the host
-                // can uncover; setOutputSurface itself does not reset the codec.
-                renderedFrameLogged = false
-                AppLog.i(TAG, "video decoder output surface updated")
-                replayOpeningHold()
-                if (!openingChainPending) replaySurfacePicture()
-                if (askNow) requestKeyFrameIfDue()
-                return
-            } catch (error: Exception) {
-                AppLog.w(TAG, "video decoder output surface update failed; reconfiguring", error)
-            }
-        }
         releaseDecoder()
         // When rebuilding a fresh decoder on a returning surface (e.g. KitKat after surfaceDestroyed),
         // never feed stale pre-detach frames into the brand-new VPU: clear surfaceReplay, hold all
@@ -691,18 +602,12 @@ internal class VideoDecoder(
         }
     }
 
-    private fun isRandomAccess(job: VideoJob.Frame): Boolean {
-        val count = job.length.coerceIn(0, job.nalus.size)
-        return MediaCodecSupport.isRandomAccessForStream(job.nalus, lastConfig?.codec, count)
-    }
-
     private fun rememberSurfaceReplay(job: VideoJob.Frame) {
-        surfaceReplay.accept(isRandomAccess(job), job.nalus, job.length)
+        surfaceReplay.accept(job.randomAccess, job.nalus, job.length)
     }
 
     private fun holdWithoutSurface(job: VideoJob.Frame) {
-        val count = job.length.coerceIn(0, job.nalus.size)
-        openingHold.accept(isRandomAccess(job), job.nalus.copyOf(count), localTimeOf(job))
+        openingHold.accept(job.randomAccess, job.nalus, localTimeOf(job), job.length)
         if (!loggedNoSurfaceFrames) {
             loggedNoSurfaceFrames = true
             report("frames held: waiting for the video surface")
@@ -759,9 +664,6 @@ internal class VideoDecoder(
         if (replay.isEmpty()) return
         report("replaying ${replay.size} cached frames on the returning surface")
         replayingHold = true
-        // If the returning surface is recreated on KitKat (no setOutputSurface), never feed
-        // stale pre-detach frames into a fresh VPU; only allow replay when setOutputSurface kept
-        // the existing codec alive.
         try {
             // Cached sender timestamps belong to the old surface. Present now instead of treating
             // them as late on a paced SurfaceView.
@@ -772,30 +674,6 @@ internal class VideoDecoder(
             // Re-arm the IDR hold gate immediately so live predicted frames arriving before iOS's
             // fresh IDR are rejected instead of decoding against a stale reference frame.
             enterIdrHoldGate(askNow = false)
-        }
-    }
-
-    /**
-     * Keep decoding while the host view does not exist only when the runtime exposes the optional
-     * surface-switch method. KitKat returns false and waits for the view's own surface.
-     */
-    private fun ensureParkingSurface(): Boolean {
-        val codec = decoder ?: return false
-        val canMoveSurface = runCatching {
-            platformMediaCodec(
-                "supportsOutputSurface",
-                arrayOf(MediaCodec::class.java),
-                codec,
-            ) as Boolean
-        }.getOrDefault(false)
-        if (!canMoveSurface) return false
-        return try {
-            val consumer = parking ?: ParkingOutput(width, height).also { parking = it }
-            outputSurface = consumer.surface
-            true
-        } catch (error: Exception) {
-            AppLog.w(TAG, "video decoder could not start on a parking surface", error)
-            false
         }
     }
 
@@ -938,34 +816,6 @@ internal class VideoDecoder(
         drainOutput(codec)
     }
 
-    private fun maybeSelfHealRenderSkipped() {
-        if (outputSurface == null || lastConfig == null || decoder == null || awaitingFreshIdr) return
-        val skippedDelta = health.renderSkippedFrames - renderSkippedAtLastSelfHeal
-        if (skippedDelta <= RENDER_SKIPPED_SELF_HEAL_THRESHOLD) return
-        val now = System.nanoTime()
-        if (lastRenderSkippedSelfHealNs != 0L && now - lastRenderSkippedSelfHealNs < RENDER_SKIPPED_SELF_HEAL_COOLDOWN_NS) {
-            return
-        }
-        renderSkippedAtLastSelfHeal = health.renderSkippedFrames
-        lastRenderSkippedSelfHealNs = now
-        val detail = "renderSkippedDelta=$skippedDelta totalRenderSkipped=${health.renderSkippedFrames} " +
-            "pending=${queue.pendingFrameCount()}"
-        emitHealth(health.onReset("render_skipped_self_heal:$detail").healthEvent)
-        // Ask iOS for one IDR and NOTHING else.
-        //
-        // A skipped render only means the frame was too old to scan out; the frame was still fed to
-        // the VPU, so the reference chain stays intact (see VideoDecoderHealthStateMachine, where
-        // SKIP_RENDER explicitly does not invalidate the chain). There is no decoder state to cure.
-        //
-        // Rebuilding the codec here - which is what this used to do on API <= 19 - is itself the
-        // biggest visible defect on the i.MX6: stop()+release()+configure() leaves a 0.5-1.1 s
-        // window in which the old gralloc buffers are still scanned out while the fresh VPU starts
-        // filling from the DPB origin, i.e. exactly the torn/half-old picture users call 花屏.
-        // Field log: five rebuilds in 40 s on session=3 (20:30:16.875 / 25.008 / 34.082 / 39.842 /
-        // 55.598), each reset->first-frame gap 470/1053/404/939 ms, and the worst session ended at
-        // renderSkipped=2757 resets=206. The self-heal was the source of the corruption, not a cure.
-        requestKeyFrameIfDue()
-    }
 
     private fun maybeRebuildAfterOutputStall() {
         // i.MX6 hardware VPU normally buffers 2-4 frames in flight before emitting output.
@@ -1075,29 +925,12 @@ internal class VideoDecoder(
         holdInitialKeyFrameUntilNs = 0L
         stats.onRecovery()
         report("backlog: $reason; requesting keyframe")
-        // Discard any queued trailing P-frames so they cannot leak into the codec or inflate
-        // queue depth before the fresh IDR arrives.
-        queue.discardFrames()
+        // Keep the newest independent chain if it arrived during recovery.
+        queue.discardUntilKeyframe()
+        openingHold.clear()
         if (flushCodec) {
-            // KitKat i.MX6 OMX.Freescale.std.video_decoder.avc.v3.hw-based leaves stale DPB /
-            // crop/stride state across MediaCodec.flush() and renders corrupted macroblocks until
-            // recreated. Rebuild the codec cleanly on API <= 19; newer platforms can flush in place.
-            if (realSdkInt() <= Build.VERSION_CODES.KITKAT) {
-                releaseDecoder()
-            } else {
-                val codec = decoder
-                if (codec != null) {
-                    try {
-                        codec.flush()
-                        scanout.reset()
-                        decoderResetAtNs = System.nanoTime()
-                        consecutiveInputWithoutOutput = 0
-                    } catch (error: Exception) {
-                        AppLog.w(TAG, "video codec flush failed during backlog recovery; rebuilding", error)
-                        releaseDecoder()
-                    }
-                }
-            }
+            // The i.MX6 decoder retains stale references across flush(). Recreate it with CSD.
+            releaseDecoder()
         }
         enterIdrHoldGate(askNow = true)
     }
@@ -1217,9 +1050,7 @@ internal class VideoDecoder(
         newerReady: Boolean,
     ): Boolean {
         val render = outputSurface != null
-        // Parked output goes to the offscreen consumer: it keeps the codec's state, but it is
-        // not shown, so it is neither paced nor counted.
-        val shown = render && outputSurface !== parking?.surface
+        val shown = render
         val now = dequeuedNs
         val slot = queuedSlotOf(presentationUs)
         val queued = if (slot >= 0) queuedAtNanos[slot] else 0L
@@ -1234,35 +1065,14 @@ internal class VideoDecoder(
             stats.onPacingDelay(delay.nanos)
             localNs + delay.nanos
         } else 0L
-        // API 19 has no timed releaseOutputBuffer. Newer devices wait here. On KitKat we never
-        // sleep while holding a checked-out VPU output buffer (otherwise the i.MX6 VPU can
-        // overwrite the buffer on screen or stall decode), so release immediately.
-        val isKitKatOrOlder = realSdkInt() <= Build.VERSION_CODES.KITKAT
-        if (!isKitKatOrOlder && !collapseScanoutBursts && paced && targetNs > 0L) {
-            while (running) {
-                val ahead = targetNs - System.nanoTime()
-                if (ahead <= 1_000_000L || ahead > MAX_PACING_AHEAD_NS) break
-                try {
-                    Thread.sleep((ahead / 1_000_000L).coerceAtMost(20L))
-                } catch (_: InterruptedException) {
-                    running = false
-                    codec.releaseOutputBuffer(index, false)
-                    return true
-                }
-            }
-        }
+        // Never sleep with a checked-out i.MX6 output buffer.
         if (paced && !heldOverGap && !pauseHeld && System.nanoTime() > targetNs + 5_000_000L) {
             stats.onLate()
         }
-        // Timestamp-based frame drop: decode every frame to preserve reference chains, and only
-        // skip displaying a frame when its decode-to-render age exceeds MAX_RENDER_LATENCY_NS
-        // (250 ms, above i.MX6 p90 decode time of ~171 ms) AND a newer frame is waiting.
+        // A still home screen may never send another frame. Keep the last picture even
+        // when decoding it took longer than the latency budget.
         val frameAgeNs = if (queued > 0 && !heldOverGap) now - queued else 0L
-        val staleDrop = (collapseScanoutBursts || isKitKatOrOlder) && shown &&
-            frameAgeNs > MAX_RENDER_LATENCY_NS && queue.pendingFrameCount() > 0
-        val catchUp = staleDrop || (paced && targetNs > 0L &&
-            System.nanoTime() > targetNs + CATCH_UP_LATENESS_NS &&
-            queue.pendingFrameCount() > 0)
+        val catchUp = paced && targetNs > 0L && System.nanoTime() > targetNs + CATCH_UP_LATENESS_NS
         // On KitKat i.MX6, NEVER sleep while holding a checked-out VPU output buffer (even a
         // 6 ms sliver wait holds the buffer from the VPU pool and stalls subsequent decodes).
         // Evaluate session ownership & health latency FIRST, then apply ScanoutGate ONLY for
@@ -1273,25 +1083,14 @@ internal class VideoDecoder(
         } else {
             sessionId + 1L
         }
-        val latencyExceeded = shown && frameAgeNs > MAX_RENDER_LATENCY_NS
-        val show = showOnScanout(
-            scanout,
-            System.nanoTime(),
-            toScreen = shown && activeSessionId == sessionId && !latencyExceeded,
-            catchUp = catchUp,
-            newerReady = newerReady,
-            collapseBursts = collapseScanoutBursts,
-        )
-        // Only count actual render latency drops (not benign 55 Hz ScanoutGate burst-gating)
-        // toward renderSkipped so continuous scanout pacing does not trigger false codec flushes.
-        val skippedByLatency = shown && (catchUp || latencyExceeded)
         val decision = health.evaluateOutput(
             activeSessionId = activeSessionId,
             presentationUs = presentationUs,
             renderWallNs = now,
             renderLatencyNs = frameAgeNs,
             maxRenderLatencyNs = MAX_RENDER_LATENCY_NS,
-            behindSchedule = skippedByLatency,
+            behindSchedule = catchUp,
+            hasReplacement = shown && (newerReady || queue.pendingFrameCount() > 0),
         )
         emitHealth(decision.healthEvent)
         if (decision.action == VideoDecoderHealthStateMachine.OutputAction.DISCARD_AND_DESTROY) {
@@ -1303,7 +1102,10 @@ internal class VideoDecoder(
         val shouldRender = when {
             !shown -> render
             decision.action == VideoDecoderHealthStateMachine.OutputAction.SKIP_RENDER -> false
-            else -> show
+            else -> showOnScanout(
+                scanout, System.nanoTime(), toScreen = true, catchUp = false,
+                newerReady = newerReady, collapseBursts = collapseScanoutBursts,
+            )
         }
         // When sustained consecutive anomalies accumulate (e.g. prolonged render skipping under
         // VPU load), proactively ask iOS for a keyframe (rate-limited by keyFrameCooldownNs) so
@@ -1368,6 +1170,23 @@ internal class VideoDecoder(
         if (stride > 0 && visibleW > 0 && stride < visibleW) {
             report("output format warning: stride=$stride < visibleW=$visibleW (coded=${codedW}x${codedH} slice=$sliceH)")
         }
+        // The codec is always configured at the constructed size, so a stream whose visible size
+        // differs (phone picked another resolution, VPU crop quirk) mismatches again after every
+        // rebuild: rebuild -> IDR -> same output format -> rebuild, forever (black screen). Rebuild
+        // at most MAX_SIZE_MISMATCH_REBUILDS times for a given output size, then adopt it: the
+        // decoder is producing valid frames and the Surface scales them.
+        val outputKey = if (visibleW > 0 && visibleH > 0) packSize(visibleW, visibleH) else 0L
+        if (outputKey != 0L) {
+            if (outputKey == adoptedOutputSize) return
+            if (outputKey == mismatchRebuildSize && mismatchRebuilds >= MAX_SIZE_MISMATCH_REBUILDS) {
+                adoptedOutputSize = outputKey
+                val line = "output format size ${visibleW}x${visibleH} persists after " +
+                    "$mismatchRebuilds rebuild(s) at ${width}x${height}; adopting decoder output size"
+                AppLog.w(TAG, line)
+                runCatching { report(line) }
+                return
+            }
+        }
         val mismatchPlan = health.checkSizeMismatch(
             actualWidth = visibleW,
             actualHeight = visibleH,
@@ -1377,10 +1196,25 @@ internal class VideoDecoder(
         if (mismatchPlan != null) {
             emitHealth(mismatchPlan.healthEvent)
             if (visibleW > 0 && visibleH > 0 && lastConfig != null && outputSurface != null) {
+                if (outputKey != mismatchRebuildSize) {
+                    mismatchRebuildSize = outputKey
+                    mismatchRebuilds = 0
+                }
+                mismatchRebuilds++
                 recover("output format size mismatch ${visibleW}x${visibleH} != ${width}x${height}")
             }
+        } else if (outputKey != 0L) {
+            mismatchRebuildSize = 0L
+            mismatchRebuilds = 0
+            adoptedOutputSize = 0L
         }
     }
+
+    private var mismatchRebuildSize = 0L
+    private var mismatchRebuilds = 0
+    private var adoptedOutputSize = 0L
+
+    private fun packSize(w: Int, h: Int): Long = (w.toLong() shl 32) or (h.toLong() and 0xffffffffL)
 
     private fun reportFailure(context: String, error: Throwable) {
         // A bad decoder can fail again on every frame; exported detail stays bounded per worker.
@@ -1413,7 +1247,6 @@ internal class VideoDecoder(
         codecEmittedOutput = false
         consecutiveInputWithoutOutput = 0
         lastStallCheckNs = 0L
-        renderSkippedAtLastSelfHeal = health.renderSkippedFrames
     }
 
     private companion object {
@@ -1424,7 +1257,6 @@ internal class VideoDecoder(
         const val MAX_INPUT_SIZE = 3 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
         // A paced frame more than this ahead is treated as a bad mapping and shown at once.
-        const val MAX_PACING_AHEAD_NS = 1_000_000_000L
         // Longer input gaps are a still screen, not decoding work.
         const val STILL_GAP_NS = 500_000_000L
         // Consecutive frames this far apart in iPhone time are a pause in its frames: about four frame
@@ -1437,17 +1269,8 @@ internal class VideoDecoder(
         const val DECODER_RESET_WARMUP_NS = 2_500_000_000L
         const val STALL_CHECK_INTERVAL_NS = 1_500_000_000L
         const val HEALTH_SUMMARY_INTERVAL_NS = 5_000_000_000L
-        // Self-heal threshold when renderSkipped grows continuously within one session.
-        //
-        // Field history: the value was 30, then tightened to 12 on the belief that skipped renders
-        // were leaving stale macroblocks. They are not - a skipped render still fed the VPU, so the
-        // reference chain is intact - and 12 turned a benign pacing counter into a codec-rebuild
-        // storm: session=3 rebuilt five times in 40 s, and the worst session reached
-        // renderSkipped=2757 resets=206. Each rebuild costs a 0.5-1.1 s corrupted window.
-        // Raise it well above the ~3.4 skips/s seen on this head unit so self-heal is a genuine
-        // last resort, keep the long cooldown, and only ask for an IDR (never rebuild).
-        const val RENDER_SKIPPED_SELF_HEAL_THRESHOLD = 90
-        const val RENDER_SKIPPED_SELF_HEAL_COOLDOWN_NS = 15_000_000_000L
+        // Rebuilds allowed for one persisting output-format size before it is adopted as-is.
+        const val MAX_SIZE_MISMATCH_REBUILDS = 1
         // Feature flags for high-risk KitKat VPU policy tuning (easy rollback without API changes).
         const val FLUSH_ON_SOFT_STALL = false
         const val REBUILD_ON_SURFACE_SIZE_CHANGE = false

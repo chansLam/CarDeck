@@ -7,6 +7,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScreenCodecTest {
+    @Test fun legacyListenersNeverReceiveUnusedPoolBytes() {
+        val expected = byteArrayOf(1, 2, 3)
+        val listener = object : ScreenStream.Listener {
+            override fun onFrame(naluBytes: ByteArray) = assertArrayEquals(expected, naluBytes)
+        }
+        val sink = object : MediaSink {
+            override fun onVideoFrame(type: Int, naluBytes: ByteArray) = assertArrayEquals(expected, naluBytes)
+        }
+        listener.onFrame(expected + byteArrayOf(42), 1, 2, expected.size)
+        sink.onVideoFrame(110, expected + byteArrayOf(42), 1, 2, expected.size)
+    }
+
+    @Test fun oversizedNalCannotWrapTheOffset() {
+        val frame = byteArrayOf(0x7f, -1, -1, -1, 1, 2)
+        assertArrayEquals(frame.copyOf(), ScreenCodec.lengthPrefixedToAnnexB(frame))
+    }
+
     @Test
     fun validLengthPrefixesBecomeAnnexBInPlace() {
         val first = byteArrayOf(0x40, 0x01)

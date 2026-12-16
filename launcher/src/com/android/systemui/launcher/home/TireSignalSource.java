@@ -185,6 +185,7 @@ final class TireSignalSource {
     private volatile String mSourceReason = "not registered";
     private String mSource = "sim";
     private String mLastTpmsDiag;
+    private String mLastPublishedUiKey = "";
     private volatile String mLastIncallDiag;
     private volatile boolean mRunning;
     private volatile boolean mPaused;
@@ -1126,7 +1127,7 @@ final class TireSignalSource {
                 + " online=" + info.tpmsOnlineStatus + " reliable=" + info.signalReliable
                 + " warn=" + info.warningFL + "/" + info.warningFR + "/"
                 + info.warningRL + "/" + info.warningRR;
-        Diag.data(mContext, "TPMS.can", mCanReason);
+        Diag.data(mContext, "TPMS.can.tpms", mCanReason);
     }
 
     /** {@code MaintainInfo}: Bundle{"mParam"} — 24-bit odometer & remaining range (DTE) in km. */
@@ -1138,7 +1139,7 @@ final class TireSignalSource {
         }
         if (reason != null) {
             mCanReason = reason;
-            Diag.data(mContext, "TPMS.can", mCanReason);
+            Diag.data(mContext, "TPMS.can.maintain", mCanReason);
         }
     }
 
@@ -1521,6 +1522,21 @@ final class TireSignalSource {
             mLastTpmsDiag = msg;
             Diag.data(mContext, "TPMS", msg);
         }
+        StringBuilder uiKey = new StringBuilder()
+                .append(snapshot.real).append('|');
+        for (int i = 0; i < snapshot.pressure.length; i++) {
+            uiKey.append(Float.isNaN(snapshot.pressure[i]) ? "NaN" : snapshot.pressure[i]).append(',');
+        }
+        uiKey.append('|');
+        for (int i = 0; i < snapshot.state.length; i++) {
+            uiKey.append(snapshot.state[i]).append(',');
+        }
+        uiKey.append('|').append(snapshot.rangeKm).append('|').append(snapshot.odometerKm);
+        String nextUiKey = uiKey.toString();
+        if (nextUiKey.equals(mLastPublishedUiKey)) {
+            return;
+        }
+        mLastPublishedUiKey = nextUiKey;
         mMain.post(new Runnable() {
             @Override
             public void run() {

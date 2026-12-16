@@ -14,6 +14,7 @@ import android.os.Looper;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 
+import com.android.systemui.carplay.compat.BluetoothCompat;
 import com.android.systemui.perf.CarDeckBgPool;
 
 import java.util.ArrayList;
@@ -44,6 +45,7 @@ public final class CarStateHub {
     private boolean mReceiverRegistered;
     private int mOwners;
     private volatile boolean mRefreshInFlight;
+    private volatile boolean mRefreshPending;
     private volatile boolean mWifiEnabled;
     private volatile boolean mWifiConnected;
     private volatile boolean mBtAvailable;
@@ -120,23 +122,32 @@ public final class CarStateHub {
     /** Reads Wi-Fi/BT/Audio/Telephony Binder state off the main thread, then notifies listeners. */
     public void refreshAsync() {
         if (mRefreshInFlight) {
+            mRefreshPending = true;
             return;
         }
         mRefreshInFlight = true;
+        mRefreshPending = false;
         try {
             IO_EXECUTOR.execute(new Runnable() {
                 @Override
                 public void run() {
+                    boolean rerun;
                     try {
                         readState();
                     } finally {
+                        rerun = mRefreshPending;
+                        mRefreshPending = false;
                         mRefreshInFlight = false;
                     }
                     notifyListeners();
+                    if (rerun) {
+                        refreshAsync();
+                    }
                 }
             });
         } catch (Throwable t) {
             mRefreshInFlight = false;
+            mRefreshPending = false;
         }
     }
 
@@ -158,6 +169,8 @@ public final class CarStateHub {
 
     // ---- reads ----------------------------------------------------------------------------
 
+    // KitKat uses manifest BLUETOOTH and BLUETOOTH_ADMIN for these adapter calls.
+    @android.annotation.SuppressLint("MissingPermission")
     private void readState() {
         try {
             WifiManager wifi = (WifiManager) mAppContext.getSystemService(Context.WIFI_SERVICE);
@@ -169,12 +182,12 @@ public final class CarStateHub {
             mWifiConnected = false;
         }
         try {
-            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            BluetoothAdapter adapter = BluetoothCompat.INSTANCE.getAdapter(mAppContext);
             mBtAvailable = adapter != null;
             mBtEnabled = adapter != null && adapter.isEnabled();
             // Factory BtPhoneManager: hfp state 2 == connected; HEADSET profile is the HFP AG side.
             mBtConnected = mBtEnabled && adapter.getProfileConnectionState(BluetoothProfile.HEADSET)
-                    == BluetoothProfile.STATE_CONNECTED;
+                    == BluetoothAdapter.STATE_CONNECTED;
         } catch (Throwable t) {
             mBtAvailable = false;
             mBtEnabled = false;
@@ -246,9 +259,10 @@ public final class CarStateHub {
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     public void setBluetoothEnabled(boolean enabled) {
         try {
-            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            BluetoothAdapter adapter = BluetoothCompat.INSTANCE.getAdapter(mAppContext);
             if (adapter == null) {
                 return;
             }

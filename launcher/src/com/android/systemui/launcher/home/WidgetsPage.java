@@ -129,8 +129,42 @@ public final class WidgetsPage extends ViewGroup {
     private String mMediaAppLabel = "";
     private android.graphics.drawable.Drawable mMediaAppDrawable;
     private String mMediaAppLoadedPkg = "";
+    /** Dynamically resolved third-party player identity when in "跟随系统" mode. */
+    private String mDynamicMediaPkg = "";
+    private String mDynamicMediaLabel = "";
+    private android.graphics.drawable.Drawable mDynamicMediaDrawable;
+    /** Currently active third-party state shown on the card (empty pkg when OEM channel is shown). */
+    private String mActiveThirdPartyPkg = "";
+    private boolean mActiveThirdPartyShowing;
+    private com.android.systemui.media.MediaNoticeHub.State mActiveThirdPartyState;
+    /** Tracks whichever channel last actively played so Pause → Resume stays on that player. */
+    static final int LAST_ACTIVE_NONE = 0;
+    static final int LAST_ACTIVE_OEM = 1;
+    static final int LAST_ACTIVE_THIRD_PARTY = 2;
+    private int mLastActiveMediaKind = LAST_ACTIVE_NONE;
+    private String mLastActiveThirdPartyPkg = "";
+    private boolean mMediaShownPlaying;
+    private boolean mHasOptimisticPlay;
+    private boolean mOptimisticPlaying;
+    private long mOptimisticUntilMs;
+    private static final long OPTIMISTIC_PLAY_HOLD_MS = 2200L;
+    static final String OEM_MUSIC_PKG = "com.wt.music";
+    private Runnable mApplyNoticeRunnable;
     private Runnable mNoticeRunnable;
+    private final Runnable mReconcileMediaPlay = new Runnable() {
+        @Override
+        public void run() {
+            if (mAttached && !mQuietWhileSwiping) {
+                applyMedia(mMediaSnapshot);
+            }
+        }
+    };
     private android.content.BroadcastReceiver mMediaAppReceiver;
+    private android.content.BroadcastReceiver mMediaControlReceiver;
+    private android.media.AudioManager mAudioManager;
+    private int mShownAppIconRes = Integer.MIN_VALUE;
+    private android.graphics.drawable.Drawable mShownAppIconDrawable;
+    private String mLastSyncedMediaSig = "";
     private Bitmap mShownArt;
     private int mShownFallbackIcon = Integer.MIN_VALUE;
     private String mAcSubShown;
@@ -143,12 +177,13 @@ public final class WidgetsPage extends ViewGroup {
      * background thread/Binder/network contention. NavSource runs on its own background thread
      * and only needs Frame 1 to finish before binding/attaching the nav card.
      */
-    private static final long LOCAL_SOURCES_DELAY_MS = 1500L;
-    private static final long WEATHER_SOURCE_DELAY_MS = 3000L;
+    private static final long LOCAL_SOURCES_DELAY_MS = 350L;
+    private static final long WEATHER_SOURCE_DELAY_MS = 1200L;
     private static final long NAV_SOURCE_DELAY_MS = 150L;
 
     private final boolean mPreviewMode;
     private boolean mAttached;
+    private boolean mDesktopFramePainted;
     private boolean mPaused;
     private boolean mLocalSourcesStarted;
     private boolean mWeatherSourceStarted;
@@ -177,6 +212,8 @@ public final class WidgetsPage extends ViewGroup {
             }
         }
     };
+    private long mDescribedSecond = -1;
+    private long mDescribedDuration = -1;
     private final Runnable mMediaTicker = new Runnable() {
         @Override
         public void run() {
@@ -187,6 +224,14 @@ public final class WidgetsPage extends ViewGroup {
     /** True while a page swipe is in flight: card tickers stand down so their redraw cannot
      * land on the first scroll frame (the i.MX6 "first swipe after idle stalls" report). */
     private boolean mQuietWhileSwiping;
+    private boolean mPageActive = true;
+
+    // Keep media arbitration running for other processes. Only the visible card needs a clock.
+    void setPageActive(boolean active) {
+        if (mPageActive == active) return;
+        mPageActive = active;
+        tickMedia();
+    }
 
     void setQuietWhileSwiping(boolean quiet) {
         if (mQuietWhileSwiping == quiet) {
@@ -271,6 +316,10 @@ public final class WidgetsPage extends ViewGroup {
         if (mAcFanBars != null) mAcFanBars.setLevel(3);
         if (mMediaTitle != null) mMediaTitle.setText("车载音乐");
         if (mMediaArtist != null) mMediaArtist.setText("蓝牙音频已就绪");
+    }
+
+    boolean isUsingPalette(CarDeckTheme.Palette palette) {
+        return mPalette == palette;
     }
 
     /** Re-tints all 6 widget cards live when theme or day/night changes. */
@@ -660,17 +709,19 @@ public final class WidgetsPage extends ViewGroup {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         mAttached = true;
-        if (!mDeferredGlassCards.isEmpty()) {
-            post(new Runnable() {
-                @Override
-                public void run() {
-                    applyDeferredGlass();
-                }
-            });
-        }
-        if (mPreviewMode) {
-            return;
-        }
+        if (mPreviewMode || (mStartupTiming != null && !mDesktopFramePainted)) return;
+        scheduleSources();
+    }
+
+    /** Called after the first complete card frame was submitted, not merely attached. */
+    void onDesktopFramePainted() {
+        if (mDesktopFramePainted || mStartupTiming == null || mPreviewMode) return;
+        mDesktopFramePainted = true;
+        applyDeferredGlass();
+        if (mAttached) scheduleSources();
+    }
+
+    private void scheduleSources() {
         // Stage widget source initialization after Frame 1 so the launcher and SystemUI rail paint
         // immediately without competing with 5 HandlerThreads, Conscrypt HTTPS, or Amap cold-start.
         removeCallbacks(mStartLocalSources);
@@ -732,12 +783,29 @@ public final class WidgetsPage extends ViewGroup {
      */
     private void startNoticeChannel() {
         com.android.systemui.media.MediaNoticeHub.ensureEnabled(getContext());
+        com.android.systemui.media.KitKatRemoteMediaBridge.ensureStarted(getContext());
+        if (mApplyNoticeRunnable == null) {
+            mApplyNoticeRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    if (mAttached && !mQuietWhileSwiping) {
+                        applyMedia(mMediaSnapshot);
+                    }
+                }
+            };
+        }
         if (mNoticeRunnable == null) {
             mNoticeRunnable = new Runnable() {
                 @Override
                 public void run() {
-                    if (!mQuietWhileSwiping) {
-                        applyMedia(mMediaSnapshot);
+                    // API 19 NotificationListenerService invokes callbacks on a Binder thread.
+                    // Always hop onto the UI thread before touching views so Android does not
+                    // throw CalledFromWrongThreadException.
+                    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                        mApplyNoticeRunnable.run();
+                    } else {
+                        removeCallbacks(mApplyNoticeRunnable);
+                        post(mApplyNoticeRunnable);
                     }
                 }
             };
@@ -757,16 +825,62 @@ public final class WidgetsPage extends ViewGroup {
                     }
                     if (oldPkg.length() > 0 && !oldPkg.equals(newPkg)) {
                         pausePreviousMediaApp(oldPkg);
+                    } else if (mActiveThirdPartyShowing && mActiveThirdPartyPkg.length() > 0
+                            && !mActiveThirdPartyPkg.equals(newPkg)) {
+                        pausePreviousMediaApp(mActiveThirdPartyPkg);
                     }
+                    if (!OEM_MUSIC_PKG.equals(newPkg) && mMediaSource != null) {
+                        mMediaSource.pauseIfPlaying();
+                    }
+                    mLastActiveMediaKind = LAST_ACTIVE_NONE;
+                    mLastActiveThirdPartyPkg = "";
+                    mHasOptimisticPlay = false;
                     mMediaAppLoadedPkg = null;
                     applyMedia(mMediaSnapshot);
                 }
             };
             try {
-                getContext().registerReceiver(mMediaAppReceiver, new android.content.IntentFilter(
-                        com.android.systemui.CarDeckActions.ACTION_MEDIA_APP_CHANGED));
+                com.android.systemui.CarDeckActions.registerInternalMediaReceiver(
+                        getContext(), mMediaAppReceiver, com.android.systemui.CarDeckActions.ACTION_MEDIA_APP_CHANGED);
             } catch (Throwable t) {
                 mMediaAppReceiver = null;
+            }
+        }
+        if (mMediaControlReceiver == null) {
+            mMediaControlReceiver = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context context, android.content.Intent intent) {
+                    if (intent == null) {
+                        return;
+                    }
+                    if (com.android.systemui.CarDeckActions.ACTION_MEDIA_STATE_REQUEST
+                            .equals(intent.getAction())) {
+                        // The shade may have missed the last broadcast while detached.
+                        mLastSyncedMediaSig = "";
+                        applyMedia(mMediaSnapshot);
+                        return;
+                    }
+                    int keyCode = intent.getIntExtra(
+                            com.android.systemui.CarDeckActions.EXTRA_MEDIA_KEYCODE, 0);
+                    if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                        handleMediaPlayPauseClick();
+                        setResultCode(android.app.Activity.RESULT_OK);
+                    } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT) {
+                        handleMediaSkipClick(true);
+                        setResultCode(android.app.Activity.RESULT_OK);
+                    } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                        handleMediaSkipClick(false);
+                        setResultCode(android.app.Activity.RESULT_OK);
+                    }
+                }
+            };
+            try {
+                com.android.systemui.CarDeckActions.registerInternalMediaReceiver(
+                        getContext(), mMediaControlReceiver,
+                        com.android.systemui.CarDeckActions.ACTION_MEDIA_CONTROL,
+                        com.android.systemui.CarDeckActions.ACTION_MEDIA_STATE_REQUEST);
+            } catch (Throwable t) {
+                mMediaControlReceiver = null;
             }
         }
         mMediaAppLoadedPkg = null;
@@ -778,6 +892,10 @@ public final class WidgetsPage extends ViewGroup {
         String pkg = com.android.systemui.ui.CarDeckSettings.getMediaApp(getContext());
         if (mMediaAppLoadedPkg != null && mMediaAppLoadedPkg.equals(pkg)) {
             return;
+        }
+        if (mMediaAppLoadedPkg != null) {
+            mLastActiveMediaKind = LAST_ACTIVE_NONE;
+            mLastActiveThirdPartyPkg = "";
         }
         mMediaAppLoadedPkg = pkg;
         mMediaAppPkg = pkg;
@@ -795,30 +913,54 @@ public final class WidgetsPage extends ViewGroup {
         }
     }
 
-    /** True when the picked app is the one currently playing, per its own notification. */
-    private boolean noticeActive() {
-        if (mMediaAppPkg.length() == 0) {
-            return false;
+    /** Resolves and caches label/icon for a third-party package discovered in "跟随系统" mode. */
+    private void ensureDynamicMediaIdentity(String pkg) {
+        if (pkg == null || pkg.length() == 0) {
+            mDynamicMediaPkg = "";
+            mDynamicMediaLabel = "";
+            mDynamicMediaDrawable = null;
+            return;
         }
-        com.android.systemui.media.MediaNoticeHub.State st =
-                com.android.systemui.media.MediaNoticeHub.stateFor(mMediaAppPkg);
-        return st != null && st.hasTrack();
+        if (pkg.equals(mDynamicMediaPkg)) {
+            return;
+        }
+        mDynamicMediaPkg = pkg;
+        mDynamicMediaLabel = "";
+        mDynamicMediaDrawable = null;
+        com.android.systemui.media.MusicApps.App app =
+                com.android.systemui.media.MusicApps.byPackage(getContext(), pkg);
+        if (app != null) {
+            mDynamicMediaLabel = app.label;
+            mDynamicMediaDrawable = app.icon;
+        } else {
+            mDynamicMediaLabel = pkg;
+        }
     }
 
     /**
-     * 选中第三方播放器时的播放/暂停。所选应用没在播（多半是上一个应用还占着媒体键）时，先全局
-     * 暂停把上一家停掉，再把「播放」显式投给所选应用，避免点了播放又去放上一家的歌。
+     * 第三方播放器播放/暂停控制。准备切过去起播时先停掉原厂或旧播放器，避免两首一起唱；
+     * 统一发 {@code KEYCODE_MEDIA_PLAY_PAUSE} 兼容只处理播放/暂停合并键的车机播放器。
      */
-    private void sendSelectedMediaPlayPause() {
+    private void sendThirdPartyPlayPause(String pkg, boolean targetPlaying) {
         android.content.Context ctx = getContext();
-        if (noticeActive()) {
-            com.android.systemui.media.MediaKeySender.sendTo(ctx, mMediaAppPkg,
-                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
-            return;
+        if (targetPlaying) {
+            if (mMediaSource != null) {
+                mMediaSource.pauseIfPlaying();
+            }
+            com.android.systemui.media.MediaNoticeHub.State st = pkg.length() > 0
+                    ? com.android.systemui.media.MediaNoticeHub.stateFor(pkg) : null;
+            boolean alreadyActive = (st != null && st.hasTrack())
+                    || com.android.systemui.media.KitKatRemoteMediaBridge.isActiveClient(pkg);
+            if (!alreadyActive) {
+                com.android.systemui.media.MediaKeySender.pauseAll(ctx);
+            }
         }
-        com.android.systemui.media.MediaKeySender.pauseAll(ctx);
-        com.android.systemui.media.MediaKeySender.sendTo(ctx, mMediaAppPkg,
-                android.view.KeyEvent.KEYCODE_MEDIA_PLAY);
+        if (pkg.length() > 0) {
+            com.android.systemui.media.MediaKeySender.sendTo(ctx, pkg,
+                    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+        } else {
+            com.android.systemui.media.MediaKeySender.playPause(ctx);
+        }
     }
 
     /** 换音乐应用时把上一家停掉：它不退出就会和新的同时唱，媒体键也还握在它手里。 */
@@ -826,25 +968,28 @@ public final class WidgetsPage extends ViewGroup {
         if (oldPkg == null || oldPkg.length() == 0) {
             return;
         }
+        if (OEM_MUSIC_PKG.equals(oldPkg) && mMediaSource != null) {
+            mMediaSource.pauseIfPlaying();
+        }
         android.content.Context ctx = getContext();
         com.android.systemui.media.MediaKeySender.sendTo(ctx, oldPkg,
                 android.view.KeyEvent.KEYCODE_MEDIA_PAUSE);
         com.android.systemui.media.MediaKeySender.pauseAll(ctx);
     }
 
-    private void launchSelectedMediaApp() {
-        if (mMediaAppPkg.length() == 0) {
+    private void launchMediaPackage(String pkg) {
+        if (pkg == null || pkg.length() == 0) {
             return;
         }
         try {
             android.content.Intent launch = getContext().getPackageManager()
-                    .getLaunchIntentForPackage(mMediaAppPkg);
+                    .getLaunchIntentForPackage(pkg);
             if (launch != null) {
                 launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                 getContext().startActivity(launch);
             }
         } catch (Throwable t) {
-            android.util.Log.w("CarDeck.Widgets", "launch media app failed " + mMediaAppPkg, t);
+            android.util.Log.w("CarDeck.Widgets", "launch media app failed " + pkg, t);
         }
     }
 
@@ -916,7 +1061,7 @@ public final class WidgetsPage extends ViewGroup {
         if (mNavAppWidgetHost != null && mNavAppWidgetHost.isAttached()) {
             mNavAppWidgetHost.onResume();
         }
-        tickMedia();
+        applyMedia(mMediaSnapshot);
     }
 
     @Override
@@ -951,8 +1096,13 @@ public final class WidgetsPage extends ViewGroup {
             mMediaSource = null;
         }
         removeCallbacks(mMediaTicker);
+        removeCallbacks(mReconcileMediaPlay);
+        if (mApplyNoticeRunnable != null) {
+            removeCallbacks(mApplyNoticeRunnable);
+        }
         if (mNoticeRunnable != null) {
             com.android.systemui.media.MediaNoticeHub.removeListener(mNoticeRunnable);
+            mNoticeRunnable = null;
         }
         if (mMediaAppReceiver != null) {
             try {
@@ -960,6 +1110,13 @@ public final class WidgetsPage extends ViewGroup {
             } catch (Throwable ignored) {
             }
             mMediaAppReceiver = null;
+        }
+        if (mMediaControlReceiver != null) {
+            try {
+                getContext().unregisterReceiver(mMediaControlReceiver);
+            } catch (Throwable ignored) {
+            }
+            mMediaControlReceiver = null;
         }
         super.onDetachedFromWindow();
     }
@@ -1173,6 +1330,39 @@ public final class WidgetsPage extends ViewGroup {
 
     // ------------------------------------------------------------------ 空调
 
+    private static final class AcTemperatureView extends TextView {
+        private final Paint measurePaint = new Paint();
+
+        AcTemperatureView(Context context) {
+            super(context);
+            setGravity(Gravity.CENTER);
+            setIncludeFontPadding(false);
+            setMaxLines(1);
+            setText("--");
+        }
+
+        @Override
+        protected void onTextChanged(CharSequence text, int start, int before, int count) {
+            super.onTextChanged(text, start, before, count);
+            requestLayout();
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            String value = getText().toString();
+            measurePaint.set(getPaint());
+            measurePaint.setTextSize(60f);
+            // 在左边为右侧的度数符号留出等宽空间，让数字始终居中。
+            float degree = value.endsWith("°") ? measurePaint.measureText("°") : 0f;
+            float required = measurePaint.measureText(value) + degree;
+            int width = MeasureSpec.getSize(widthSpec);
+            float scale = width > 2 && required > width - 2 ? (width - 2) / required : 1f;
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, 60f * scale);
+            setPadding((int) (degree * scale), 0, 0, 0);
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
     /**
      * 无标题空调卡（317 × 252）：主体 = 圆形「−」+ 主驾大号温度 + 圆形「+」，下方一行「车内 xx° · 自动」；
      * 细分隔线下底栏左「风量 + 8 档圆点 + 数值」右「出风模式」。数据与原厂判断规则见 {@link AcSource}。
@@ -1195,9 +1385,9 @@ public final class WidgetsPage extends ViewGroup {
 
         mAcMinus = new GlyphView(context, GlyphView.MINUS, 0x33FFFFFF);
         hero.addView(mAcMinus, new LinearLayout.LayoutParams(dp(56), dp(56)));
-        mAcTemp = text(context, "--", 60, TEXT_PRIMARY);
-        mAcTemp.setGravity(Gravity.CENTER);
-        mAcTemp.setIncludeFontPadding(false);
+        hero.setBaselineAligned(false);
+        mAcTemp = new AcTemperatureView(context);
+        mAcTemp.setTag(TAG_TEXT_PRIMARY);
         hero.addView(mAcTemp, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
         mAcPlus = new GlyphView(context, GlyphView.PLUS, 0x33FFFFFF);
         hero.addView(mAcPlus, new LinearLayout.LayoutParams(dp(56), dp(56)));
@@ -1455,55 +1645,27 @@ public final class WidgetsPage extends ViewGroup {
         mMediaPrev.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaAppPkg.length() > 0) {
-                    com.android.systemui.media.MediaKeySender.sendTo(getContext(), mMediaAppPkg,
-                            android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
-                } else if (noticeActive()) {
-                    com.android.systemui.media.MediaKeySender.previous(getContext());
-                } else if (mMediaSource != null) {
-                    mMediaSource.skip(false);
-                }
+                handleMediaSkipClick(false);
             }
         });
         mMediaNext.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaAppPkg.length() > 0) {
-                    com.android.systemui.media.MediaKeySender.sendTo(getContext(), mMediaAppPkg,
-                            android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
-                } else if (noticeActive()) {
-                    com.android.systemui.media.MediaKeySender.next(getContext());
-                } else if (mMediaSource != null) {
-                    mMediaSource.skip(true);
-                }
+                handleMediaSkipClick(true);
             }
         });
         mMediaPlay.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mMediaAppPkg.length() > 0) {
-                    sendSelectedMediaPlayPause();
-                    // Optimistic flip: the player reposts its notification within a moment.
-                    boolean wasPlaying = mMediaPlay.getContentDescription() != null
-                            && mMediaPlay.getContentDescription().toString().startsWith("暂停");
-                    mMediaPlay.setKind(wasPlaying ? GlyphView.PLAY : GlyphView.PAUSE);
-                    mMediaPlay.setContentDescription(wasPlaying ? "播放" : "暂停");
-                } else if (noticeActive()) {
-                    com.android.systemui.media.MediaKeySender.playPause(getContext());
-                    boolean wasPlaying = mMediaPlay.getContentDescription() != null
-                            && mMediaPlay.getContentDescription().toString().startsWith("暂停");
-                    mMediaPlay.setKind(wasPlaying ? GlyphView.PLAY : GlyphView.PAUSE);
-                    mMediaPlay.setContentDescription(wasPlaying ? "播放" : "暂停");
-                } else if (mMediaSource != null) {
-                    mMediaSource.playPause();
-                }
+                handleMediaPlayPauseClick();
             }
         });
         mMediaBar.setListener(new SeekView.Listener() {
             @Override
             public void onSeekMove(float fraction) {
-                MediaSource.Snapshot s = mMediaSnapshot;
+                MediaSource.Snapshot s = mActiveThirdPartyShowing ? null : mMediaSnapshot;
                 if (s != null && s.durationMs > 0) {
+                    mDescribedSecond = -1;
                     mMediaBar.setContentDescription(MediaSource.formatTime(
                             (long) (fraction * s.durationMs)) + "/" + MediaSource.formatTime(s.durationMs));
                 }
@@ -1511,7 +1673,7 @@ public final class WidgetsPage extends ViewGroup {
 
             @Override
             public void onSeekEnd(float fraction) {
-                MediaSource.Snapshot s = mMediaSnapshot;
+                MediaSource.Snapshot s = mActiveThirdPartyShowing ? null : mMediaSnapshot;
                 if (Float.isNaN(fraction) || s == null || s.durationMs <= 0) {
                     tickMedia();
                     return;
@@ -1529,13 +1691,13 @@ public final class WidgetsPage extends ViewGroup {
         OnClickListener openMediaApp = new OnClickListener() {
             @Override
             public void onClick(View v) {
-                boolean radio = mMediaSnapshot != null
-                        && mMediaSnapshot.origin == MediaSource.ORIGIN_RADIO;
-                if (mMediaAppPkg.length() > 0 && (noticeActive() || !radio)) {
-                    // The card wears the picked app's identity, so the tap belongs to that app.
-                    launchSelectedMediaApp();
+                if (mActiveThirdPartyShowing && mActiveThirdPartyPkg.length() > 0) {
+                    // The card wears the active third-party app's identity, so the tap opens it.
+                    launchMediaPackage(mActiveThirdPartyPkg);
                     return;
                 }
+                boolean radio = !mActiveThirdPartyShowing && mMediaSnapshot != null
+                        && mMediaSnapshot.origin == MediaSource.ORIGIN_RADIO;
                 CarAppLauncher.launch(getContext(),
                         radio ? CarApps.TILE_RADIO : CarApps.TILE_MUSIC);
             }
@@ -1549,48 +1711,382 @@ public final class WidgetsPage extends ViewGroup {
         return card;
     }
 
+    /** Pure resolved media card model, extracted so arbitration and UI state are unit-testable. */
+    static final class ResolvedMedia {
+        boolean thirdParty;
+        String thirdPartyPkg = "";
+        com.android.systemui.media.MediaNoticeHub.State thirdPartyState;
+        boolean isRadio;
+        boolean isBluetooth;
+        boolean hasTrack;
+        String title = "";
+        String artist = "";
+        Bitmap art;
+        boolean playing;
+        long durationMs;
+    }
+
+    private static boolean sameTitle(com.android.systemui.media.MediaNoticeHub.State notice,
+            MediaSource.Snapshot oem) {
+        return notice != null && oem != null
+                && notice.title != null && notice.title.length() > 0
+                && notice.title.equals(oem.title);
+    }
+
+    /**
+     * Arbitrates between actively playing media, the session's last actively playing player,
+     * and the user's configured default media app ({@code pickedPkg}).
+     *
+     * <p>Rules:
+     * <ol>
+     *   <li><b>Active playback always wins</b>: whichever player is actually playing right now
+     *       (QQ音乐, 酷我, 酷狗, Bluetooth, Radio, ...) takes over BOTH display and controls,
+     *       even if another app is configured as the default.</li>
+     *   <li><b>Pause keeps the active player</b>: pausing the currently playing app keeps the card
+     *       bound to it so Play resumes it and Prev/Next still control it.</li>
+     *   <li><b>Idle default</b>: when nothing has played yet (e.g. cold boot with stale paused OEM
+     *       QQ音乐), a configured third-party default (like 酷我) never leaks OEM QQ音乐 metadata or
+     *       album art.</li>
+     * </ol>
+     */
+    static ResolvedMedia resolveMedia(
+            String pickedPkg,
+            MediaSource.Snapshot oem,
+            com.android.systemui.media.MediaNoticeHub.State pickedNotice,
+            com.android.systemui.media.MediaNoticeHub.State playingThirdParty,
+            com.android.systemui.media.MediaNoticeHub.State latestThirdParty,
+            com.android.systemui.media.MediaNoticeHub.State anonymousRemote,
+            boolean audioMusicActive,
+            int lastActiveKind,
+            com.android.systemui.media.MediaNoticeHub.State lastActiveThirdPartyState) {
+        ResolvedMedia out = new ResolvedMedia();
+        String picked = pickedPkg == null ? "" : pickedPkg.trim();
+        boolean pickedIsThirdParty = picked.length() > 0 && !OEM_MUSIC_PKG.equals(picked);
+        boolean oemPlaying = oem != null && oem.playing;
+        boolean oemHasTrack = oem != null && oem.hasTrack();
+        boolean thirdPartyAudioActive = audioMusicActive && !oemPlaying;
+
+        // 1. Active playback always takes over both display and controls.
+        if (playingThirdParty != null && playingThirdParty.hasTrack()) {
+            boolean anonymousMatchesOem = playingThirdParty.pkg.length() == 0
+                    && sameTitle(playingThirdParty, oem);
+            if (!anonymousMatchesOem && (!oemPlaying || playingThirdParty.fromRemoteControl)) {
+                fillFromThirdParty(out, playingThirdParty.pkg, playingThirdParty,
+                        thirdPartyAudioActive);
+                return out;
+            }
+        }
+        if (oemPlaying) {
+            fillFromOem(out, oem);
+            return out;
+        }
+        if (pickedIsThirdParty && pickedNotice != null && pickedNotice.playing) {
+            fillFromThirdParty(out, picked, pickedNotice, thirdPartyAudioActive);
+            return out;
+        }
+
+        // 2. Nothing is actively playing: keep the player that was just playing so Pause → Resume
+        //    and Prev/Next keep controlling the same player instead of snapping away.
+        if (lastActiveKind == LAST_ACTIVE_OEM && oemHasTrack) {
+            fillFromOem(out, oem);
+            return out;
+        }
+        if (lastActiveKind == LAST_ACTIVE_THIRD_PARTY
+                && lastActiveThirdPartyState != null && lastActiveThirdPartyState.hasTrack()) {
+            fillFromThirdParty(out, lastActiveThirdPartyState.pkg, lastActiveThirdPartyState,
+                    thirdPartyAudioActive);
+            return out;
+        }
+        if (latestThirdParty != null && latestThirdParty.hasTrack()
+                && latestThirdParty.fromRemoteControl) {
+            boolean anonymousMatchesOem = latestThirdParty.pkg.length() == 0
+                    && sameTitle(latestThirdParty, oem);
+            if (!anonymousMatchesOem) {
+                fillFromThirdParty(out, latestThirdParty.pkg, latestThirdParty,
+                        thirdPartyAudioActive);
+                return out;
+            }
+        }
+
+        // 3. Idle default: show the user's configured default app (never leaking stale paused OEM
+        //    QQ音乐 when a third-party default like 酷我 is configured).
+        if (pickedIsThirdParty) {
+            com.android.systemui.media.MediaNoticeHub.State notice = pickedNotice;
+            if ((notice == null || !notice.hasTrack())
+                    && anonymousRemote != null && anonymousRemote.hasTrack()
+                    && !sameTitle(anonymousRemote, oem)) {
+                notice = anonymousRemote;
+            }
+            fillFromThirdParty(out, picked, notice, thirdPartyAudioActive);
+            return out;
+        }
+
+        // 4. "跟随系统" or explicitly picked com.wt.music.
+        if (picked.length() == 0 && latestThirdParty != null && latestThirdParty.hasTrack()
+                && (!oemHasTrack || thirdPartyAudioActive)) {
+            boolean anonymousMatchesOem = latestThirdParty.pkg.length() == 0
+                    && sameTitle(latestThirdParty, oem);
+            if (!anonymousMatchesOem) {
+                fillFromThirdParty(out, latestThirdParty.pkg, latestThirdParty,
+                        thirdPartyAudioActive);
+                return out;
+            }
+        }
+        if (oemHasTrack) {
+            fillFromOem(out, oem);
+            return out;
+        }
+        if (OEM_MUSIC_PKG.equals(picked) && pickedNotice != null && pickedNotice.hasTrack()) {
+            fillFromThirdParty(out, picked, pickedNotice, thirdPartyAudioActive);
+            return out;
+        }
+        fillFromOem(out, oem);
+        return out;
+    }
+
+    private static void fillFromThirdParty(ResolvedMedia out, String pkg,
+            com.android.systemui.media.MediaNoticeHub.State notice,
+            boolean thirdPartyAudioActive) {
+        out.thirdParty = true;
+        out.thirdPartyPkg = pkg == null ? "" : pkg;
+        out.thirdPartyState = notice;
+        if (notice != null && notice.hasTrack()) {
+            out.hasTrack = true;
+            out.title = notice.title;
+            out.artist = notice.artist == null ? "" : notice.artist;
+            out.art = notice.art;
+            out.durationMs = notice.durationMs;
+            out.playing = notice.playingAuthoritative
+                    ? notice.playing : (notice.playing || thirdPartyAudioActive);
+        } else {
+            out.hasTrack = false;
+            out.title = "";
+            out.artist = "";
+            out.art = null;
+            out.durationMs = 0L;
+            out.playing = (notice != null && notice.playing) || thirdPartyAudioActive;
+        }
+    }
+
+    private static void fillFromOem(ResolvedMedia out, MediaSource.Snapshot oem) {
+        out.thirdParty = false;
+        out.thirdPartyPkg = "";
+        out.thirdPartyState = null;
+        out.isRadio = oem != null && oem.origin == MediaSource.ORIGIN_RADIO;
+        out.isBluetooth = oem != null && oem.origin == MediaSource.ORIGIN_BT;
+        out.hasTrack = oem != null && oem.hasTrack();
+        out.title = out.hasTrack ? oem.title : "";
+        out.artist = out.hasTrack && oem.artist != null ? oem.artist : "";
+        out.art = oem != null ? oem.art : null;
+        out.playing = oem != null && oem.playing;
+        out.durationMs = oem != null ? oem.durationMs : 0L;
+    }
+
+    private void handleMediaSkipClick(boolean forward) {
+        if (mActiveThirdPartyShowing) {
+            int code = forward ? android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                    : android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+            if (mActiveThirdPartyPkg.length() > 0) {
+                com.android.systemui.media.MediaKeySender.sendTo(getContext(),
+                        mActiveThirdPartyPkg, code);
+            } else if (forward) {
+                com.android.systemui.media.MediaKeySender.next(getContext());
+            } else {
+                com.android.systemui.media.MediaKeySender.previous(getContext());
+            }
+        } else if (mMediaSource != null) {
+            mMediaSource.skip(forward);
+        }
+    }
+
+    private void handleMediaPlayPauseClick() {
+        boolean targetPlaying = !mMediaShownPlaying;
+        mHasOptimisticPlay = true;
+        mOptimisticPlaying = targetPlaying;
+        mOptimisticUntilMs = android.os.SystemClock.uptimeMillis()
+                + OPTIMISTIC_PLAY_HOLD_MS;
+        applyMediaPlayVisual(targetPlaying);
+        if (mActiveThirdPartyShowing) {
+            sendThirdPartyPlayPause(mActiveThirdPartyPkg, targetPlaying);
+        } else if (mMediaSource != null) {
+            mMediaSource.playPause();
+        }
+        removeCallbacks(mReconcileMediaPlay);
+        postDelayed(mReconcileMediaPlay, 600L);
+        postDelayed(mReconcileMediaPlay, OPTIMISTIC_PLAY_HOLD_MS + 100L);
+    }
+
+    private boolean isAudioMusicActive() {
+        try {
+            if (mAudioManager == null) {
+                mAudioManager = (android.media.AudioManager)
+                        getContext().getSystemService(Context.AUDIO_SERVICE);
+            }
+            return mAudioManager != null && mAudioManager.isMusicActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void setMediaAppIconResourceIfChanged(int resId) {
+        if (mShownAppIconDrawable != null || mShownAppIconRes != resId) {
+            mShownAppIconDrawable = null;
+            mShownAppIconRes = resId;
+            mMediaAppIcon.setImageResource(resId);
+        }
+    }
+
+    private void setMediaAppIconDrawableIfChanged(android.graphics.drawable.Drawable drawable) {
+        if (mShownAppIconDrawable != drawable) {
+            mShownAppIconDrawable = drawable;
+            mShownAppIconRes = Integer.MIN_VALUE;
+            mMediaAppIcon.setImageDrawable(drawable);
+        }
+    }
+
+    private void syncMediaStateCrossProcess(String title, String artist,
+            long positionMs, long durationMs, boolean playing) {
+        if (mPreviewMode) {
+            return;
+        }
+        long posSec = Math.max(0L, positionMs) / 1000L;
+        String sig = title + "|" + artist + "|" + playing + "|" + durationMs + "|" + posSec;
+        if (sig.equals(mLastSyncedMediaSig)) {
+            return;
+        }
+        try {
+            android.content.Context ctx = getContext();
+            android.content.Intent intent = new android.content.Intent(
+                    com.android.systemui.CarDeckActions.ACTION_MEDIA_STATE_SYNC);
+            intent.setPackage(ctx.getPackageName());
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_TITLE, title);
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_ARTIST, artist);
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_POS,
+                    Math.max(0L, positionMs));
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_DURATION,
+                    Math.max(0L, durationMs));
+            intent.putExtra(com.android.systemui.CarDeckActions.EXTRA_MEDIA_PLAYING, playing);
+            ctx.sendBroadcast(intent);
+            mLastSyncedMediaSig = sig;
+        } catch (Throwable ignored) {
+            // SystemUI module may not be present in desktop-only builds.
+        }
+    }
+
+    private void applyMediaPlayVisual(boolean playing) {
+        mMediaShownPlaying = playing;
+        mMediaPlay.setKind(playing ? GlyphView.PAUSE : GlyphView.PLAY);
+        mMediaPlay.setContentDescription(playing ? "暂停" : "播放");
+        updateMediaDescription();
+    }
+
     private void applyMedia(MediaSource.Snapshot s) {
         mMediaSnapshot = s;
         ensureMediaAppIdentity();
-        com.android.systemui.media.MediaNoticeHub.State notice = mMediaAppPkg.length() > 0
+        com.android.systemui.media.MediaNoticeHub.State pickedNotice = mMediaAppPkg.length() > 0
                 ? com.android.systemui.media.MediaNoticeHub.stateFor(mMediaAppPkg) : null;
-        boolean useNotice = notice != null && notice.hasTrack();
-        boolean track = useNotice || (s != null && s.hasTrack());
-        boolean isRadio = !useNotice && s != null && s.origin == MediaSource.ORIGIN_RADIO;
-        boolean bluetooth = !useNotice && s != null && s.origin == MediaSource.ORIGIN_BT;
-        boolean customApp = !isRadio && !bluetooth && mMediaAppPkg.length() > 0;
-        String appLabel = isRadio ? "收音机" : bluetooth ? "蓝牙音乐"
-                : customApp && mMediaAppLabel.length() > 0 ? mMediaAppLabel : "QQ音乐";
+        com.android.systemui.media.MediaNoticeHub.State playingThirdParty =
+                com.android.systemui.media.MediaNoticeHub.latestPlayingThirdParty(OEM_MUSIC_PKG);
+        com.android.systemui.media.MediaNoticeHub.State latestThirdParty =
+                com.android.systemui.media.MediaNoticeHub.latestThirdParty(OEM_MUSIC_PKG);
+        com.android.systemui.media.MediaNoticeHub.State anonymousRemote =
+                com.android.systemui.media.MediaNoticeHub.anonymousRemoteState();
+        com.android.systemui.media.MediaNoticeHub.State lastActiveThirdPartyState =
+                mLastActiveMediaKind == LAST_ACTIVE_THIRD_PARTY && mLastActiveThirdPartyPkg.length() > 0
+                        ? com.android.systemui.media.MediaNoticeHub.stateFor(mLastActiveThirdPartyPkg)
+                        : null;
+
+        boolean needAudioCheck = (mMediaAppPkg.length() > 0 && !OEM_MUSIC_PKG.equals(mMediaAppPkg))
+                || playingThirdParty != null || latestThirdParty != null
+                || lastActiveThirdPartyState != null;
+        boolean audioActive = needAudioCheck && isAudioMusicActive();
+
+        ResolvedMedia r = resolveMedia(mMediaAppPkg, s, pickedNotice, playingThirdParty,
+                latestThirdParty, anonymousRemote, audioActive,
+                mLastActiveMediaKind, lastActiveThirdPartyState);
+
+        if (r.playing) {
+            if (r.thirdParty) {
+                mLastActiveMediaKind = LAST_ACTIVE_THIRD_PARTY;
+                mLastActiveThirdPartyPkg = r.thirdPartyPkg;
+            } else {
+                mLastActiveMediaKind = LAST_ACTIVE_OEM;
+                mLastActiveThirdPartyPkg = "";
+            }
+        }
+
+        mActiveThirdPartyShowing = r.thirdParty;
+        mActiveThirdPartyPkg = r.thirdPartyPkg;
+        mActiveThirdPartyState = r.thirdPartyState;
+
+        String appLabel;
+        android.graphics.drawable.Drawable appDrawable = null;
+        if (r.isRadio) {
+            appLabel = "收音机";
+        } else if (r.isBluetooth) {
+            appLabel = "蓝牙音乐";
+        } else if (r.thirdParty) {
+            if (r.thirdPartyPkg.length() > 0 && r.thirdPartyPkg.equals(mMediaAppPkg)) {
+                appLabel = mMediaAppLabel.length() > 0 ? mMediaAppLabel : r.thirdPartyPkg;
+                appDrawable = mMediaAppDrawable;
+            } else if (r.thirdPartyPkg.length() > 0) {
+                ensureDynamicMediaIdentity(r.thirdPartyPkg);
+                appLabel = mDynamicMediaLabel.length() > 0 ? mDynamicMediaLabel : r.thirdPartyPkg;
+                appDrawable = mDynamicMediaDrawable;
+            } else {
+                appLabel = "音乐";
+            }
+        } else {
+            appLabel = "QQ音乐";
+        }
         setTextIfChanged(mMediaAppName, appLabel);
-        if (isRadio) {
-            mMediaAppIcon.setImageResource(CarApps.TILE_RADIO.icon);
-        } else if (bluetooth) {
-            mMediaAppIcon.setImageResource(CarApps.TILE_MUSIC.icon);
-        } else if (customApp && mMediaAppDrawable != null) {
-            mMediaAppIcon.setImageDrawable(mMediaAppDrawable);
+        if (r.isRadio) {
+            setMediaAppIconResourceIfChanged(CarApps.TILE_RADIO.icon);
+        } else if (r.isBluetooth) {
+            setMediaAppIconResourceIfChanged(CarApps.TILE_MUSIC.icon);
+        } else if (r.thirdParty) {
+            if (appDrawable != null) {
+                setMediaAppIconDrawableIfChanged(appDrawable);
+            } else {
+                setMediaAppIconResourceIfChanged(CarApps.TILE_MUSIC.icon);
+            }
         } else {
-            mMediaAppIcon.setImageResource(R.drawable.ic_oem_qqmusic);
+            setMediaAppIconResourceIfChanged(R.drawable.ic_oem_qqmusic);
         }
-        String title = useNotice ? notice.title : track ? s.title : null;
+
+        boolean playing = r.playing;
+        if (mHasOptimisticPlay) {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (r.playing == mOptimisticPlaying) {
+                mHasOptimisticPlay = false;
+            } else if (now < mOptimisticUntilMs) {
+                playing = mOptimisticPlaying;
+            } else {
+                mHasOptimisticPlay = false;
+            }
+        }
+
+        String title = r.hasTrack ? r.title : "暂无播放";
         String artist;
-        if (useNotice) {
-            artist = notice.artist.length() > 0 ? notice.artist
-                    : (notice.playing ? "正在播放" : "已暂停");
+        if (r.thirdParty) {
+            artist = r.artist.length() > 0 ? r.artist
+                    : (playing ? "正在播放" : (r.hasTrack ? "已暂停" : "未在播放"));
         } else {
-            artist = track && s.artist.length() > 0 ? s.artist : track ? "未知艺术家" : "未在播放";
+            artist = r.hasTrack && r.artist.length() > 0 ? r.artist
+                    : r.hasTrack ? "未知艺术家" : "未在播放";
         }
-        setTextIfChanged(mMediaTitle, title != null ? title : "暂无播放");
+        setTextIfChanged(mMediaTitle, title);
         setTextIfChanged(mMediaArtist, artist);
-        android.graphics.Bitmap art = useNotice ? notice.art : (s != null ? s.art : null);
-        if (art != null) {
-            if (mShownArt != art) {
+
+        if (r.art != null) {
+            if (mShownArt != r.art) {
                 mMediaCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                mMediaCover.setImageBitmap(art);
-                mShownArt = art;
+                mMediaCover.setImageBitmap(r.art);
+                mShownArt = r.art;
                 mShownFallbackIcon = Integer.MIN_VALUE;
             }
         } else {
-            int icon = isRadio ? CarApps.TILE_RADIO.icon : CarApps.TILE_MUSIC.icon;
+            int icon = r.isRadio ? CarApps.TILE_RADIO.icon : CarApps.TILE_MUSIC.icon;
             if (mShownArt != null || mShownFallbackIcon != icon) {
                 mMediaCover.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 mMediaCover.setImageResource(icon);
@@ -1598,38 +2094,110 @@ public final class WidgetsPage extends ViewGroup {
                 mShownFallbackIcon = icon;
             }
         }
-        boolean hasDuration = !useNotice && s != null && s.durationMs > 0;
-        mMediaBar.setEnabled(track && hasDuration);
-        mMediaPrev.setEnabled(track);
-        mMediaPrev.setAlpha(track ? 1f : 0.3f);
-        mMediaNext.setEnabled(track);
-        mMediaNext.setAlpha(track ? 1f : 0.3f);
-        boolean playing = useNotice ? notice.playing : s != null && s.playing;
-        mMediaPlay.setKind(playing ? GlyphView.PAUSE : GlyphView.PLAY);
-        mMediaPlay.setContentDescription(playing ? "暂停" : "播放");
+
+        boolean seekable = !r.thirdParty && r.hasTrack && r.durationMs > 0;
+        mMediaBar.setEnabled(seekable);
+        boolean canSkip = r.hasTrack || r.thirdParty;
+        mMediaPrev.setEnabled(canSkip);
+        mMediaPrev.setAlpha(canSkip ? 1f : 0.3f);
+        mMediaNext.setEnabled(canSkip);
+        mMediaNext.setAlpha(canSkip ? 1f : 0.3f);
+        applyMediaPlayVisual(playing);
+        long syncPos = currentMediaPosition(android.os.SystemClock.elapsedRealtime());
+        syncMediaStateCrossProcess(r.hasTrack ? r.title : "", r.hasTrack ? artist : "",
+                syncPos, r.durationMs, playing);
         tickMedia();
+    }
+
+    private long currentMediaPosition(long now) {
+        if (!mActiveThirdPartyShowing) {
+            return mMediaSnapshot == null ? 0L : mMediaSnapshot.positionAt(now);
+        }
+        com.android.systemui.media.MediaNoticeHub.State st = mActiveThirdPartyState;
+        return st == null ? 0L : com.android.systemui.media.MediaStateHub.playbackPosition(
+                st.positionMs, st.durationMs, mMediaShownPlaying, st.sampledAt, now);
     }
 
     /** 刷新进度条 + 当前时间；播放中且未在拖动时每 500 ms 重排一次。 */
     private void tickMedia() {
         removeCallbacks(mMediaTicker);
-        MediaSource.Snapshot s = noticeActive() ? null : mMediaSnapshot;
+        if (!mPageActive || mQuietWhileSwiping || mPaused) return;
         if (!mMediaBar.isDragging()) {
             long now = android.os.SystemClock.elapsedRealtime();
-            long pos = s == null ? 0 : s.positionAt(now);
-            long dur = s == null ? 0 : s.durationMs;
+            long pos = currentMediaPosition(now);
+            long dur = 0L;
+            if (mActiveThirdPartyShowing) {
+                com.android.systemui.media.MediaNoticeHub.State st = mActiveThirdPartyState;
+                if (st != null && st.durationMs > 0) {
+                    dur = st.durationMs;
+                }
+            } else if (mMediaSnapshot != null) {
+                dur = mMediaSnapshot.durationMs;
+            }
             mMediaBar.setFraction(dur > 0 ? (float) pos / dur : 0f);
-            mMediaBar.setContentDescription(MediaSource.formatTime(pos) + "/"
-                    + (dur > 0 ? MediaSource.formatTime(dur) : "--:--"));
+            if (mDescribedSecond != pos / 1000L || mDescribedDuration != dur) {
+                mDescribedSecond = pos / 1000L;
+                mDescribedDuration = dur;
+                mMediaBar.setContentDescription(MediaSource.formatTime(pos) + "/"
+                        + (dur > 0 ? MediaSource.formatTime(dur) : "--:--"));
+                updateMediaDescription();
+            }
         }
-        if (s != null && s.playing && getWindowToken() != null && !mQuietWhileSwiping && !mPaused) {
+        boolean hasProgressTick = mMediaShownPlaying
+                && ((!mActiveThirdPartyShowing && mMediaSnapshot != null)
+                        || (mActiveThirdPartyShowing && mActiveThirdPartyState != null
+                                && mActiveThirdPartyState.durationMs > 0));
+        if (hasProgressTick && getWindowToken() != null) {
             postDelayed(mMediaTicker, 500);
         }
+    }
+
+    private void updateMediaDescription() {
         if (mCards[MEDIA] != null) {
             mCards[MEDIA].setContentDescription(mMediaTitle.getText() + " " + mMediaArtist.getText()
                     + " " + mMediaBar.getContentDescription()
-                    + (s != null && s.playing ? " 播放中" : " 已暂停"));
+                    + (mMediaShownPlaying ? " 播放中" : " 已暂停"));
         }
+    }
+
+    /** Package-private test hooks for media card UI verification. */
+    void applyMediaForTest(MediaSource.Snapshot snapshot) {
+        applyMedia(snapshot);
+    }
+
+    String getMediaAppNameForTest() {
+        return mMediaAppName == null ? "" : mMediaAppName.getText().toString();
+    }
+
+    String getMediaTitleForTest() {
+        return mMediaTitle == null ? "" : mMediaTitle.getText().toString();
+    }
+
+    String getMediaArtistForTest() {
+        return mMediaArtist == null ? "" : mMediaArtist.getText().toString();
+    }
+
+    Bitmap getMediaCoverArtForTest() {
+        return mShownArt;
+    }
+
+    boolean isMediaShowingPlayingForTest() {
+        return mMediaShownPlaying
+                && mMediaPlay != null
+                && mMediaPlay.getContentDescription() != null
+                && "暂停".equals(mMediaPlay.getContentDescription().toString());
+    }
+
+    View getMediaPlayButtonForTest() {
+        return mMediaPlay;
+    }
+
+    boolean isActiveThirdPartyShowingForTest() {
+        return mActiveThirdPartyShowing;
+    }
+
+    String getActiveThirdPartyPkgForTest() {
+        return mActiveThirdPartyPkg;
     }
 
     /** Skips setText when the glyphs already match. API 19 relayouts on every setText. */

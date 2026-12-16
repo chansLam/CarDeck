@@ -50,6 +50,29 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class CarPlayConnectService : Service() {
     private val connectGeneration = AtomicInteger()
+    private val modeReleases = ModeReleases()
+
+    // Main-thread only. A later switch replaces the pending continuation, never the cleanup.
+    internal class ModeReleases {
+        private var pending = 0
+        private var continuation: (() -> Unit)? = null
+        val busy: Boolean get() = pending > 0
+
+        fun begin() { pending++ }
+
+        fun finish() {
+            check(pending > 0)
+            if (--pending == 0) {
+                val next = continuation
+                continuation = null
+                next?.invoke()
+            }
+        }
+
+        fun afterRelease(next: () -> Unit) {
+            if (busy) continuation = next else next()
+        }
+    }
 
     @Volatile private var started = false
     @Volatile private var succeeded = false
@@ -57,6 +80,12 @@ class CarPlayConnectService : Service() {
     @Volatile private var userInitiatedConnect = false
     @Volatile private var lastStage: String? = null
     private var controller: com.android.systemui.carplay.orchestration.CarPlayController? = null
+    /**
+     * The headless sink built with [controller]. Owned by this service until the host adopts the
+     * session; it holds decoder/audio worker threads and a hardware codec slot, so every path that
+     * closes [controller] without a host adoption must close it too.
+     */
+    @Volatile private var sink: com.android.systemui.carplay.media.AndroidMediaSink? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var controlReceiver: BroadcastReceiver? = null
     private var connectLog: SessionLogFile? = null
@@ -78,21 +107,22 @@ class CarPlayConnectService : Service() {
                     }
                     ACTION_FLUSH_LOGS -> {
                         if (intent.`package` == packageName) {
-                            ActiveSessionLog.flush()
-                            connectLog?.flush()
+                            connectLog?.finishAfterFlush(goAsync())
                         }
                     }
                 }
             }
         }
         runCatching {
-            registerReceiver(
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
                 controlReceiver,
                 IntentFilter().apply {
                     addAction(ConnectBroadcasts.ACTION_CONNECT_CANCEL)
                     addAction(ACTION_CANCEL)
                     addAction(ACTION_FLUSH_LOGS)
                 },
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }
         // The handshake (wired or wireless) happens before CarPlayHostActivity is created, so the
@@ -105,6 +135,8 @@ class CarPlayConnectService : Service() {
         }
     }
 
+    // Service types do not exist on KitKat.
+    @android.annotation.SuppressLint("ForegroundServiceType")
     private fun enterForegroundAndWakeLock() {
         if (!foregrounded) {
             foregrounded = true
@@ -239,7 +271,7 @@ class CarPlayConnectService : Service() {
         startIfIdle: Boolean,
     ) {
         val generation = connectGeneration.incrementAndGet()
-        val activeOrConnecting = CarPlayBackgroundSession.hasSession() || connecting || started
+        val activeOrConnecting = modeReleases.busy || CarPlayBackgroundSession.hasSession() || connecting || started
         val btConnected = if (newMode == CarPlayConnectionMode.AUTO) {
             CarPlayConnectionPolicy.isBluetoothPhoneConnected(this)
         } else {
@@ -254,13 +286,23 @@ class CarPlayConnectService : Service() {
         )
         AirPlayPersistence.saveWirelessEnabled(this, wantWireless)
         // Stop any in-flight connect on this service immediately so no half-connected state remains.
-        var inFlightClosing: CarPlayController? = null
         if (started || connecting) {
             val current = controller
             if (current != null && !hostAdopted()) {
                 CarPlayBackgroundSession.clear(current)
                 runCatching { current.close() }
-                inFlightClosing = current
+                val owned = takeSink()
+                modeReleases.begin()
+                awaitControllerClosedOffMainThread(current, "mode_switch:$reason") {
+                    try {
+                        releaseVideo(owned)
+                    } finally {
+                        Handler(Looper.getMainLooper()).post { modeReleases.finish() }
+                    }
+                }
+            } else {
+                // The host owns the sink now (or there was none); only forget our reference.
+                takeSink()
             }
             controller = null
             started = false
@@ -296,34 +338,24 @@ class CarPlayConnectService : Service() {
             }
         }
 
-        val waitInFlightThenProceed: () -> Unit = {
-            val closing = inFlightClosing
-            if (closing != null) {
-                awaitControllerClosedOffMainThread(
-                    controller = closing,
-                    reason = "mode_switch:$reason",
-                    onDone = {
-                        Handler(Looper.getMainLooper()).post {
-                            if (generation != connectGeneration.get()) return@post
-                            proceedWithRadioAndConnect()
-                        }
-                    },
-                )
-            } else {
-                proceedWithRadioAndConnect()
-            }
-        }
-
         if (CarPlayBackgroundSession.hasSession()) {
+            modeReleases.begin()
             CarPlayBackgroundSession.stop {
-                Handler(Looper.getMainLooper()).post {
-                    if (generation != connectGeneration.get()) return@post
-                    waitInFlightThenProceed()
-                }
+                Handler(Looper.getMainLooper()).post { modeReleases.finish() }
             }
-        } else {
-            waitInFlightThenProceed()
         }
+        modeReleases.afterRelease {
+            if (generation == connectGeneration.get()) proceedWithRadioAndConnect()
+        }
+    }
+
+    private fun releaseVideo(owned: com.android.systemui.carplay.media.AndroidMediaSink?) {
+        if (owned == null) return
+        val released = runCatching {
+            owned.close()
+            owned.awaitVideoReleased(MODE_SWITCH_TEARDOWN_TIMEOUT_MILLIS)
+        }.getOrDefault(false)
+        if (!released) AppLog.w(TAG, "CARPLAY video release failed or timed out")
     }
 
     private fun awaitControllerClosedOffMainThread(
@@ -385,6 +417,7 @@ class CarPlayConnectService : Service() {
         } else {
             connectGeneration.incrementAndGet()
             controller = null
+            takeSink() // adopted: the host closes it
             started = false
             succeeded = false
         }
@@ -611,6 +644,7 @@ class CarPlayConnectService : Service() {
         }
 
         controller = built.controller
+        sink = built.sink
         val stored = CarPlayBackgroundSession.store(
             built.controller, built.sink,
             built.display.windowWidth, built.display.windowHeight,
@@ -621,16 +655,20 @@ class CarPlayConnectService : Service() {
             // so wired->wireless transitions cannot overlap old teardown with the new session.
             runCatching { built.controller.close() }
             CarPlayBackgroundSession.clear(built.controller)
+            val ownedSink = takeSink(built.sink)
             awaitControllerClosedOffMainThread(
                 controller = built.controller,
                 reason = "connect_service_stop",
-                onDone = completion,
+                onDone = {
+                    try { releaseVideo(ownedSink) } finally { completion() }
+                },
             )
         }
         if (!stored) {
             AppLog.i(TAG, "connect deferred; a parked session is still releasing")
             controller = null
             runCatching { built.controller.close() }
+            closeSinkAfterController(built.controller, takeSink(built.sink), "connect_deferred")
             started = false
             if (CarPlayBackgroundSession.isReleasing()) {
                 waitForParkedRelease()
@@ -789,9 +827,11 @@ class CarPlayConnectService : Service() {
     private fun teardown() {
         connectGeneration.incrementAndGet()
         val current = controller
+        val ownedSink = takeSink()
         if (current != null) {
             CarPlayBackgroundSession.clear(current)
             runCatching { current.close() }
+            closeSinkAfterController(current, ownedSink, "teardown")
         }
         controller = null
         // Allow a fresh startConnectFlow to begin after a cancel/failure.
@@ -801,6 +841,34 @@ class CarPlayConnectService : Service() {
         if (!preserveSessionService) {
             runCatching { stopService(Intent(this, DiPlaySessionService::class.java)) }
         }
+    }
+
+    /** Detaches the service-owned sink; with [expected], only when it is still that instance. */
+    @Synchronized
+    private fun takeSink(
+        expected: com.android.systemui.carplay.media.AndroidMediaSink? = null,
+    ): com.android.systemui.carplay.media.AndroidMediaSink? {
+        val current = sink ?: return null
+        if (expected != null && current !== expected) return null
+        sink = null
+        return current
+    }
+
+    /**
+     * Closes [owned] once [closing] has finished (bounded, off the main thread) so the controller
+     * cannot feed frames into a released decoder. Releases the sink's workers and codec slot.
+     */
+    private fun closeSinkAfterController(
+        closing: com.android.systemui.carplay.orchestration.CarPlayController,
+        owned: com.android.systemui.carplay.media.AndroidMediaSink?,
+        reason: String,
+    ) {
+        if (owned == null) return
+        awaitControllerClosedOffMainThread(
+            controller = closing,
+            reason = reason,
+            onDone = { runCatching { owned.close() } },
+        )
     }
 
     private fun broadcastFailed(message: String) {
@@ -820,8 +888,7 @@ class CarPlayConnectService : Service() {
             Intent(this, CarPlayConnectService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        // The channel class is loaded by name so Dalvik does not verify it on KitKat.
-        val builder = if (realSdkInt() >= 26) oreoBuilder() else Notification.Builder(this)
+        val builder = Notification.Builder(this)
         return builder
             .setSmallIcon(R.drawable.ic_carplay)
             .setContentTitle(getString(R.string.connecting_to_your_iphone))
@@ -830,11 +897,6 @@ class CarPlayConnectService : Service() {
             .setOngoing(true)
             .addAction(0, getString(android.R.string.cancel), cancelIntent)
             .build()
-    }
-
-    private fun oreoBuilder(): Notification.Builder {
-        val type = Class.forName("com.android.systemui.carplay.OreoConnectNotification")
-        return type.getMethod("builder", Context::class.java).invoke(null, this) as Notification.Builder
     }
 
     override fun onDestroy() {

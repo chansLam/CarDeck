@@ -20,6 +20,18 @@ import org.junit.Test
  * 5. PTS / renderTime regression is flagged without reordering output.
  */
 class VideoDecoderHealthStateMachineTest {
+    @Test fun lateFinalPictureIsShownAndEndsTheSkipStreak() {
+        val sm = VideoDecoderHealthStateMachine(sessionId = 10L)
+        repeat(100) { index ->
+            sm.evaluateOutput(10, index * 2L, 1, 800, 550, true, hasReplacement = true)
+            val last = sm.evaluateOutput(10, index * 2L + 1, 2, 800, 550, true, hasReplacement = false)
+            assertEquals(VideoDecoderHealthStateMachine.OutputAction.RENDER, last.action)
+            assertEquals(0, sm.consecutiveAnomalies)
+        }
+        assertEquals(100, sm.renderSkippedFrames)
+        assertEquals(0, sm.resets)
+    }
+
     private val idrFrame = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte())
     private val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x22)
 

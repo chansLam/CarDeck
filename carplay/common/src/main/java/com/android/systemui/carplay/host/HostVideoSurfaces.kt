@@ -21,7 +21,8 @@ internal class HostVideoSurfaces(
     private val owner: CarPlayVideoSurfaceOwner<Surface>,
     private val bridge: Bridge,
 ) {
-    var currentSurfaceTexture: SurfaceTexture? = null
+    // Written on the UI thread, read by the detach-wait worker.
+    @Volatile var currentSurfaceTexture: SurfaceTexture? = null
         private set
 
     val current: Surface? get() = owner.current
@@ -89,11 +90,16 @@ internal class HostVideoSurfaces(
             // releasing early while MediaCodec still outputs would crash KitKat.
             val detachGeneration = owner.generation
             beginDetachAsync(surface, parkMain = bridge.smoothVideo()) { confirmed ->
-                if (owner.generation == detachGeneration) {
-                    owner.clear(surface)
+                if (owner.clearIfGeneration(surface, detachGeneration)) {
                     runCatching { texture.release() }
                     bridge.log("Texture surface destroyed detachConfirmed=$confirmed")
                 } else {
+                    // We returned false above, so this SurfaceTexture is ours to free. A newer
+                    // attach normally runs on a fresh texture; release this one unless it was
+                    // handed back to the view (leaks gralloc buffers otherwise).
+                    if (currentSurfaceTexture !== texture && owner.current !== surface) {
+                        runCatching { texture.release() }
+                    }
                     bridge.log("Texture surface destroyed; newer attach kept detachConfirmed=$confirmed")
                 }
             }
@@ -137,8 +143,7 @@ internal class HostVideoSurfaces(
             // newer attach owns it and this stale cleanup must not clear it.
             val detachGeneration = owner.generation
             beginDetachAsync(surface, parkMain = true) { confirmed ->
-                if (owner.generation == detachGeneration) {
-                    owner.clear(surface)
+                if (owner.clearIfGeneration(surface, detachGeneration)) {
                     bridge.log("SurfaceView video surface destroyed detachConfirmed=$confirmed")
                 } else {
                     bridge.log("SurfaceView video surface destroyed; newer attach kept detachConfirmed=$confirmed")

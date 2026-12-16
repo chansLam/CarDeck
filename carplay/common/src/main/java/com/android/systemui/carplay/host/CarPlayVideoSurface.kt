@@ -41,7 +41,11 @@ internal class CarPlayVideoSurfaceOwner<T : Any>(
     private val detach: (T) -> Unit,
     private val release: (T) -> Unit,
 ) {
-    var current: T? = null
+    // Mutated on the UI thread and read/cleared from the detach-wait worker. State changes happen
+    // under [lock]; detach/release callbacks run outside it so they may call back into the host.
+    private val lock = Any()
+
+    @Volatile var current: T? = null
         private set
     private var owned = false
 
@@ -50,28 +54,60 @@ internal class CarPlayVideoSurfaceOwner<T : Any>(
      * newer attach happened: KitKat can hand back the SAME Surface object on a quick recreate,
      * and an identity check alone would let the stale cleanup tear down the live surface.
      */
-    var generation = 0
+    @Volatile var generation = 0
         private set
 
     fun replace(surface: T, releaseOnDetach: Boolean) {
-        generation++
-        if (current === surface) return
-        clear()
-        current = surface
-        owned = releaseOnDetach
+        val previous: T?
+        val releasePrevious: Boolean
+        synchronized(lock) {
+            generation++
+            if (current === surface) return
+            previous = current
+            releasePrevious = owned
+            current = surface
+            owned = releaseOnDetach
+        }
+        if (previous != null) finish(previous, releasePrevious)
     }
 
     /** Ignore a late callback from a surface replaced by a newer output. */
     fun clear(surface: T) {
-        if (current === surface) clear()
+        clearIf { current === surface }
+    }
+
+    /**
+     * Atomically clears [surface] only if no replace/clear happened since [expectedGeneration] was
+     * read. Returns false when a newer attach owns the output (the caller must leave it alone).
+     */
+    fun clearIfGeneration(surface: T, expectedGeneration: Int): Boolean {
+        var matched = false
+        clearIf {
+            matched = generation == expectedGeneration
+            matched && current === surface
+        }
+        return matched
     }
 
     fun clear() {
-        generation++
-        val previous = current ?: return
-        val releasePrevious = owned
-        current = null
-        owned = false
+        clearIf { true }
+    }
+
+    private inline fun clearIf(condition: () -> Boolean) {
+        val previous: T
+        val releasePrevious: Boolean
+        synchronized(lock) {
+            if (!condition()) return
+            generation++
+            previous = current ?: return
+            releasePrevious = owned
+            current = null
+            owned = false
+        }
+        finish(previous, releasePrevious)
+    }
+
+    private fun finish(previous: T, releasePrevious: Boolean) {
         try {
             detach(previous)
         } finally {

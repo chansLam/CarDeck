@@ -17,26 +17,7 @@ internal object ProcessExitDiagnostics {
         val rssKiB: Long,
     )
 
-    fun report(context: Context): String {
-        if (realSdkInt() < 30) return UNSUPPORTED
-        return report(realSdkInt(), System.currentTimeMillis()) {
-            val manager = context.getSystemService(Context.ACTIVITY_SERVICE)
-                ?: throw IllegalStateException()
-            val method = manager.javaClass.getMethod(
-                "getHistoricalProcessExitReasons", String::class.java, Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-            )
-            @Suppress("UNCHECKED_CAST")
-            (method.invoke(manager, context.packageName, 0, MAX_RECORDS) as? List<Any>).orEmpty()
-                .take(MAX_RECORDS).map { exit ->
-                    val type = exit.javaClass
-                    fun number(name: String) = type.getMethod(name).invoke(exit) as Int
-                    fun long(name: String) = type.getMethod(name).invoke(exit) as Long
-                    Record(long("getTimestamp"), number("getReason"), number("getStatus"),
-                        number("getImportance"), long("getPss"), long("getRss"))
-                }
-        }
-    }
+    fun report(context: Context): String = UNSUPPORTED
 
     internal fun report(sdkInt: Int, nowMillis: Long, read: () -> List<Record>): String {
         if (sdkInt < 30) return UNSUPPORTED

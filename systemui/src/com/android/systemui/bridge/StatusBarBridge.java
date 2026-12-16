@@ -36,6 +36,8 @@ public final class StatusBarBridge {
     private StatusBarBridge() {}
 
     /** Must be called once the SystemUI process has a Context (before any expand/collapse). */
+    // KitKat OEM service name is absent from the public SDK constants.
+    @android.annotation.SuppressLint("WrongConstant")
     public static void init(Context context) {
         if (sManager != null || context == null) {
             return;

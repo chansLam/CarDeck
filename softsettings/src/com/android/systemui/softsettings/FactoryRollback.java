@@ -146,8 +146,9 @@ public final class FactoryRollback {
     /**
      * Deletes this package only when a verified factory APK has been mirrored to public storage.
      *
-     * @param callback receives a failure explanation; on success the process is gone before the
-     *                 callback can run, which the UI already tells the user about.
+     * @param callback always invoked: a failure / timeout explanation, or (with
+     *                 {@code replacedThisBuild = true}) a success note just before this process is
+     *                 torn down. Never leaves the caller's progress dialog up forever.
      */
     public static void uninstallSelfAsync(final Context context, final Callback callback) {
         final Context app = context.getApplicationContext();
@@ -173,27 +174,53 @@ public final class FactoryRollback {
                         return;
                     }
                 }
-                boolean ok = deleteOwnPackage(app);
-                Log.i(TAG, "uninstall self result=" + ok);
-                Diag.data(app, "FACTORY.uninstall", "result=" + ok + " backup="
+                int result = deleteOwnPackage(app);
+                Log.i(TAG, "uninstall self result=" + result);
+                Diag.data(app, "FACTORY.uninstall", "result=" + result + " backup="
                         + dir.getAbsolutePath());
-                if (!ok) {
-                    post(callback, "卸载失败，可尝试 adb uninstall " + app.getPackageName(), false);
+                // Always report back: the progress dialog is not cancelable, so every path must
+                // end in a callback or the settings UI hangs forever.
+                if (result == DELETE_SUCCEEDED) {
+                    post(callback, "已卸载 " + app.getPackageName()
+                            + "，系统即将切回原厂桌面与状态栏。", true);
+                } else if (result == DELETE_TIMEOUT) {
+                    post(callback, "卸载超过 " + (DELETE_TIMEOUT_MS / 1000)
+                            + " 秒未返回结果，已停止等待。可稍后重试，或使用 adb uninstall "
+                            + app.getPackageName(), false);
+                } else {
+                    post(callback, "卸载失败（代码 " + result + "），可尝试 adb uninstall "
+                            + app.getPackageName(), false);
                 }
             }
         });
     }
 
-    private static boolean deleteOwnPackage(Context context) {
+    /** {@code PackageManager.DELETE_SUCCEEDED} (hidden). */
+    static final int DELETE_SUCCEEDED = 1;
+    /** Local sentinel: the reflective call itself failed. */
+    static final int DELETE_INVOKE_FAILED = -1000;
+    /** Local sentinel: no {@code packageDeleted} callback within {@link #DELETE_TIMEOUT_MS}. */
+    static final int DELETE_TIMEOUT = -1001;
+    static final long DELETE_TIMEOUT_MS = 45000L;
+
+    /**
+     * Calls the hidden {@code deletePackage} and blocks (on the caller's background thread) until
+     * {@code IPackageDeleteObserver.packageDeleted} reports, or the timeout elapses.
+     *
+     * @return the platform return code, {@link #DELETE_INVOKE_FAILED} or {@link #DELETE_TIMEOUT}
+     */
+    private static int deleteOwnPackage(Context context) {
         String pkg = context.getPackageName();
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final int[] resultHolder = {DELETE_TIMEOUT};
         try {
-            String descriptor = "android.content.pm.IPackageDeleteObserver";
+            final String descriptor = "android.content.pm.IPackageDeleteObserver";
             Class<?> type = Class.forName(descriptor);
             android.content.pm.PackageManager pm = context.getPackageManager();
             java.lang.reflect.Method delete = pm.getClass().getMethod(
                     "deletePackage", String.class, type, int.class);
             delete.setAccessible(true);
-            android.os.Binder callback = new android.os.Binder() {
+            final android.os.Binder callback = new android.os.Binder() {
                 @Override
                 protected boolean onTransact(int code, android.os.Parcel data,
                         android.os.Parcel reply, int flags) throws android.os.RemoteException {
@@ -209,6 +236,10 @@ public final class FactoryRollback {
                     int result = data.readInt();
                     if (reply != null) reply.writeNoException();
                     Log.i(TAG, "uninstall callback pkg=" + reported + " result=" + result);
+                    synchronized (resultHolder) {
+                        resultHolder[0] = result;
+                    }
+                    done.countDown();
                     return true;
                 }
             };
@@ -219,14 +250,32 @@ public final class FactoryRollback {
                         public Object invoke(Object proxy, java.lang.reflect.Method method,
                                 Object[] args) {
                             if ("asBinder".equals(method.getName())) return callback;
+                            if ("hashCode".equals(method.getName())) {
+                                return System.identityHashCode(proxy);
+                            }
+                            if ("equals".equals(method.getName())) {
+                                return args != null && args.length == 1 && proxy == args[0];
+                            }
+                            if ("toString".equals(method.getName())) return "DeleteObserver";
                             return null;
                         }
                     });
             delete.invoke(pm, pkg, observer, 0);
-            return true;
         } catch (Throwable failure) {
             Log.w(TAG, "deletePackage failed pkg=" + pkg, failure);
-            return false;
+            return DELETE_INVOKE_FAILED;
+        }
+        try {
+            if (!done.await(DELETE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "deletePackage timed out pkg=" + pkg);
+                return DELETE_TIMEOUT;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return DELETE_TIMEOUT;
+        }
+        synchronized (resultHolder) {
+            return resultHolder[0];
         }
     }
 

@@ -30,7 +30,9 @@ interface DirectByteChannel : Closeable {
  */
 class DirectByteChannelInputStream(
     private val channel: DirectByteChannel,
+    private val onClosed: () -> Unit = {},
 ) : InputStream() {
+    private val closed = AtomicBoolean(false)
     private val singleByte = ByteArray(1)
 
     @Throws(IOException::class)
@@ -49,7 +51,12 @@ class DirectByteChannelInputStream(
     }
 
     override fun close() {
-        channel.close()
+        if (!closed.compareAndSet(false, true)) return
+        try {
+            channel.close()
+        } finally {
+            onClosed()
+        }
     }
 }
 

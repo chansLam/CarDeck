@@ -11,7 +11,16 @@ internal object VideoFrameBuffers {
     private const val MAX_KEPT = 32
     private const val MAX_CAPACITY = 1024 * 1024
     private val free = ArrayDeque<ByteArray>()
-    private val owned = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ByteArray, Boolean>())
+    // Arrays use identity equality. Only free buffers should be kept alive by the pool.
+    private val owned = java.util.Collections.newSetFromMap(java.util.WeakHashMap<ByteArray, Boolean>())
+
+    /** Legacy callbacks can retain their array and have no byte count or release callback. */
+    fun forLegacyCallback(buffer: ByteArray, length: Int): ByteArray {
+        if (length == buffer.size) return buffer
+        val frame = buffer.copyOf(length.coerceIn(0, buffer.size))
+        give(buffer)
+        return frame
+    }
 
     fun take(size: Int): ByteArray {
         if (size <= 0) return ByteArray(0)

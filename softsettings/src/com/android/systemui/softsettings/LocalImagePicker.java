@@ -39,7 +39,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,7 +87,8 @@ public class LocalImagePicker extends Activity {
     }
 
     private final Handler mMain = new Handler(Looper.getMainLooper());
-    private final Executor mExecutor = CarDeckBgPool.executor();
+    private static final int MAX_DECODERS = 2;
+    private final Executor mExecutor = CarDeckBgPool.newLimitedExecutor(MAX_DECODERS);
     private final LruCache<String, Bitmap> mThumbCache = new LruCache<String, Bitmap>(THUMB_CACHE_MAX_BYTES) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
@@ -98,7 +98,8 @@ public class LocalImagePicker extends Activity {
     private final List<ImageEntry> mEntries = new ArrayList<ImageEntry>();
     private volatile boolean mDestroyed;
     private final HashSet<String> mInFlightThumbs = new HashSet<String>();
-    private final HashMap<String, TileHolder> mThumbWaiters = new HashMap<String, TileHolder>();
+    // Main-thread only. Recycling a tile removes its old request before another decode starts.
+    private final LinkedHashMap<String, TileHolder> mThumbWaiters = new LinkedHashMap<>();
     private CarDeckTheme.Palette mPalette;
     private WallpaperView mWallpaper;
     private GridView mGridView;
@@ -124,10 +125,8 @@ public class LocalImagePicker extends Activity {
         mMain.removeCallbacksAndMessages(null);
         Log.i(TAG, "MEM.imagepicker.cache=" + mThumbCache.size() + "B entries=" + mEntries.size());
         mThumbCache.evictAll();
-        synchronized (mInFlightThumbs) {
-            mInFlightThumbs.clear();
-            mThumbWaiters.clear();
-        }
+        mInFlightThumbs.clear();
+        mThumbWaiters.clear();
         if (mWallpaper != null) {
             mWallpaper.release();
             mWallpaper = null;
@@ -519,6 +518,9 @@ public class LocalImagePicker extends Activity {
 
             final ImageEntry entry = mEntries.get(position);
             holder.label.setText(entry.name);
+            if (mThumbWaiters.get(holder.boundPath) == holder) {
+                mThumbWaiters.remove(holder.boundPath);
+            }
             holder.boundPath = entry.path;
 
             Bitmap cached = mThumbCache.get(entry.path);
@@ -526,57 +528,38 @@ public class LocalImagePicker extends Activity {
                 holder.image.setImageBitmap(cached);
             } else {
                 holder.image.setImageBitmap(null);
-                final String targetPath = entry.path;
-                boolean submit;
-                synchronized (mInFlightThumbs) {
-                    mThumbWaiters.put(targetPath, holder);
-                    submit = mInFlightThumbs.add(targetPath);
-                }
-                if (submit) {
-                    mExecutor.execute(new Runnable() {
-                        @Override
-                        public void run() {
-                            boolean posted = false;
-                            try {
-                                if (mDestroyed) return;
-                                final Bitmap bmp = decodeThumb(targetPath, THUMB_W, THUMB_H);
-                                if (bmp == null) return;
-                                posted = true;
-                                mMain.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        try {
-                                            if (!mDestroyed) {
-                                                mThumbCache.put(targetPath, bmp);
-                                                TileHolder waiting;
-                                                synchronized (mInFlightThumbs) {
-                                                    waiting = mThumbWaiters.get(targetPath);
-                                                }
-                                                if (waiting != null && targetPath.equals(waiting.boundPath)) {
-                                                    waiting.image.setImageBitmap(bmp);
-                                                }
-                                            }
-                                        } finally {
-                                            synchronized (mInFlightThumbs) {
-                                                mInFlightThumbs.remove(targetPath);
-                                                mThumbWaiters.remove(targetPath);
-                                            }
-                                        }
-                                    }
-                                });
-                            } finally {
-                                if (!posted) {
-                                    synchronized (mInFlightThumbs) {
-                                        mInFlightThumbs.remove(targetPath);
-                                        mThumbWaiters.remove(targetPath);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
+                mThumbWaiters.put(entry.path, holder);
+                drainThumbRequests();
             }
             return convertView;
+        }
+    }
+
+    private void drainThumbRequests() {
+        if (mDestroyed) return;
+        for (final String path : mThumbWaiters.keySet()) {
+            if (mInFlightThumbs.size() >= MAX_DECODERS) break;
+            if (!mInFlightThumbs.add(path)) continue;
+            mExecutor.execute(() -> {
+                Bitmap decoded = null;
+                try {
+                    if (!mDestroyed) decoded = decodeThumb(path, THUMB_W, THUMB_H);
+                } finally {
+                    final Bitmap bitmap = decoded;
+                    if (!mDestroyed) mMain.post(() -> {
+                        if (mDestroyed) return;
+                        mInFlightThumbs.remove(path);
+                        TileHolder waiting = mThumbWaiters.remove(path);
+                        if (bitmap != null) {
+                            mThumbCache.put(path, bitmap);
+                            if (waiting != null && path.equals(waiting.boundPath)) {
+                                waiting.image.setImageBitmap(bitmap);
+                            }
+                        }
+                        drainThumbRequests();
+                    });
+                }
+            });
         }
     }
 

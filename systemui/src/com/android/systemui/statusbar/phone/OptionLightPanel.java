@@ -123,7 +123,7 @@ public class OptionLightPanel {
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             WindowManager.LayoutParams lp = window.getAttributes();
             lp.token = null;
-            lp.type = 2010;
+            lp.type = WindowManager.LayoutParams.TYPE_SYSTEM_ERROR;
             lp.format = android.graphics.PixelFormat.TRANSLUCENT;
             // v2: the shared 720 x 128 plate, centred, bottom edge on the common baseline.
             lp.width = HudMetrics.HUD_WIDTH;

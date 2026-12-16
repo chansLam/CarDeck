@@ -52,6 +52,22 @@ class CarPlayModeSwitchTeardownTest {
     }
 
     @Test
+    fun latestSwitchWaitsForBothReleases() {
+        val gate = CarPlayConnectService.ModeReleases()
+        val starts = mutableListOf<Int>()
+        gate.begin()
+        gate.afterRelease { starts.add(1) }
+        gate.begin()
+        gate.afterRelease { starts.add(2) }
+        gate.finish()
+        assertTrue(starts.isEmpty())
+        gate.finish()
+        assertEquals(listOf(2), starts)
+        gate.afterRelease { starts.add(3) }
+        assertEquals(listOf(2, 3), starts)
+    }
+
+    @Test
     fun modeSwitchTeardownTimeoutMatchesHostRestartScale() {
         assertEquals(4_000L, CarPlayConnectService.MODE_SWITCH_TEARDOWN_TIMEOUT_MILLIS)
     }

@@ -2,7 +2,6 @@ package com.android.systemui.carplay.media
 
 import android.Manifest
 import android.media.AudioManager
-import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -24,11 +23,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
-import org.robolectric.annotation.RealObject
-import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowAudioEffect
 import org.robolectric.shadows.ShadowAudioRecord
-import org.robolectric.util.ReflectionHelpers
 
 /** Exercises the real sink/uplink, including creation, teardown and exported diagnostics. */
 @RunWith(RobolectricTestRunner::class)
@@ -123,17 +119,13 @@ class MicrophoneSourceFallbackTest {
         channels = 1, payloadType = 100, frameMillis = 20, host = InetAddress.getLoopbackAddress(),
         port = 9, key = ByteArray(32))
 
-    @Implements(AudioRecord.Builder::class)
+    @Implements(MicrophoneRecorder::class, isInAndroidSdk = false)
     class RecorderBuilder {
-        @RealObject private lateinit var builder: AudioRecord.Builder
-
-        @Implementation fun build(): AudioRecord {
-            val attributes = ReflectionHelpers.getField<AudioAttributes>(builder, "mAttributes")
-            val source = ReflectionHelpers.callInstanceMethod<Int>(attributes, "getCapturePreset")
+        @Implementation fun create(source: Int, rate: Int, mask: Int, bytes: Int): AudioRecord {
             attempts += source
             if (source in rejectSources) throw UnsupportedOperationException("Unsupported test capture source")
             return (if (source in uninitializedSources) RejectedRecorder(source)
-                else Shadow.directlyOn<AudioRecord, AudioRecord.Builder>(builder, AudioRecord.Builder::class.java, "build")).also {
+                else AudioRecord(source, rate, mask, AudioFormat.ENCODING_PCM_16BIT, bytes)).also {
                 built += it
             }
         }

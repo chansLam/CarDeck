@@ -455,7 +455,9 @@ internal class HostSessionLifecycle(private val host: CarPlayHostActivity) {
         }
         if (controller == null && adopt()) return
         // The video view is chosen once per activity; a changed video surface setting needs a new one.
-        if (controller == null && AirPlayPersistence.loadSmoothVideo(this) != smoothVideo) {
+        if (controller == null &&
+            CarPlaySessionFactory.effectiveSmoothVideo(AirPlayPersistence.loadSmoothVideo(this)) != smoothVideo
+        ) {
             appendLog("Video surface setting changed; rebuilding the video view")
             // No session runs here, but a restart keeps this host as the session owner; the new instance
             // must be able to start its own.

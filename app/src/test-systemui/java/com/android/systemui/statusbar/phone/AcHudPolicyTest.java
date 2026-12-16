@@ -10,7 +10,7 @@ import static org.junit.Assert.assertTrue;
 public class AcHudPolicyTest {
     @Test
     public void factoryGatesHoldThePlate() {
-        // Factory AirConditionPanel.setDialogShow never draws before IS_OPENED_STATUS is set.
+        // Factory AirConditionPanel.setDialogShow requires a closed shade.
         assertFalse(AcHudPolicy.allow(null, "MUSIC", 0, 1, false, "high", false));
         assertTrue(AcHudPolicy.allow(null, "MUSIC", 0, 1, true, "high", false));
         assertFalse(AcHudPolicy.allow(CarPackages.AIR_CONDITIONER, "MUSIC", 0, 1, true, "high", false));

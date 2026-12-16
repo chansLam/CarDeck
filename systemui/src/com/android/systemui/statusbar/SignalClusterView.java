@@ -108,7 +108,7 @@ public class SignalClusterView extends LinearLayout {
         mAttached = true;
         Context context = getContext();
         try {
-            mWifiManager = (WifiManager) context.getSystemService(Context.WIFI_SERVICE);
+            mWifiManager = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             mTelephonyManager = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
         } catch (Throwable t) {
             Log.w(TAG, "system services unavailable: " + t);

@@ -446,6 +446,7 @@ public class RootCertManagerTest {
                 roOps,
                 roSink);
         assertEquals(RootCertManager.Status.PERMISSION_DENIED, roRes.status);
+        assertTrue(roOps.restoredReadOnly);
         assertTrue(roSink.lastPayload.get("CERT.update.result").contains("PERMISSION_DENIED"));
 
         // No network

@@ -50,13 +50,22 @@ public final class MediaKeySender {
             return;
         }
         if (pkg != null && pkg.length() > 0) {
+            // If KitKat RemoteController is already bound to this exact player, deliver directly
+            // through MediaFocusControl (works even when the player uses a dynamic receiver).
+            if (KitKatRemoteMediaBridge.isActiveClient(pkg)
+                    && KitKatRemoteMediaBridge.sendMediaKey(keyCode)) {
+                return;
+            }
             boolean handled = false;
             try {
+                long now = SystemClock.uptimeMillis();
                 Intent down = new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(pkg);
-                down.putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));
+                down.putExtra(Intent.EXTRA_KEY_EVENT,
+                        new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
                 context.sendOrderedBroadcast(down, null);
                 Intent up = new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(pkg);
-                up.putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(KeyEvent.ACTION_UP, keyCode));
+                up.putExtra(Intent.EXTRA_KEY_EVENT,
+                        new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
                 context.sendOrderedBroadcast(up, null);
                 handled = true;
             } catch (Throwable ignored) {

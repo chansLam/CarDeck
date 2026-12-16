@@ -39,8 +39,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.os.Build
 import com.android.systemui.carplay.compat.realSdkInt
 import android.os.Bundle
@@ -65,9 +63,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.core.content.ContextCompat
 import android.widget.TextView
-import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.contract.ActivityResultContracts
+import android.app.Activity
 import com.android.systemui.carplay.airplay.AirPlayConfig
 import com.android.systemui.carplay.airplay.AirPlayDisplaySettings
 import com.android.systemui.carplay.airplay.AirPlayPhysicalSizeBasis
@@ -120,7 +116,7 @@ import com.android.systemui.carplay.util.AppLog
  *
  * Apple devices are discovered by vendor ID; CH341 uses the configured VID/PID below.
  */
-class CarPlayHostActivity : ComponentActivity() {
+class CarPlayHostActivity : Activity() {
     internal var reconnectAttempts = 0
     internal val wirelessStartup = WirelessStartupRecovery()
     private val sessionLifecycle = HostSessionLifecycle(this)
@@ -204,49 +200,6 @@ class CarPlayHostActivity : ComponentActivity() {
                 },
             ),
         )
-
-    private val wirelessPermissions =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            awaitingWirelessPermissions = false
-            wirelessPermissionsReady = hasRequiredWirelessPermissions()
-            appendLog(
-                if (wirelessPermissionsReady) {
-                    "Wireless startup permissions granted"
-                } else {
-                    "Wireless startup permissions denied"
-                },
-            )
-            updateHotspotStatusBlock()
-            maybeStartCarPlay()
-        }
-    private val microphonePermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            microphoneAvailable = granted
-            microphonePermissionResolved = true
-            appendLog(if (granted) "Microphone permission granted" else "Microphone permission denied")
-            requestStartupPrerequisites()
-        }
-    private val locationPermission =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            awaitingLocationPermission = false
-            locationPermissionAvailable = hasFineLocationPermission()
-            if (locationPermissionAvailable) {
-                appendLog("Location permission granted")
-            } else if (locationReportingEnabled) {
-                // This session only. The shell owns the saved preference.
-                locationReportingEnabled = false
-                val approximateOnly =
-                    grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-                appendLog(
-                    if (approximateOnly) {
-                        "Precise location permission denied; location reporting disabled"
-                    } else {
-                        "Location permission denied; location reporting disabled"
-                    },
-                )
-            }
-            requestStartupPrerequisites()
-        }
 
     // The full-window viewport stays independent of the letterboxed SurfaceView dimensions.
     internal var videoView: View? = null
@@ -461,8 +414,6 @@ class CarPlayHostActivity : ComponentActivity() {
     private var manualHotspotBand = ManualHotspotBand.AUTO
     private var manualHotspotChannel = 0
     private var manualHotspotSecurity = ManualHotspotSecurity.OPEN
-    private var awaitingWirelessPermissions = false
-    private var awaitingLocationPermission = false
     internal var wirelessReady = false
     private var hotspotStatus = CarPlayHostWirelessSettings.HotspotStatus(state = "off")
     internal var latestStage = "Preparing CarPlay"
@@ -478,7 +429,7 @@ class CarPlayHostActivity : ComponentActivity() {
             initialNight = darkMode,
             onNightChanged = { night ->
                 darkMode = night
-                        appendLog("CarPlay switched to ${if (night) "night" else "day"} mode")
+                appendLog("CarPlay switched to ${if (night) "night" else "day"} mode")
                 logThemeState(nightModeDiagnosticSource, resources.configuration)
                 syncAirPlayDarkMode(nightModeDiagnosticSource)
             },
@@ -487,7 +438,14 @@ class CarPlayHostActivity : ComponentActivity() {
     private val headlightThemeWatch = HeadlightThemeWatch(this) {
         followSystemNight()?.let { nightModeController.systemChanged(it) }
     }
-    private val s311NightReceiver = object : BroadcastReceiver() {
+    private val flushReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == CarPlayConnectService.ACTION_FLUSH_LOGS) {
+                if (intent.`package` == packageName) sessionLog?.finishAfterFlush(goAsync())
+            }
+        }
+    }
+    private val hostReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != S311NightMode.ACTION) return
             S311NightMode.read(this@CarPlayHostActivity)?.let(nightModeController::setExternalNight)
@@ -566,7 +524,12 @@ class CarPlayHostActivity : ComponentActivity() {
         // Cold start: replay the last S311 state before the first session can be created.
         S311NightMode.read(this)?.let(nightModeController::setExternalNight)
         runCatching {
-            registerReceiver(s311NightReceiver, IntentFilter(S311NightMode.ACTION))
+            ContextCompat.registerReceiver(this, hostReceiver, IntentFilter(S311NightMode.ACTION),
+                ContextCompat.RECEIVER_EXPORTED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, flushReceiver,
+                IntentFilter(CarPlayConnectService.ACTION_FLUSH_LOGS), ContextCompat.RECEIVER_NOT_EXPORTED)
         }
         locationPermissionAvailable = hasFineLocationPermission()
         val content = buildContentView()
@@ -577,25 +540,6 @@ class CarPlayHostActivity : ComponentActivity() {
         installCrashDiagnostics()
         logThemeState(ThemeModeDiagnostics.Source.CREATE, resources.configuration)
         applyFullscreenMode()
-        onBackPressedDispatcher.addCallback(
-            this,
-            object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    if (DiPlayDialog.consumeBack()) return
-                    if (picturePanel != null) {
-                        closePicturePanel()
-                    } else if (systemAppsOpen) {
-                        closeSystemAppsMenu()
-                    } else {
-                        // Why the whole CarPlay screen went away is the single most common
-                        // field complaint; log the trigger (user back vs injected key) here.
-                        appendLog("Host back pressed; showing DiPlay home")
-                        showDiPlayHome()
-                    }
-                }
-            },
-        )
-
         appendLog(
             "Host started; MFI target=${mfiTargetLabel(mfiTarget)}; " +
                 "transport=${if (wirelessEnabled) "wireless" else "wired"}",
@@ -612,13 +556,21 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         microphoneAvailable =
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        microphonePermissionResolved = microphoneAvailable
-        if (reusedBackgroundSession) {
-            updateDebugOverlays()
-        } else if (microphonePermissionResolved) {
-            requestStartupPrerequisites()
-        } else {
-            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        // API 19 permissions are resolved at installation. A missing mic must not block video.
+        microphonePermissionResolved = true
+        if (reusedBackgroundSession) updateDebugOverlays() else requestStartupPrerequisites()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (DiPlayDialog.consumeBack()) return
+        when {
+            picturePanel != null -> closePicturePanel()
+            systemAppsOpen -> closeSystemAppsMenu()
+            else -> {
+                appendLog("Host back pressed; showing DiPlay home")
+                showDiPlayHome()
+            }
         }
     }
 
@@ -638,12 +590,14 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }
         runCatching {
-            registerReceiver(
+            ContextCompat.registerReceiver(
+                this,
                 deferredAdoptReceiver,
                 IntentFilter().apply {
                     addAction(ConnectBroadcasts.ACTION_CONNECTED)
                     addAction(ConnectBroadcasts.ACTION_CONNECT_FAILED)
                 },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }
         // The success broadcast may already have been delivered before we registered: adopt now.
@@ -717,7 +671,7 @@ class CarPlayHostActivity : ComponentActivity() {
         safeAreaDrawOutside = AirPlayPersistence.loadSafeAreaDrawOutside(this)
         locationPermissionAvailable = hasFineLocationPermission()
         loadConnectionSettings()
-        wirelessPermissionsReady = !wirelessEnabled || hasRequiredWirelessPermissions()
+        wirelessPermissionsReady = !wirelessEnabled || requiredWirelessPermissions().isEmpty()
     }
 
     /**
@@ -750,27 +704,26 @@ class CarPlayHostActivity : ComponentActivity() {
         manualHotspotSecurity = AirPlayPersistence.loadManualHotspotSecurity(this)
     }
 
+    /** KitKat grants the manifest permissions at installation and has no runtime prompts. */
+    private fun requiredWirelessPermissions(): List<String> = emptyList()
+
     private fun requestStartupPrerequisites() {
-        if (locationReportingEnabled && !locationPermissionAvailable) {
-            requestLocationPermission()
-            return
-        }
+        refreshInstallPermissions()
         if (wirelessEnabled) {
-            requestWirelessPermissions()
+            updateHotspotStatusBlock()
+            maybeStartCarPlay()
         } else {
             markWirelessListenerReady()
         }
     }
 
-    private fun requestLocationPermission() {
-        if (locationPermissionAvailable || awaitingLocationPermission) return
-        awaitingLocationPermission = true
-        locationPermission.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-            ),
-        )
+    private fun refreshInstallPermissions() {
+        locationPermissionAvailable = hasFineLocationPermission()
+        if (locationReportingEnabled && !locationPermissionAvailable) {
+            locationReportingEnabled = false
+            appendLog("Location permission unavailable; location reporting disabled for this session")
+        }
+        wirelessPermissionsReady = true
     }
 
     private fun hasFineLocationPermission(): Boolean =
@@ -783,28 +736,6 @@ class CarPlayHostActivity : ComponentActivity() {
         wirelessReady = true
         maybeStartCarPlay()
     }
-
-    private fun requestWirelessPermissions() {
-        val permissions = requiredWirelessPermissions()
-        if (permissions.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
-            wirelessPermissionsReady = true
-            updateHotspotStatusBlock()
-            maybeStartCarPlay()
-            return
-        }
-        wirelessPermissionsReady = false
-        updateHotspotStatusBlock()
-        awaitingWirelessPermissions = true
-        wirelessPermissions.launch(permissions.toTypedArray())
-    }
-
-    private fun hasRequiredWirelessPermissions(): Boolean =
-        requiredWirelessPermissions().all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
-
-    /** KitKat grants Bluetooth / Wi‑Fi / location at install time; no runtime permission list. */
-    private fun requiredWirelessPermissions(): List<String> = emptyList()
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -928,7 +859,7 @@ class CarPlayHostActivity : ComponentActivity() {
         displayScalePercent = AirPlayPersistence.loadDisplayScalePercent(this)
         displayScaleTenths = CarPlayDisplayScale.sanitize((displayScalePercent + 5) / 10)
         val languagePreference = AppLocale.preference(this)
-        if (realSdkInt() < 33 && languagePreference != languagePreferenceAtCreate) {
+        if (languagePreference != languagePreferenceAtCreate) {
             languagePreferenceAtCreate = languagePreference
             recreate()
             return
@@ -936,11 +867,7 @@ class CarPlayHostActivity : ComponentActivity() {
         // The settings screen returns here with FLAG_ACTIVITY_REORDER_TO_FRONT, so this screen is
         // resumed, not recreated: refresh what that screen can change before it is used again.
         loadConnectionSettings()
-        locationPermissionAvailable = hasFineLocationPermission()
-        if (locationReportingEnabled && !locationPermissionAvailable) {
-            requestLocationPermission()
-        }
-        wirelessPermissionsReady = !wirelessEnabled || hasRequiredWirelessPermissions()
+        refreshInstallPermissions()
         gestureFingerCount = AirPlayPersistence.loadSettingsGestureFingers(this)
         settingsGestureHint?.text = getString(R.string.open_diplay_settings_hint, gestureFingerCount)
         val savedHarmanFullscreen = AirPlayPersistence.loadHarmanFullscreen(this)
@@ -963,6 +890,8 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
     // Hardware navigation belongs to the iPhone-rendered CarPlay UI, not Android View focus.
+    // Activity's public callback must forward unhandled keys to Activity.
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (AndroidTvInputMode.shouldUseKnobAsPrimaryInput(this) &&
             CarPlayRemoteKeys.dispatch(event, controller)) {
@@ -1095,7 +1024,8 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         unregisterDeferredAdoptReceiver()
         resetSidePanel()
-        runCatching { unregisterReceiver(s311NightReceiver) }
+        runCatching { unregisterReceiver(hostReceiver) }
+        runCatching { unregisterReceiver(flushReceiver) }
         nightModeController.pause()
         pictureBinding?.close()
         pictureBinding = null
@@ -1274,22 +1204,19 @@ class CarPlayHostActivity : ComponentActivity() {
         } else decoderCanvasSupport(display)
 
     private fun decoderCanvasSupport(display: AirPlayDisplayConfig): CanvasSupport = try {
-        if (realSdkInt() < 21) {
+        if (!DecoderCapabilities.hasVideoCapabilities()) {
             // API 19 has no codec capability query. Stay on the panel's own canvas.
             CanvasSupport(false, "legacy_decoder_capabilities", "Keep the native screen canvas on Android 4.4")
         } else {
-        val mime = if (sessionHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mime = if (sessionHevc) DecoderCapabilities.HEVC_MIME else DecoderCapabilities.AVC_MIME
         // Match MediaCodec.createDecoderByType's first suitable decoder; do not silently force
         // an enlarged stream through a software decoder on a slower head unit.
-        val decoder = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
-            !it.isEncoder && it.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) }
-        }
+        val decoder = DecoderCapabilities.decoders(mime).firstOrNull()
         if (decoder == null) {
             CanvasSupport(false, "no_decoder", "Decoder capability mime=$mime result=no_decoder")
         } else {
-            val hardware = if (realSdkInt() >= 29) decoder.isHardwareAccelerated
-                else !decoder.name.startsWith("OMX.google.") && !decoder.name.startsWith("c2.android.")
-            val video = decoder.getCapabilitiesForType(mime).videoCapabilities
+            val hardware = decoder.hardware
+            val video = decoder.videoCapabilities()
             val sizeSupported = video?.isSizeSupported(display.widthPixels, display.heightPixels) == true
             val rateSupported = sizeSupported && video?.areSizeAndRateSupported(
                 display.widthPixels, display.heightPixels, display.fps.toDouble()) == true
@@ -1304,9 +1231,8 @@ class CarPlayHostActivity : ComponentActivity() {
             CanvasSupport(reason == "supported", reason,
                 "Decoder capability codec=${decoder.name} mime=$mime hardware=$hardware " +
                     "sizeSupported=$sizeSupported rateSupported=$rateSupported " +
-                    "widths=${video?.supportedWidths} heights=${video?.supportedHeights} " +
-                    "alignment=${video?.widthAlignment}x${video?.heightAlignment} " +
-                    "fpsRange=${video?.supportedFrameRates} result=$reason")
+                    "${video?.describe() ?: "widths=null heights=null alignment=nullxnull fpsRange=null"} " +
+                    "result=$reason")
         }
         }
     } catch (error: Exception) {
@@ -1390,7 +1316,7 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         // iOS decides whether Settings shows 智能缩放显示 from the reported physical size.
         // The negotiated frame rate stays at the saved value so the phone does not encode 60 fps.
-        if (realSdkInt() <= 19) {
+        if (!DecoderCapabilities.hasVideoCapabilities()) {
             val reported = CarPlaySmartDisplayZoom.force(scaledDisplay)
             if (reported != scaledDisplay) {
                 appendLog(

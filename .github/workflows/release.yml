@@ -2,7 +2,7 @@ name: Release
 
 # Push a version tag to build one signed APK per supported module combination
 # and publish them together as a GitHub Release.
-# Example: git tag v0.1.0 && git push origin v0.1.0
+# Example: git tag v2.0.1 && git push origin v2.0.1
 #
 # Optional repository secrets (unsigned APKs are published when the keystore is absent):
 #   CarDeck_KEYSTORE_BASE64
@@ -33,7 +33,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -55,36 +55,30 @@ jobs:
 
       - name: Resolve version metadata
         id: meta
+        env:
+          VERSION_INPUT: ${{ inputs.version_name }}
+          CODE_INPUT: ${{ inputs.version_code }}
         shell: bash
         run: |
           set -euo pipefail
-          DEFAULT_VER=$(grep -oP 'appVersionName\s*=.*?:\s*"\K[^"]+' app/build.gradle.kts || echo "0.1.0")
-          DEFAULT_CODE=$(grep -oP 'appVersionCode\s*=.*?:\s*\K[0-9]+' app/build.gradle.kts || echo "1")
-
-          if [ -n "${{ github.event.inputs.version_name }}" ]; then
-            VERSION_NAME="${{ github.event.inputs.version_name }}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          DEFAULT_VER=$(grep -oP 'appVersionName\s*=.*?:\s*"\K[^"]+' app/build.gradle.kts)
+          DEFAULT_CODE=$(grep -oP 'appVersionCode\s*=.*?:\s*\K[0-9]+' app/build.gradle.kts)
+          VERSION_NAME="${VERSION_INPUT:-$DEFAULT_VER}"
+          VERSION_CODE="${CODE_INPUT:-$DEFAULT_CODE}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF_NAME#v}"
-          else
-            VERSION_NAME="${DEFAULT_VER}"
+            if [[ -n "$VERSION_INPUT" && "$VERSION_INPUT" != "$VERSION_NAME" ]]; then
+              echo "::error::Version override does not match the selected tag"
+              exit 1
+            fi
           fi
-
-          if [ -n "${{ github.event.inputs.version_code }}" ]; then
-            VERSION_CODE="${{ github.event.inputs.version_code }}"
-          else
-            VERSION_CODE="${DEFAULT_CODE}"
+          if [[ ! "$VERSION_NAME" =~ ^[0-9][0-9A-Za-z._+-]*$ || ! "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( VERSION_CODE > 2100000000 )); then
+            echo "::error::Invalid version name or Android version code"
+            exit 1
           fi
-
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v${VERSION_NAME}"
-          fi
-
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ${TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.tag }})
@@ -119,15 +113,7 @@ jobs:
           packages: platform-tools
 
       - name: Install Android SDK packages
-        run: |
-          set -euo pipefail
-          : "${ANDROID_HOME:?ANDROID_HOME is not set on the runner}"
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;25.2.9519653"
-          if [[ -d "$ANDROID_HOME/platforms/android-37.0" && ! -e "$ANDROID_HOME/platforms/android-37" ]]; then
-            ln -sfn android-37.0 "$ANDROID_HOME/platforms/android-37"
-          fi
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.2.9519653" >> "$GITHUB_ENV"
+        run: bash scripts/setup_android_ci.sh
 
       - name: Materialize signing keystore
         env:
@@ -158,17 +144,23 @@ jobs:
 
       - name: Assemble release APK (${{ matrix.tag }})
         env:
+          VERSION: ${{ needs.prepare.outputs.version_name }}
+          CODE: ${{ needs.prepare.outputs.version_code }}
+          MODULES: ${{ matrix.modules }}
+          TAG: ${{ matrix.tag }}
           CarDeck_KEYSTORE_PASSWORD: ${{ secrets.CarDeck_KEYSTORE_PASSWORD }}
           CarDeck_KEY_ALIAS: ${{ secrets.CarDeck_KEY_ALIAS }}
           CarDeck_KEY_PASSWORD: ${{ secrets.CarDeck_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
+          # Missing optional secrets are empty strings. Let Gradle apply its defaults.
+          if [[ -z "$CarDeck_KEYSTORE_PASSWORD" ]]; then unset CarDeck_KEYSTORE_PASSWORD; fi
+          if [[ -z "$CarDeck_KEY_ALIAS" ]]; then unset CarDeck_KEY_ALIAS; fi
+          if [[ -z "$CarDeck_KEY_PASSWORD" ]]; then unset CarDeck_KEY_PASSWORD; fi
           assemble() {
-            ./gradlew --no-daemon :app:assembleRelease \
-              -Pmodules="${{ matrix.modules }}" \
-              -PversionName="${{ needs.prepare.outputs.version_name }}" \
-              -PversionCode="${{ needs.prepare.outputs.version_code }}"
+            ./gradlew --no-daemon --max-workers=2 :app:assembleRelease \
+              "-Pmodules=$MODULES" "-PversionName=$VERSION" "-PversionCode=$CODE"
           }
           # Dependency / Robolectric runtime downloads occasionally drop; a retry keeps a
           # transient network error from failing the release while real errors still fail.
@@ -189,8 +181,6 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          VERSION="${{ needs.prepare.outputs.version_name }}"
-          TAG="${{ matrix.tag }}"
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp app/build/outputs/apk/release/app-release.apk "dist/CarDeck-v${VERSION}-${TAG}-release.apk"
           elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
@@ -210,12 +200,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ matrix.tag }}
-          path: dist/*
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
 
   release:
     name: Publish module packages
+    permissions:
+      contents: write
     needs: [prepare, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -231,11 +223,19 @@ jobs:
 
       - name: Write checksums and release notes
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version_name }}
+          CODE: ${{ needs.prepare.outputs.version_code }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.prepare.outputs.version_name }}"
-          CODE="${{ needs.prepare.outputs.version_code }}"
           cd release-assets
+          for variant in desktop desktop-tv desktop-systemui full; do
+            base="CarDeck-v$VERSION-$variant-release"
+            if [[ ! -s "$base.apk" && ! -s "$base-unsigned.apk" ]]; then
+              echo "::error::Missing APK for $variant"
+              exit 1
+            fi
+          done
           sha256sum ./*.apk > SHA256SUMS.txt
           for apk in ./*.apk; do
             sha256sum "$apk" > "${apk}.sha256"
@@ -276,20 +276,22 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version_name }}
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+        shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ needs.prepare.outputs.tag }}"
-          gh release delete "${TAG}" --yes 2>/dev/null || true
-
-          PRERELEASE_FLAG=""
-          if [[ "${TAG}" =~ (-beta|-alpha|-rc) ]] || [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
-            PRERELEASE_FLAG="--prerelease"
+          prerelease=false
+          if [[ "$TAG" =~ (-beta|-alpha|-rc) || "$PRERELEASE_INPUT" == true ]]; then
+            prerelease=true
           fi
-
-          gh release create "${TAG}" \
-            ${PRERELEASE_FLAG} \
-            --title "CarDeck ${{ needs.prepare.outputs.version_name }}" \
-            --notes-file "$NOTES_FILE" \
-            release-assets/*.apk \
-            release-assets/*.sha256 \
-            release-assets/SHA256SUMS.txt
+          assets=(release-assets/*.apk release-assets/*.sha256 release-assets/SHA256SUMS.txt)
+          metadata=(--title "CarDeck $VERSION" --notes-file "$NOTES_FILE" "--prerelease=$prerelease")
+          # Keep the existing release and its URL on reruns. A failed upload can be retried.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" "${metadata[@]}" --draft=false
+          else
+            gh release create "$TAG" --verify-tag "${metadata[@]}" "${assets[@]}"
+          fi

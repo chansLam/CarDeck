@@ -80,6 +80,8 @@ public final class PhoneWifiSource {
     }
 
     private final Context mContext;
+    private final List<ScanCallback> mScanCallbacks = new ArrayList<>();
+    private boolean mScanPending;
     private final Handler mMain = new Handler(Looper.getMainLooper());
 
     public PhoneWifiSource(Context context) {
@@ -542,37 +544,47 @@ public final class PhoneWifiSource {
             postScan(cb, new ArrayList<Net>());
             return;
         }
-        runAsync("cardeck-wifi-scan", new Runnable() {
-            @Override
-            public void run() {
-                List<Net> nets = new ArrayList<Net>();
-                try {
-                    if (!wm.isWifiEnabled()) {
-                        wm.setWifiEnabled(true);
-                    }
-                    wm.startScan();
-                    try {
-                        Thread.sleep(SCAN_WAIT_MS);
-                    } catch (InterruptedException ignored) {
-                        // proceed with whatever is cached
-                    }
-                    List<ScanResult> results = wm.getScanResults();
-                    if (results != null) {
-                        for (ScanResult r : results) {
-                            if (r == null || r.SSID == null || r.SSID.length() == 0) {
-                                continue;
-                            }
-                            nets.add(new Net(r.SSID, r.level, isSecured(r.capabilities)));
-                        }
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "scan failed: " + t);
-                }
-                List<Net> sorted = sortDedupe(nets);
-                Log.i(TAG, "scan count=" + sorted.size());
-                postScan(cb, sorted);
+        synchronized (mScanCallbacks) {
+            if (cb != null) mScanCallbacks.add(cb);
+            if (mScanPending) return;
+            mScanPending = true;
+        }
+        runAsync("cardeck-wifi-scan", () -> {
+            boolean started = false;
+            try {
+                if (!wm.isWifiEnabled()) wm.setWifiEnabled(true);
+                started = wm.startScan();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "scan start failed: " + e);
             }
+            // Release the serial radio worker while the hardware scans.
+            mMain.postDelayed(() -> runAsync("cardeck-wifi-results",
+                    () -> finishScan(wm)), started ? SCAN_WAIT_MS : 0L);
         });
+    }
+
+    private void finishScan(WifiManager wm) {
+        List<Net> nets = new ArrayList<>();
+        try {
+            List<ScanResult> results = wm.getScanResults();
+            if (results != null) {
+                for (ScanResult r : results) {
+                    if (r != null && r.SSID != null && r.SSID.length() > 0) {
+                        nets.add(new Net(r.SSID, r.level, isSecured(r.capabilities)));
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "scan results failed: " + e);
+        }
+        List<ScanCallback> callbacks;
+        synchronized (mScanCallbacks) {
+            callbacks = new ArrayList<>(mScanCallbacks);
+            mScanCallbacks.clear();
+            mScanPending = false;
+        }
+        List<Net> sorted = sortDedupe(nets);
+        for (ScanCallback callback : callbacks) postScan(callback, new ArrayList<>(sorted));
     }
 
     /**

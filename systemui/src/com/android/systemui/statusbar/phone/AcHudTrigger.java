@@ -1,16 +1,6 @@
 package com.android.systemui.statusbar.phone;
 
-/**
- * Decides whether an incoming air-conditioner state is something the HUD should react to.
- *
- * <p>The factory {@code AirConditionPanel} raises its plate from {@code onAcStatusChanged}: the
- * status manager only forwards a callback when a field actually differs from the last one it
- * parsed, and the panel itself has no "same value" mute, no first-sample mute and no boot
- * warm-up window. This class carries exactly that comparison so the trigger can be unit tested
- * without a binder, a dialog or a car.
- *
- * <p>Kept free of Android types on purpose.
- */
+/** Delta fallback for snapshots without an explicit factory wind callback. */
 final class AcHudTrigger {
 
     /** Nothing the plate reacts to changed. */
@@ -21,6 +11,8 @@ final class AcHudTrigger {
     static final int FAN = 2;
     /** Left/right set point moved while the fan stayed put. */
     static final int SET_POINT = 3;
+
+    static final int WIND_MODE = 4;
 
     private AcHudTrigger() {}
 

@@ -22,12 +22,25 @@ object CarPlayDiagnostics {
      */
     @JvmStatic
     fun requestFlushLogs(context: Context) {
-        runCatching { ActiveSessionLog.flush() }
+        val done = java.util.concurrent.CountDownLatch(2)
+        val local = ActiveSessionLog.current
+        if (local == null) done.countDown() else local.flushAsync { done.countDown() }
+        val app = context.applicationContext
         runCatching {
-            val app = context.applicationContext
-            app.sendBroadcast(
+            app.sendOrderedBroadcast(
                 Intent(CarPlayConnectService.ACTION_FLUSH_LOGS).setPackage(app.packageName),
+                null, object : android.content.BroadcastReceiver() {
+                    override fun onReceive(context: Context?, intent: Intent?) = done.countDown()
+                }, null, 0, null, null,
             )
+        }.onFailure { done.countDown() }
+        // Export runs on a worker. A missing service completes the ordered broadcast immediately.
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            try {
+                done.await(2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 

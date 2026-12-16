@@ -79,6 +79,57 @@ public class HardwareOptPrimitivesTest {
     }
 
     @Test
+    public void wallpaperStreamRoundTripsWithoutRecyclingVisibleBitmap() throws Exception {
+        Context ctx = RuntimeEnvironment.getApplication();
+        CarDeckTheme.Palette palette = CarDeckTheme.palette(0, true);
+        android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(
+                96, 48, android.graphics.Bitmap.Config.RGB_565);
+        image.eraseColor(android.graphics.Color.BLUE);
+        WarmCache.persistWallpaper(ctx, image, palette, 96, 48, "default", "");
+        assertFalse(image.isRecycled());
+        WarmCache.loadWallpaperIntoMemory(ctx, palette, 96, 48, "default", "");
+        android.graphics.Bitmap cached = WarmCache.takePreloadedWallpaper(
+                palette, 96, 48, "default", "");
+        org.junit.Assert.assertNotNull(cached);
+        assertEquals(96, cached.getWidth());
+        assertEquals(48, cached.getHeight());
+        assertNull(WarmCache.takePreloadedWallpaper(palette, 96, 48, "default", ""));
+    }
+
+    @Test
+    public void streamedCacheRejectsPartialAndOversizedWritesWithoutLosingLastEntry() throws Exception {
+        Context ctx = RuntimeEnvironment.getApplication();
+        File root = new File(ctx.getCacheDir(), "test_stream_" + System.nanoTime());
+        DiskCacheStore store = new DiskCacheStore(root, 1024L, 2048L);
+        assertNull(store.openEntry("image"));
+        assertTrue(store.putStream("image", out -> {
+            out.write(new byte[]{9, 8, 7});
+            return true;
+        }));
+        assertFalse(store.putStream("image", out -> {
+            out.write(1);
+            return false;
+        }));
+        assertFalse(store.putStream("image", out -> {
+            out.write(new byte[1025]);
+            return true;
+        }));
+        try (java.io.InputStream in = store.openEntry("image")) {
+            assertEquals(9, in.read());
+            assertEquals(8, in.read());
+            assertEquals(7, in.read());
+            assertEquals(-1, in.read());
+        }
+        assertEquals(1, root.listFiles().length);
+        assertTrue(store.putStream("image", out -> {
+            out.write(42);
+            return true;
+        }));
+        assertArrayEquals(new byte[]{42}, store.get("image"));
+        assertEquals(1L, store.totalBytes());
+    }
+
+    @Test
     public void diskCacheStoreEnforcesMaxFileSizeAndLruTotalCap() throws Exception {
         Context ctx = RuntimeEnvironment.getApplication();
         File root = new File(ctx.getCacheDir(), "test_disk_lru_" + System.nanoTime());

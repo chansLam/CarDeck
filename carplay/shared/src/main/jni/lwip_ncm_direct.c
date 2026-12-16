@@ -124,6 +124,7 @@ typedef struct {
     atomic_int backpressure_active;
     pthread_mutex_t rx_mu;
     pthread_cond_t rx_cv;
+    int readers;              /* nativeReadDirect calls touching rx_buf; guarded by rx_mu */
 
     uint32_t stats_rx_bytes;
     uint32_t stats_backpressure_events;
@@ -909,6 +910,46 @@ static void direct_check_udp_loopback(DirectLwipContext *ctx) {
     }
 }
 
+static int ensure_tcp_listener_locked(DirectLwipContext *ctx, int port) {
+    for (int i = 0; i < ctx->num_listen_pcbs; i++) {
+        if (ctx->listen_pcbs[i]->local_port == port) return 1;
+    }
+    if (ctx->num_listen_pcbs >= MAX_PORT_MAPPINGS) return 0;
+
+    struct tcp_pcb *pcb = tcp_new_ip6();
+    if (pcb == NULL) return 0;
+    tcp_bind_netif(pcb, &ctx->ncm_netif);
+    if (tcp_bind(pcb, IP6_ADDR_ANY, (u16_t)port) != ERR_OK) {
+        tcp_close(pcb);
+        return 0;
+    }
+    struct tcp_pcb *listener = tcp_listen_with_backlog(pcb, 4);
+    if (listener == NULL) {
+        tcp_close(pcb);
+        return 0;
+    }
+    tcp_arg(listener, ctx);
+    tcp_accept(listener, direct_tcp_accept);
+    ctx->listen_pcbs[ctx->num_listen_pcbs++] = listener;
+    return 1;
+}
+
+static void unregister_direct_port_locked(DirectLwipContext *ctx, int port) {
+    for (int i = 0; i < ctx->num_port_mappings; i++) {
+        DirectPortMapping *pm = &ctx->port_mappings[i];
+        if (pm->port != port || !pm->is_tcp || !pm->direct_stream) continue;
+        *pm = ctx->port_mappings[--ctx->num_port_mappings];
+        for (int j = 0; j < ctx->num_listen_pcbs; j++) {
+            if (ctx->listen_pcbs[j]->local_port != port) continue;
+            tcp_close(ctx->listen_pcbs[j]);
+            ctx->listen_pcbs[j] = ctx->listen_pcbs[--ctx->num_listen_pcbs];
+            ctx->listen_pcbs[ctx->num_listen_pcbs] = NULL;
+            break;
+        }
+        return;
+    }
+}
+
 static void direct_register_listeners_locked(DirectLwipContext *ctx) {
     for (int m = 0; m < ctx->num_port_mappings; m++) {
         if (!ctx->port_mappings[m].active) continue;
@@ -916,32 +957,7 @@ static void direct_register_listeners_locked(DirectLwipContext *ctx) {
         int is_tcp = ctx->port_mappings[m].is_tcp;
 
         if (is_tcp) {
-            int already = 0;
-            for (int i = 0; i < ctx->num_listen_pcbs; i++) {
-                if (ctx->listen_pcbs[i] != NULL && ctx->listen_pcbs[i]->local_port == port) {
-                    already = 1;
-                    break;
-                }
-            }
-            if (already) continue;
-
-            struct tcp_pcb *pcb = tcp_new_ip6();
-            if (pcb == NULL) continue;
-            tcp_bind_netif(pcb, &ctx->ncm_netif);
-            if (tcp_bind(pcb, IP6_ADDR_ANY, (u16_t)port) != ERR_OK) {
-                tcp_close(pcb);
-                continue;
-            }
-            struct tcp_pcb *listen_pcb = tcp_listen_with_backlog(pcb, 4);
-            if (listen_pcb == NULL) {
-                tcp_close(pcb);
-                continue;
-            }
-            tcp_arg(listen_pcb, ctx);
-            tcp_accept(listen_pcb, direct_tcp_accept);
-            if (ctx->num_listen_pcbs < MAX_PORT_MAPPINGS) {
-                ctx->listen_pcbs[ctx->num_listen_pcbs++] = listen_pcb;
-            }
+            ensure_tcp_listener_locked(ctx, port);
         } else {
             int already = 0;
             for (int i = 0; i < MAX_UDP_RELAYS; i++) {
@@ -1202,6 +1218,7 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCreate
     pthread_cond_init(&ctx->destroy_cv, NULL);
     for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
         atomic_init(&ctx->direct_streams[i].stream_gen, 0);
+        ctx->direct_streams[i].readers = 0;
         pthread_mutex_init(&ctx->direct_streams[i].rx_mu, NULL);
         pthread_cond_init(&ctx->direct_streams[i].rx_cv, NULL);
     }
@@ -1357,109 +1374,85 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeRegist
     if (ctx == NULL) return -1;
 
     pthread_mutex_lock(&direct_lwip_core_lock);
-    int stream_slot = -1;
-    if (isTcp && directStream) {
-        for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
-            if (ctx->direct_streams[i].in_use && ctx->direct_streams[i].port == port) {
-                stream_slot = i;
-                break;
-            }
-        }
-        if (stream_slot < 0) {
-            for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
-                if (!ctx->direct_streams[i].in_use) {
-                    uint8_t *ring = (uint8_t *)malloc(DIRECT_RING_CAP);
-                    if (ring == NULL) {
-                        pthread_mutex_unlock(&direct_lwip_core_lock);
-                        release_direct_ctx(ctx);
-                        return -1;
-                    }
-                    DirectTcpStream *s = &ctx->direct_streams[i];
-                    s->in_use = 1;
-                    s->port = port;
-                    s->lwip_pcb = NULL;
-                    s->rx_buf = ring;
-                    atomic_store(&s->rx_write_pos, 0);
-                    atomic_store(&s->rx_read_pos, 0);
-                    atomic_store(&s->pending_recved, 0);
-                    atomic_fetch_add(&s->stream_gen, 1);
-                    atomic_store(&s->connected, 0);
-                    atomic_store(&s->peer_eof, 0);
-                    atomic_store(&s->closed, 0);
-                    atomic_store(&s->backpressure_active, 0);
-                    s->stats_rx_bytes = 0;
-                    s->stats_backpressure_events = 0;
-                    s->stats_overflow_drops = 0;
-                    stream_slot = i;
-                    break;
-                }
-            }
-        }
-        if (stream_slot < 0) {
-            pthread_mutex_unlock(&direct_lwip_core_lock);
-            release_direct_ctx(ctx);
-            return -1;
-        }
-    }
-
-    int exists = 0;
+    int result = -1;
+    DirectPortMapping *mapping = NULL;
     for (int i = 0; i < ctx->num_port_mappings; i++) {
-        if (ctx->port_mappings[i].port == port &&
-            ctx->port_mappings[i].is_tcp == (isTcp ? 1 : 0) &&
-            ctx->port_mappings[i].uplink == (uplink ? 1 : 0)) {
-            ctx->port_mappings[i].direct_stream = (isTcp && directStream) ? 1 : 0;
-            exists = 1;
+        DirectPortMapping *pm = &ctx->port_mappings[i];
+        if (pm->port == port && pm->is_tcp == !!isTcp && pm->uplink == !!uplink) {
+            mapping = pm;
             break;
         }
     }
-    if (!exists && ctx->num_port_mappings < MAX_PORT_MAPPINGS) {
-        DirectPortMapping *pm = &ctx->port_mappings[ctx->num_port_mappings++];
-        pm->port = port;
-        pm->is_tcp = isTcp ? 1 : 0;
-        pm->uplink = uplink ? 1 : 0;
-        pm->direct_stream = (isTcp && directStream) ? 1 : 0;
-        pm->active = 1;
-        pm->uplink_bind_logged = 0;
+    if (mapping == NULL && ctx->num_port_mappings >= MAX_PORT_MAPPINGS) goto done;
+    if (mapping != NULL && mapping->direct_stream != (isTcp && directStream)) goto done;
+
+    if (isTcp && directStream) {
+        int slot = -1;
+        for (int i = 0; i < MAX_DIRECT_PORTS; i++) {
+            DirectTcpStream *s = &ctx->direct_streams[i];
+            if (s->in_use && s->port == port) {
+                // Never reuse a ring while a previous close is draining readers.
+                if (!atomic_load(&s->closed)) result = i;
+                goto done;
+            }
+            if (!s->in_use && slot < 0) slot = i;
+        }
+        if (slot < 0) goto done;
+        uint8_t *ring = malloc(DIRECT_RING_CAP);
+        if (ring == NULL) goto done;
+        // Publish a stream ID only after lwIP has actually bound the port.
+        if (!ensure_tcp_listener_locked(ctx, port)) {
+            free(ring);
+            goto done;
+        }
+        DirectTcpStream *s = &ctx->direct_streams[slot];
+        pthread_mutex_lock(&s->rx_mu);
+        s->in_use = 1;
+        s->port = port;
+        s->lwip_pcb = NULL;
+        s->rx_buf = ring;
+        atomic_store(&s->rx_write_pos, 0);
+        atomic_store(&s->rx_read_pos, 0);
+        atomic_store(&s->pending_recved, 0);
+        atomic_fetch_add(&s->stream_gen, 1);
+        atomic_store(&s->connected, 0);
+        atomic_store(&s->peer_eof, 0);
+        atomic_store(&s->closed, 0);
+        atomic_store(&s->backpressure_active, 0);
+        s->stats_rx_bytes = 0;
+        s->stats_backpressure_events = 0;
+        s->stats_overflow_drops = 0;
+        pthread_mutex_unlock(&s->rx_mu);
+        result = slot;
+    } else {
+        result = 0;
     }
+
+    if (mapping == NULL) {
+        ctx->port_mappings[ctx->num_port_mappings++] = (DirectPortMapping) {
+            .port = port, .is_tcp = !!isTcp, .uplink = !!uplink,
+            .direct_stream = isTcp && directStream, .active = 1,
+        };
+    }
+done:
     pthread_mutex_unlock(&direct_lwip_core_lock);
-    direct_trigger_wake(ctx);
+    if (result >= 0) direct_trigger_wake(ctx);
     release_direct_ctx(ctx);
-    return isTcp && directStream ? stream_slot : 0;
+    return result;
 }
 
-/* Blocks until at least 1 byte is available in the direct SPSC ring, EOF, close, or timeout.
+/* Body of nativeReadDirect. The caller holds a ctx reference and a reader slot on [s]
+ * (s->readers), so nativeCloseDirectStream cannot free rx_buf underneath this copy.
  * Returns >0 bytes read, 0 on timeout, -1 on EOF/closed. */
-JNIEXPORT jint JNICALL
-Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDirect(
-        JNIEnv *env, jobject thiz, jlong handle, jint streamId,
-        jbyteArray outBuf, jint offset, jint length, jint timeoutMs) {
-    (void)thiz;
-    if (streamId < 0 || streamId >= MAX_DIRECT_PORTS ||
-        outBuf == NULL || offset < 0 || length <= 0) {
-        return -1;
-    }
-    jsize outLen = (*env)->GetArrayLength(env, outBuf);
-    if (length > outLen || offset > outLen - length) {
-        return -1;
-    }
-    DirectLwipContext *ctx = acquire_direct_ctx(handle);
-    if (ctx == NULL) return -1;
-
-    DirectTcpStream *s = &ctx->direct_streams[streamId];
-    if (!s->in_use || s->rx_buf == NULL) {
-        release_direct_ctx(ctx);
-        return -1;
-    }
-
+static jint direct_read_stream(JNIEnv *env, DirectLwipContext *ctx, DirectTcpStream *s,
+                               jbyteArray outBuf, jint offset, jint length, jint timeoutMs) {
     uint32_t gen = atomic_load(&s->stream_gen);
     uint32_t avail = spsc_used(s);
     if (avail == 0) {
         if (atomic_load(&s->closed) || !atomic_load(&ctx->running)) {
-            release_direct_ctx(ctx);
             return -1;
         }
         if (atomic_load(&s->peer_eof)) {
-            release_direct_ctx(ctx);
             return -1;
         }
 
@@ -1489,10 +1482,8 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
         avail = spsc_used(s);
         pthread_mutex_unlock(&s->rx_mu);
         if (avail == 0) {
-            jint res = (atomic_load(&s->closed) || atomic_load(&s->peer_eof) || !atomic_load(&ctx->running))
+            return (atomic_load(&s->closed) || atomic_load(&s->peer_eof) || !atomic_load(&ctx->running))
                 ? -1 : 0;
-            release_direct_ctx(ctx);
-            return res;
         }
     }
 
@@ -1505,7 +1496,6 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
     (*env)->SetByteArrayRegion(env, outBuf, offset, (jsize)first, (const jbyte *)(s->rx_buf + pos));
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        release_direct_ctx(ctx);
         return -1;
     }
     if (to_read > first) {
@@ -1513,7 +1503,6 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
             env, outBuf, offset + (jint)first, (jsize)(to_read - first), (const jbyte *)s->rx_buf);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
-            release_direct_ctx(ctx);
             return -1;
         }
     }
@@ -1529,8 +1518,65 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDi
     if (committed) {
         direct_trigger_wake(ctx);
     }
-    release_direct_ctx(ctx);
     return committed ? (jint)to_read : 0;
+}
+
+/* Blocks until at least 1 byte is available in the direct SPSC ring, EOF, close, or timeout.
+ * Returns >0 bytes read, 0 on timeout, -1 on EOF/closed. */
+/* Core lock held. A closed stream with port zero has already detached its listener.
+ * The last reader reclaims the slot if a JNI read was still using the ring at close. */
+static void reclaim_direct_ring_locked(DirectTcpStream *s) {
+    pthread_mutex_lock(&s->rx_mu);
+    if (s->in_use && s->port == 0 && s->readers == 0 && atomic_load(&s->closed)) {
+        free(s->rx_buf);
+        s->rx_buf = NULL;
+        s->in_use = 0;
+        atomic_fetch_add(&s->stream_gen, 1);
+    }
+    pthread_mutex_unlock(&s->rx_mu);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeReadDirect(
+        JNIEnv *env, jobject thiz, jlong handle, jint streamId,
+        jbyteArray outBuf, jint offset, jint length, jint timeoutMs) {
+    (void)thiz;
+    if (streamId < 0 || streamId >= MAX_DIRECT_PORTS ||
+        outBuf == NULL || offset < 0 || length <= 0) {
+        return -1;
+    }
+    jsize outLen = (*env)->GetArrayLength(env, outBuf);
+    if (length > outLen || offset > outLen - length) {
+        return -1;
+    }
+    DirectLwipContext *ctx = acquire_direct_ctx(handle);
+    if (ctx == NULL) return -1;
+
+    DirectTcpStream *s = &ctx->direct_streams[streamId];
+    /* Register as a reader under rx_mu. A close sets `closed` first and then waits for
+     * readers == 0 before freeing rx_buf, so a reader admitted here keeps the ring alive. */
+    pthread_mutex_lock(&s->rx_mu);
+    if (!s->in_use || s->rx_buf == NULL || atomic_load(&s->closed)) {
+        pthread_mutex_unlock(&s->rx_mu);
+        release_direct_ctx(ctx);
+        return -1;
+    }
+    s->readers++;
+    pthread_mutex_unlock(&s->rx_mu);
+
+    jint result = direct_read_stream(env, ctx, s, outBuf, offset, length, timeoutMs);
+
+    pthread_mutex_lock(&s->rx_mu);
+    s->readers--;
+    int reclaim = s->readers == 0 && atomic_load(&s->closed);
+    pthread_mutex_unlock(&s->rx_mu);
+    if (reclaim) {
+        pthread_mutex_lock(&direct_lwip_core_lock);
+        reclaim_direct_ring_locked(s);
+        pthread_mutex_unlock(&direct_lwip_core_lock);
+    }
+    release_direct_ctx(ctx);
+    return result;
 }
 
 JNIEXPORT void JNICALL
@@ -1542,11 +1588,17 @@ Java_com_android_systemui_carplay_xcertplay_network_DirectNcmBridge_nativeCloseD
     DirectLwipContext *ctx = acquire_direct_ctx(handle);
     if (ctx == NULL) return;
     DirectTcpStream *s = &ctx->direct_streams[streamId];
-    if (s->in_use) {
+    pthread_mutex_lock(&direct_lwip_core_lock);
+    if (s->in_use && s->port != 0) {
         atomic_store(&s->closed, 1);
+        detach_direct_stream_pcb_locked(ctx, s, 1);
+        unregister_direct_port_locked(ctx, s->port);
+        s->port = 0;
         direct_stream_signal_rx(s);
-        direct_trigger_wake(ctx);
+        reclaim_direct_ring_locked(s);
     }
+    pthread_mutex_unlock(&direct_lwip_core_lock);
+    direct_trigger_wake(ctx);
     release_direct_ctx(ctx);
 }
 

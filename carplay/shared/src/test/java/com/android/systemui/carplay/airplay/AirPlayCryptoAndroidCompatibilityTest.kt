@@ -20,10 +20,10 @@ class AirPlayCryptoAndroidCompatibilityTest {
 
     @Test
     @Config(sdk = [31])
-    fun android12UsesTheDirectBufferPath() {
+    fun newerHostsAlsoAvoidDirectBufferStaging() {
         roundTrip()
-        assertTrue(retainedCapacity("input") >= 3)
-        assertTrue(retainedCapacity("output") >= 19)
+        assertEquals(0, retainedCapacity("input"))
+        assertEquals(0, retainedCapacity("output"))
     }
 
     private fun roundTrip() {

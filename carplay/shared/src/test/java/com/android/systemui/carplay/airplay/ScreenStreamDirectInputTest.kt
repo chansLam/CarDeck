@@ -17,6 +17,54 @@ import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 class ScreenStreamDirectInputTest {
+    @Test fun corruptFrameConsumesOneNonceAndNextIdrIsDelivered() {
+        val key = ByteArray(32) { it.toByte() }
+        val plain = byteArrayOf(0, 0, 0, 2, 0x65, 7)
+        val header = ByteArray(128).apply { this[0] = (plain.size + ScreenCodec.TAG_SIZE).toByte() }
+        fun packet(counter: Long) = header + AirPlayCrypto.chachaSeal(key, AirPlayCrypto.nonce64(counter), plain, header)
+        val corrupt = packet(0).apply { this[lastIndex] = (last().toInt() xor 1).toByte() }
+        val done = CountDownLatch(1)
+        val events = mutableListOf<String>()
+        var frame: ByteArray? = null
+        ScreenStream(key, InetAddress.getByName("127.0.0.1")).use { stream ->
+            stream.listenDirect((corrupt + packet(1)).inputStream(), object : ScreenStream.Listener {
+                override fun onFrameDropped() { events.add("drop") }
+                override fun onFrame(naluBytes: ByteArray) {
+                    frame = naluBytes
+                    events.add("frame")
+                }
+                override fun onClosed(cause: Throwable?) {
+                    events.add(cause?.toString() ?: "eof")
+                    done.countDown()
+                }
+            })
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        assertEquals(listOf("drop", "frame", "eof"), events)
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x65, 7), frame)
+    }
+
+    @Test fun onlyEofBetweenMessagesIsClean() {
+        fun read(wire: ByteArray): Throwable? {
+            val done = CountDownLatch(1)
+            var failure: Throwable? = null
+            ScreenStream(ByteArray(32), InetAddress.getByName("127.0.0.1")).use { stream ->
+                stream.listenDirect(wire.inputStream(), object : ScreenStream.Listener {
+                    override fun onClosed(cause: Throwable?) {
+                        failure = cause
+                        done.countDown()
+                    }
+                })
+                assertTrue(done.await(2, TimeUnit.SECONDS))
+            }
+            return failure
+        }
+        assertNull(read(ByteArray(0)))
+        assertTrue(read(ByteArray(127)) is java.io.EOFException)
+        assertTrue(read(ByteArray(129).apply { this[0] = 2 }) is java.io.EOFException)
+        assertTrue(read(ByteArray(128).apply { this[3] = 1 }) is IllegalArgumentException)
+    }
+
 
     @Test
     fun listenDirectParsesVideoConfigAndSignalsCleanEof() {

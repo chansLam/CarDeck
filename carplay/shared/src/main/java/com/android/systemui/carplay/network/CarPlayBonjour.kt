@@ -9,7 +9,6 @@ import com.android.systemui.carplay.airplay.AirPlayConfig
 import com.android.systemui.carplay.airplay.AirPlayIdentity
 import com.android.systemui.carplay.airplay.AirPlayInfoPlist
 import com.android.systemui.carplay.airplay.AirPlaySocketBinder
-import com.android.systemui.carplay.compat.realSdkInt
 import java.io.BufferedReader
 import java.io.Closeable
 import java.io.IOException
@@ -166,6 +165,7 @@ class CarPlayBonjour(
     private val useInterfaceMdns: Boolean = false,
     private val onEvent: (CarPlayBonjourEvent) -> Unit = {},
     additionalAddresses: List<InetAddress> = emptyList(),
+    private val singleResponder: Boolean = true,
 ) : Closeable {
     // Interface-bound mDNS does not need Android's NSD service, which may be absent on some head units.
     private val nsdManager: NsdManager by lazy {
@@ -322,7 +322,7 @@ class CarPlayBonjour(
                     requireNotNull(localAdvertisedAddress) {
                         "Interface mDNS requires a local advertised address"
                     }
-                    if (realSdkInt() < 21) {
+                    if (singleResponder) {
                         // KitKat (e.g. CS75 Plus OS_S311-WT): the per-address-family
                         // enumeration below binds a JmDNS responder on every advertised
                         // address, which can fail outright on this ROM. Mirror diplay-changan's
@@ -334,8 +334,6 @@ class CarPlayBonjour(
                         // NOT fall back to a wildcard bind: some service on this head unit already
                         // holds port 5353 on other interfaces, so a wildcard bind fails with
                         // EADDRINUSE ("bind failed: EADDRINUSE (Address already in use)").
-                        // Use realSdkInt(): spoofed ROMs that report SDK ≥ 21 while RELEASE is
-                        // 4.4.x must stay on this single-bind path.
                         val bindAddress = AirPlaySocketBinder.scopedLinkLocal(localAdvertisedAddress)
                         val dns = try {
                             createResponder(bindAddress)

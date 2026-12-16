@@ -797,6 +797,7 @@ public final class RootCertManager {
         // Step 3: Probe & remount /system rw (fail explicitly on read-only / permission denied)
         String permErr = ops.prepareWritable(targetDir);
         if (permErr != null) {
+            ops.restoreReadOnly();
             String uiMsg = "系统分区 /system 不可写（权限不足），已降级保留应用内置根证书兜底";
             log.emit("CERT.update.write", "ok=false status=PERMISSION_DENIED reason=" + permErr);
             log.emit("CERT.update.result", "ok=false status=PERMISSION_DENIED detail=" + permErr);
@@ -974,9 +975,9 @@ public final class RootCertManager {
                 // Retry Android toolbox/toybox syntax
                 remount = runShell(new String[]{"/system/bin/sh", "-c", "mount -o remount,rw /system"});
             }
-            if (remount.exitCode == 0 && canDirectWrite(targetDir)) {
+            if (remount.exitCode == 0) {
                 mRemountedRw = true;
-                return null;
+                if (canDirectWrite(targetDir)) return null;
             }
             return "无法将 /system 重新挂载为可写（uid=" + android.os.Process.myUid()
                     + ", remountExit=" + remount.exitCode
@@ -986,8 +987,9 @@ public final class RootCertManager {
         @Override
         public void restoreReadOnly() {
             if (!mRemountedRw) return;
-            mRemountedRw = false;
-            runShell(new String[]{"mount", "-o", "ro,remount", "/system"});
+            ShellResult result = runShell(new String[]{"mount", "-o", "ro,remount", "/system"});
+            mRemountedRw = result.exitCode != 0;
+            if (mRemountedRw) android.util.Log.w("RootCertManager", "Cannot restore read-only mount");
         }
 
         @Override

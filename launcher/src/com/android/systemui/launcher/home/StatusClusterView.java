@@ -30,7 +30,7 @@ public final class StatusClusterView extends LinearLayout implements CarStateHub
     /** Fallback only; the clock's main path is the TIME_TICK / TIME_SET / TIMEZONE broadcasts. */
     private static final long CLOCK_TICK_MS = 30_000L;
     /** Delay hardware/CAN/Settings bindings on cold start so Frame 1 paints the clock immediately. */
-    private static final long HARDWARE_BIND_DELAY_MS = 1500L;
+    private static final long HARDWARE_BIND_DELAY_MS = 600L;
 
     // ---- factory S311DvrImpl
     private static final String ACTION_DVR_CAMERA = "com.incall.apps.setting.camera";

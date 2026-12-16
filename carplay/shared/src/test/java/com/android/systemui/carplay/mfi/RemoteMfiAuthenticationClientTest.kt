@@ -42,6 +42,8 @@ class RemoteMfiAuthenticationClientTest {
         val signature = ByteArray(64) { (0xa0 + it).toByte() }
         val certificateRequests = AtomicInteger()
         val signRequests = Collections.synchronizedList(mutableListOf<String>())
+        // Allow JVM warmup on loaded builders. Only the first sign request should time out.
+        val timeoutMillis = 1_000
 
         server.createContext("/mfi/reset") { exchange ->
             assertEquals("POST", exchange.requestMethod)
@@ -63,7 +65,7 @@ class RemoteMfiAuthenticationClientTest {
             val body = exchange.requestBody.readText()
             signRequests += body
             if (signRequests.size == 1) {
-                Thread.sleep(200)
+                Thread.sleep(timeoutMillis * 2L)
             }
             exchange.respond(
                 200,
@@ -74,7 +76,7 @@ class RemoteMfiAuthenticationClientTest {
         val client = RemoteMfiAuthenticationClient(
             serverAddress = serverAddress(),
             token = "test-token",
-            readTimeoutMillis = 50,
+            readTimeoutMillis = timeoutMillis,
         )
         client.reset()
         assertEquals(3, client.protocolMajor())

@@ -624,7 +624,7 @@ public final class RailController {
         // no system overlay window type is required; keep type 2010 only for non-Activity contexts.
         if (!(mContext instanceof android.app.Activity)) {
             params.token = null;
-            params.type = 2010;
+            params.type = WindowManager.LayoutParams.TYPE_SYSTEM_ERROR;
         }
         params.y = HudMetrics.HUD_TOP;
         window.setAttributes(params);

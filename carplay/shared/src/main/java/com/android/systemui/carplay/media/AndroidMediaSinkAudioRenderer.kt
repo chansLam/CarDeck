@@ -192,14 +192,8 @@ internal class AudioRenderer(
                 "mapping=${if (advancedAudioChannelMapping) "automotive" else "mobile"} " +
                 "mediaChannel=$mediaChannel navigationChannel=$navigationChannel focus=$audioFocusEnabled") }
             when (format.codec) {
-                AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
-                AudioCodecKind.OPUS -> {
-                    if (Build.VERSION.SDK_INT > Build.VERSION_CODES.KITKAT) {
-                        configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                    } else {
-                        AppLog.i(TAG, "skipping MediaCodec Opus probe on API ${Build.VERSION.SDK_INT}; using software libopus")
-                    }
-                }
+                AudioCodecKind.AAC_LC -> configureCodec(AAC_MIME)
+                AudioCodecKind.OPUS -> Unit // KitKat uses the bundled libopus decoder.
                 AudioCodecKind.LPCM -> Unit
             }
             createTrack()
@@ -269,7 +263,7 @@ internal class AudioRenderer(
             setInteger(MediaFormat.KEY_SAMPLE_RATE, format.sampleRate)
             setInteger(MediaFormat.KEY_CHANNEL_COUNT, format.channels)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
-            if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+            if (mime == AAC_MIME) {
                 setInteger(MediaFormat.KEY_IS_ADTS, 1)
                 setByteBuffer("csd-0", ByteBuffer.wrap(aacAudioSpecificConfig()))
             } else {
@@ -278,7 +272,7 @@ internal class AudioRenderer(
                 setByteBuffer("csd-2", ByteBuffer.wrap(opusSeekPreRoll()))
             }
         }
-        if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+        if (mime == AAC_MIME) {
             AppLog.i(
                 TAG,
                 "audio AAC config rate=${format.sampleRate} channels=${format.channels} " +
@@ -332,7 +326,7 @@ internal class AudioRenderer(
         softwareAacFallbackDone = true
         val inputs = inputQueued
         val frames = totalWrittenFrames
-        val replacement = createConfiguredDecoder(MediaFormat.MIMETYPE_AUDIO_AAC, forceSoftware = true)
+        val replacement = createConfiguredDecoder(AAC_MIME, forceSoftware = true)
             ?: return
         val old = codec
         codec = replacement
@@ -505,7 +499,7 @@ internal class AudioRenderer(
             TAG,
             "audio route type=${format.payloadType} audioType=${format.audioType} " +
                 "mode=${if (advancedAudioChannelMapping) AudioChannelMappingMode.AUTOMOTIVE_BUS else AudioChannelMappingMode.MOBILE_COMPATIBLE} " +
-                "channel=${selection.channel} ${AudioRouteLog.describe(selection.channel, selection.contentType, streamType())} " +
+                "channel=${selection.channel} stream=${streamType()} " +
                 "streamOverride=$streamOverride " +
                 "focus=${if (audioFocusEnabled) "on" else "off"}",
         )
@@ -817,8 +811,7 @@ internal class AudioRenderer(
                     if (decoderOutputReports < 4) runCatching {
                         val outputFormat = codec.outputFormat
                         val metadata = "rate=${outputFormat.intOrNull(MediaFormat.KEY_SAMPLE_RATE)} " +
-                            "channels=${outputFormat.intOrNull(MediaFormat.KEY_CHANNEL_COUNT)} " +
-                            "pcmEncoding=${outputFormat.intOrNull(MediaFormat.KEY_PCM_ENCODING)}"
+                            "channels=${outputFormat.intOrNull(MediaFormat.KEY_CHANNEL_COUNT)}"
                         if (metadata != lastDecoderOutputMetadata) {
                             lastDecoderOutputMetadata = metadata
                             decoderOutputReports++
@@ -1217,9 +1210,8 @@ internal class AudioRenderer(
     private fun AudioTrack.compatUnderruns(): Int = 0
 
     private companion object {
+        const val AAC_MIME = "audio/mp4a-latm"
         const val TAG = "xcertplay"
-        // AudioManager.STREAM_ACCESSIBILITY was added in API 26 (value 10). Keep compatibility for API < 26.
-        const val STREAM_ACCESSIBILITY_COMPAT = 10
         const val AAC_OBJECT_TYPE_LC = 2
         const val MIN_OPUS_PACKET_BYTES = 4
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L

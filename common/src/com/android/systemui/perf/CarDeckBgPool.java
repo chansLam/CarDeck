@@ -31,6 +31,7 @@ public final class CarDeckBgPool {
     private static final int MAX_POOL_SIZE = 4;
     private static final long KEEP_ALIVE_SECONDS = 30L;
 
+    private static final AtomicInteger LIMITED_QUEUED = new AtomicInteger();
     private static final AtomicInteger THREAD_SEQ = new AtomicInteger(1);
 
     private static final ThreadFactory BG_FACTORY = new ThreadFactory() {
@@ -96,6 +97,16 @@ public final class CarDeckBgPool {
     /** Returns the shared bounded {@code cardeck-bg} executor for the current process. */
     public static ExecutorService executor() {
         return SHARED_EXECUTOR;
+    }
+
+    /** Snapshot for diagnostics. Only the worker count is capped for general-purpose work. */
+    public static String diagnostics() {
+        return "active=" + SHARED_EXECUTOR.getActiveCount()
+                + " max=" + MAX_POOL_SIZE
+                + " queued=" + SHARED_EXECUTOR.getQueue().size()
+                + " limitedQueued=" + LIMITED_QUEUED.get()
+                + " scheduled=" + SCHEDULER.getQueue().size()
+                + " completed=" + SHARED_EXECUTOR.getCompletedTaskCount();
     }
 
     /** Submits a task to the shared {@code cardeck-bg} pool. */
@@ -189,6 +200,7 @@ public final class CarDeckBgPool {
                     toRun = wrapped;
                 } else {
                     mQueue.addLast(wrapped);
+                    LIMITED_QUEUED.incrementAndGet();
                 }
             }
             if (toRun != null) {
@@ -200,6 +212,7 @@ public final class CarDeckBgPool {
             Runnable next = null;
             synchronized (mQueue) {
                 next = mQueue.pollFirst();
+                if (next != null) LIMITED_QUEUED.decrementAndGet();
                 if (next == null) {
                     mActive = Math.max(0, mActive - 1);
                 }

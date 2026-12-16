@@ -90,6 +90,30 @@ public final class HeadUnitVolumeBridge {
         return sInstance;
     }
 
+    /** KitKat OEM builds may expose isStreamMute as a hidden method. */
+    public static boolean isMusicMuted(android.media.AudioManager audio) {
+        int stream = android.media.AudioManager.STREAM_MUSIC;
+        try {
+            if (LegacyMute.METHOD != null) {
+                return (Boolean) LegacyMute.METHOD.invoke(audio, stream);
+            }
+        } catch (Exception ignored) {
+            // Some firmware exposes the method but rejects calls.
+        }
+        return audio.getStreamVolume(stream) == 0;
+    }
+
+    private static final class LegacyMute {
+        static final java.lang.reflect.Method METHOD = find();
+        static java.lang.reflect.Method find() {
+            try {
+                return android.media.AudioManager.class.getMethod("isStreamMute", int.class);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
     private HeadUnitVolumeBridge(Context context) {
         mContext = context;
     }
