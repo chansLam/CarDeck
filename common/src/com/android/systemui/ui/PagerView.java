@@ -187,9 +187,21 @@ public final class PagerView extends HorizontalScrollView {
 
     /** Removes all pages from {@code startIndex} onward, preserving earlier pages (e.g. Page 0 widgets). */
     public void removePagesFrom(int startIndex) {
+        removePagesFrom(startIndex, true);
+    }
+
+    /**
+     * Removes all pages from {@code startIndex} onward. With {@code clampScroll} false the current
+     * scroll position is kept, so a caller that immediately re-adds pages and restores its target
+     * page never jumps back to Page 0 in between (which would flash the widget page).
+     */
+    public void removePagesFrom(int startIndex, boolean clampScroll) {
         int count = mStrip.getChildCount();
         if (startIndex >= 0 && startIndex < count) {
             mStrip.removeViews(startIndex, count - startIndex);
+        }
+        if (!clampScroll) {
+            return;
         }
         int maxPage = Math.max(0, mStrip.getChildCount() - 1);
         if (getCurrentPage() > maxPage) {
