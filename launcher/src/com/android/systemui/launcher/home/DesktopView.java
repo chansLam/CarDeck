@@ -116,6 +116,8 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
     private boolean mAppsLoaded;
     private boolean mInitialLoadScheduled;
     private boolean mLoadInFlight;
+    /** 安装包变化后必须重建图标/标签；普通回桌面刷新在列表未变时跳过重建。 */
+    private boolean mForceRebuildOnNextLoad;
     private long mLastLoadCompleteMs;
     /** App-grid page data kept off the first frame until the user reaches that page. */
     private final List<List<CarApp>> mPendingGridPages = new ArrayList<>();
@@ -483,12 +485,14 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         mPendingGridPages.clear();
         mPendingGridGeneration++;
 
+        int currentPage = mPager.getCurrentPage();
         if (mWidgets == null) {
             mPager.clearPages();
             mWidgets = new WidgetsPage(getContext());
             mPager.addPage(mWidgets);
         } else {
-            mPager.removePagesFrom(1);
+            // 保持当前滚动位置，避免重建期间先跳回第 0 页再滑回应用列表造成闪烁。
+            mPager.removePagesFrom(1, false);
         }
 
         int perPage = HomeMetrics.pageCapacity();
@@ -506,10 +510,12 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
             }
         }
         mIndicator.setPages(pages + 1);
-        if (mPager.getCurrentPage() > pages) {
-            mPager.smoothScrollToPage(pages);
+        int targetPage = Math.max(0, Math.min(currentPage, pages));
+        int targetX = targetPage * mPager.getPageWidth();
+        if (mPager.getScrollX() != targetX) {
+            mPager.scrollTo(targetX, 0);
         }
-        mountGridPageIfNeeded(mPager.getCurrentPage());
+        mountGridPageIfNeeded(targetPage);
     }
 
     private void mountGridPageIfNeeded(int pagerIndex) {
@@ -579,9 +585,15 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                         }
                         mLastLoadCompleteMs = SystemClock.uptimeMillis();
                         boolean firstLoad = !mAppsLoaded;
+                        boolean forceRebuild = mForceRebuildOnNextLoad;
+                        mForceRebuildOnNextLoad = false;
                         mAppsLoaded = true;
-                        if (!firstLoad && !isRefresh && sameTiles(loaded.order, mOrder)
+                        if (!firstLoad && !forceRebuild
+                                && sameTiles(loaded.order, mOrder)
                                 && loaded.hidden.equals(mHidden)) {
+                            // 回桌面刷新时列表未变化：不重建页面，避免停留在应用列表时闪回第一页。
+                            WarmCache.completeAfterCatalog(appContext);
+                            Log.i(TAG, "desktop refresh unchanged (" + mOrder.size() + " tiles)");
                             return;
                         }
                         int page = mPager.getCurrentPage();
@@ -1139,6 +1151,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
                             || (mPager != null && mPager.getCurrentPage() >= 1);
                     mCompleteCatalogDone = false;
                     mCompleteCatalogInFlight = false;
+                    mForceRebuildOnNextLoad = true;
                     loadAppsAsync(true, needComplete);
                 }
             };
@@ -1220,6 +1233,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         }
         // applyRailVisibility already refreshes the visible rail.
         if (appearanceChanged) {
+            mForceRebuildOnNextLoad = true;
             loadAppsAsync(true);
         } else {
             refreshApps();
@@ -1282,6 +1296,7 @@ public final class DesktopView extends FrameLayout implements GridPage.PageHost 
         if (mForceRefreshOnResume) {
             mForceRefreshOnResume = false;
             mLastLoadCompleteMs = 0L;
+            mForceRebuildOnNextLoad = true;
             if (!mInitialLoadScheduled && !mLoadInFlight) {
                 loadAppsAsync(true);
             }
